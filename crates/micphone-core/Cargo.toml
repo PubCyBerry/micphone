@@ -1,6 +1,6 @@
 [package]
 name = "micphone-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Zero-dependency no_std audio DSP (x86_64 SSE2 & AArch64 NEON assembly), ADPCM codec, lock-free jitter buffer, and wire protocol"
 

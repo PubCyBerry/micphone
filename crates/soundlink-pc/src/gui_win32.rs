@@ -2047,6 +2047,7 @@ fn connect_manual_ip(ui: &mut UiState) {
     ui.cfg.remember_peer(ip, "");
     seed_saved_peers(&ui.cfg.saved_peers);
     ui.phones_cache = list_discovered_phones();
+    ui.ip_input.clear();
     send_connect_invite(ip);
     ui.show_toast(format!("{} ({ip})", tr.toast_invited));
 }
@@ -2201,7 +2202,6 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             connect_manual_ip(&mut ui);
         }
         HitAction::ConnectPeer(ip) => {
-            ui.ip_input = ip.to_string();
             let name = ui.phones_cache.iter().find(|p| p.ip == ip).map(|p| p.name.clone()).unwrap_or_default();
             ui.cfg.remember_peer(ip, &name);
             send_connect_invite(ip);
@@ -2811,7 +2811,6 @@ pub fn focus_existing_instance() -> bool {
 
 pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, force_minimized: bool) {
     let start_min = force_minimized || cfg.start_minimized;
-    let init_ip = cfg.last_phone_ip.clone();
     let init_port = cfg.port.to_string();
     let init_pin = if cfg.pin > 0 { cfg.pin.to_string() } else { String::new() };
     let initial_phones = list_discovered_phones();
@@ -2837,7 +2836,7 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         connected_cache: Vec::new(),
         phones_cache: initial_phones,
         hit_zones: Vec::with_capacity(48),
-        ip_input: init_ip,
+        ip_input: String::new(),
         port_input: init_port,
         pin_input: init_pin,
         name_input: init_name,

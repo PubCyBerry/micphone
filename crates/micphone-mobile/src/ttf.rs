@@ -16,6 +16,8 @@ pub struct CachedGlyph {
     pub alpha: Vec<u8>,
 }
 
+pub type ExternalGlyphFn = fn(char, u16, bool) -> Option<CachedGlyph>;
+
 pub struct TtfFont {
     data: Vec<u8>,
     units_per_em: f32,
@@ -28,6 +30,7 @@ pub struct TtfFont {
     glyf_off: usize,
     hmtx_off: usize,
     cmap_fmt4_off: usize,
+    external: Option<ExternalGlyphFn>,
     cache: HashMap<(char, u16, bool), CachedGlyph>,
 }
 
@@ -53,6 +56,26 @@ fn be_u32(b: &[u8], off: usize) -> u32 {
 }
 
 impl TtfFont {
+    /// Creates a lightweight font cache backed by an OS-native glyph rasterizer
+    /// (supports full Korean Hangul, Latin, and native variable weights with minimal RAM).
+    pub fn from_external(rasterizer: ExternalGlyphFn) -> Self {
+        Self {
+            data: Vec::new(),
+            units_per_em: 1000.0,
+            ascent: 920.0,
+            descent: -240.0,
+            index_to_loc_format: 0,
+            num_glyphs: 0,
+            num_hmetrics: 0,
+            loca_off: 0,
+            glyf_off: 0,
+            hmtx_off: 0,
+            cmap_fmt4_off: 0,
+            external: Some(rasterizer),
+            cache: HashMap::with_capacity(256),
+        }
+    }
+
     pub fn load_system_font() -> Option<Self> {
         let candidates = [
             "/system/fonts/RobotoStatic-Regular.ttf",
@@ -150,6 +173,7 @@ impl TtfFont {
             glyf_off,
             hmtx_off,
             cmap_fmt4_off,
+            external: None,
             cache: HashMap::with_capacity(256),
         })
     }
@@ -436,7 +460,18 @@ impl TtfFont {
     pub fn get_glyph(&mut self, ch: char, px_size: u16, bold: bool) -> &CachedGlyph {
         let key = (ch, px_size, bold);
         if !self.cache.contains_key(&key) {
-            let g = self.rasterize_glyph(ch, px_size, bold);
+            let g = if let Some(ext) = self.external {
+                ext(ch, px_size, bold).unwrap_or_else(|| CachedGlyph {
+                    width: 0,
+                    height: 0,
+                    x_off: 0,
+                    y_off: 0,
+                    advance: (px_size as i32) / 3,
+                    alpha: Vec::new(),
+                })
+            } else {
+                self.rasterize_glyph(ch, px_size, bold)
+            };
             self.cache.insert(key, g);
         }
         self.cache.get(&key).unwrap()

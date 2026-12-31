@@ -7,10 +7,12 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::path::PathBuf;
 
+use micphone_core::i18n::{Lang, LangPref};
 use micphone_core::protocol::DEFAULT_UDP_PORT;
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    pub lang: LangPref,
     pub port: u16,
     pub pin: u32,
     pub gain_pct: u32,
@@ -30,6 +32,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            lang: LangPref::Auto,
             port: DEFAULT_UDP_PORT,
             pin: 0,
             gain_pct: 100,
@@ -64,6 +67,7 @@ impl AppConfig {
                     continue;
                 };
                 match k.trim() {
+                    "lang" => cfg.lang = LangPref::from_str(v),
                     "port" => cfg.port = v.trim().parse().unwrap_or(DEFAULT_UDP_PORT).max(1),
                     "pin" => cfg.pin = v.trim().parse().unwrap_or(0),
                     "gain_pct" => cfg.gain_pct = v.trim().parse().unwrap_or(100).clamp(10, 300),
@@ -104,7 +108,8 @@ impl AppConfig {
         }
         let peers_csv = self.saved_peers.join(",");
         let body = format!(
-            "port={}\n\
+            "lang={}\n\
+             port={}\n\
              pin={}\n\
              gain_pct={}\n\
              target_buffer_ms={}\n\
@@ -117,6 +122,7 @@ impl AppConfig {
              auto_reconnect={}\n\
              last_phone_ip={}\n\
              saved_peers={}\n",
+            self.lang.as_str(),
             self.port,
             self.pin,
             self.gain_pct,
@@ -253,6 +259,21 @@ pub fn set_windows_startup(enabled: bool, start_minimized: bool) -> Result<(), S
         };
         RegCloseKey(hkey);
         result
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetUserDefaultUILanguage() -> u16;
+}
+
+/// Detects the Windows UI language natively (`LANG_KOREAN = 0x12`).
+pub fn detect_windows_ui_lang() -> Lang {
+    let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+    if primary == 0x0012 {
+        Lang::Ko
+    } else {
+        Lang::En
     }
 }
 

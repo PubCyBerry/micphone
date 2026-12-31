@@ -10,5 +10,7 @@
 
 pub mod adpcm;
 pub mod asm_dsp;
+pub mod design;
+pub mod i18n;
 pub mod protocol;
 pub mod ringbuf;

@@ -1,16 +1,12 @@
-//! Modern AudioRelay-inspired RGBA8888 SDF Anti-Aliased Canvas + TrueType Roboto blitter.
+//! Tokenized RGBA8888 SDF Anti-Aliased Canvas + Cached Glyph Blitter for Android 13+.
 //!
-//! Uses handwritten AArch64 NEON SIMD scanline fills (`fill_rgba_u32_asm`) for interior spans
-//! and smooth subpixel SDF alpha blending on rounded cards, toggle switches, sliders, and circles.
+//! Uses handwritten AArch64 NEON SIMD scanline fills (`fill_rgba_u32_asm`) for opaque interior spans
+//! and smooth subpixel SDF alpha blending with per-element opacity for 60 FPS transitions.
 
 use micphone_core::asm_dsp::fill_rgba_u32_asm;
+use micphone_core::design::{palette, Rgb};
 
 use crate::ttf::TtfFont;
-
-#[inline]
-pub const fn rgba(r: u8, g: u8, b: u8) -> u32 {
-    0xFF00_0000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
-}
 
 #[inline]
 fn blend_rgba(dst: u32, src: u32, alpha: f32) -> u32 {
@@ -59,6 +55,24 @@ impl UiRect {
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
     }
+    #[inline]
+    pub const fn offset(self, dx: i32, dy: i32) -> Self {
+        Self {
+            x0: self.x0 + dx,
+            y0: self.y0 + dy,
+            x1: self.x1 + dx,
+            y1: self.y1 + dy,
+        }
+    }
+    #[inline]
+    pub const fn inset(self, p: i32) -> Self {
+        Self {
+            x0: self.x0 + p,
+            y0: self.y0 + p,
+            x1: self.x1 - p,
+            y1: self.y1 - p,
+        }
+    }
 }
 
 pub struct FrameCanvas<'a> {
@@ -69,11 +83,11 @@ pub struct FrameCanvas<'a> {
 }
 
 impl<'a> FrameCanvas<'a> {
-    pub fn clear(&mut self, color: u32) {
-        fill_rgba_u32_asm(self.pixels, color);
+    pub fn clear(&mut self, color: Rgb) {
+        fill_rgba_u32_asm(self.pixels, color.rgba());
     }
 
-    pub fn fill_rect(&mut self, rc: UiRect, color: u32) {
+    pub fn fill_rect(&mut self, rc: UiRect, color: Rgb) {
         let x0 = rc.x0.clamp(0, self.width);
         let x1 = rc.x1.clamp(0, self.width);
         let y0 = rc.y0.clamp(0, self.height);
@@ -81,18 +95,24 @@ impl<'a> FrameCanvas<'a> {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        let c = color.rgba();
         let span = (x1 - x0) as usize;
         for y in y0..y1 {
             let off = (y as usize) * (self.stride as usize) + (x0 as usize);
             if off + span <= self.pixels.len() {
-                fill_rgba_u32_asm(&mut self.pixels[off..off + span], color);
+                fill_rgba_u32_asm(&mut self.pixels[off..off + span], c);
             }
         }
     }
 
-    /// Smooth subpixel SDF anti-aliased rounded rectangle with crisp hairline border.
-    /// Interior horizontal spans use NEON `fill_rgba_u32_asm` for maximum speed.
-    pub fn fill_round_card(&mut self, rc: UiRect, fill: u32, border: u32, radius: f32) {
+    pub fn fill_round_card(&mut self, rc: UiRect, fill: Rgb, border: Rgb, radius: f32) {
+        self.fill_round_card_alpha(rc, fill, border, radius, 1.0);
+    }
+
+    pub fn fill_round_card_alpha(&mut self, rc: UiRect, fill: Rgb, border: Rgb, radius: f32, opacity: f32) {
+        if opacity <= 0.01 {
+            return;
+        }
         let x0 = rc.x0.clamp(0, self.width);
         let x1 = rc.x1.clamp(0, self.width);
         let y0 = rc.y0.clamp(0, self.height);
@@ -107,10 +127,11 @@ impl<'a> FrameCanvas<'a> {
         let r = radius.min(hx).min(hy).max(2.0);
         let bx = hx - r;
         let by = hy - r;
-        let bw = 2.0f32; // crisp 2px border on high-DPI mobile screens
+        let bw = 2.0f32;
         let has_border = border != fill;
+        let fill_c = fill.rgba();
+        let border_c = border.rgba();
 
-        // Fast-path middle interior band (y outside rounded corners)
         let corner_pad = (r.ceil() as i32) + 3;
         let mid_y0 = (rc.y0 + corner_pad).max(y0);
         let mid_y1 = (rc.y1 - corner_pad).min(y1);
@@ -119,12 +140,11 @@ impl<'a> FrameCanvas<'a> {
 
         for y in y0..y1 {
             let row_base = (y as usize) * (self.stride as usize);
-            if y >= mid_y0 && y < mid_y1 && inner_x1 > inner_x0 {
-                // Fast NEON fill across full interior width, only edge pixels blended
+            if opacity >= 0.995 && y >= mid_y0 && y < mid_y1 && inner_x1 > inner_x0 {
                 let off = row_base + (inner_x0 as usize);
                 let span = (inner_x1 - inner_x0) as usize;
                 if off + span <= self.pixels.len() {
-                    fill_rgba_u32_asm(&mut self.pixels[off..off + span], fill);
+                    fill_rgba_u32_asm(&mut self.pixels[off..off + span], fill_c);
                 }
                 let py = (y as f32 + 0.5 - cy).abs() - by;
                 let py_pos = py.max(0.0);
@@ -135,10 +155,9 @@ impl<'a> FrameCanvas<'a> {
                     if d < 0.8 {
                         let outer = (0.5 - d).clamp(0.0, 1.0);
                         let col = if has_border {
-                            let inner = (-bw - d).clamp(0.0, 1.0);
-                            blend_rgba(border, fill, inner)
+                            blend_rgba(border_c, fill_c, (-bw - d).clamp(0.0, 1.0))
                         } else {
-                            fill
+                            fill_c
                         };
                         let idx = row_base + (x as usize);
                         self.pixels[idx] = blend_rgba(self.pixels[idx], col, outer);
@@ -154,14 +173,18 @@ impl<'a> FrameCanvas<'a> {
                 let px_pos = px.max(0.0);
                 let d = (px_pos * px_pos + py_pos * py_pos).sqrt() + px.max(py).min(0.0) - r;
                 if d <= -(bw + 0.8) {
-                    self.pixels[row_base + (x as usize)] = fill;
-                } else if d < 0.8 {
-                    let outer = (0.5 - d).clamp(0.0, 1.0);
-                    let col = if has_border {
-                        let inner = (-bw - d).clamp(0.0, 1.0);
-                        blend_rgba(border, fill, inner)
+                    let idx = row_base + (x as usize);
+                    self.pixels[idx] = if opacity >= 0.995 {
+                        fill_c
                     } else {
-                        fill
+                        blend_rgba(self.pixels[idx], fill_c, opacity)
+                    };
+                } else if d < 0.8 {
+                    let outer = (0.5 - d).clamp(0.0, 1.0) * opacity;
+                    let col = if has_border {
+                        blend_rgba(border_c, fill_c, (-bw - d).clamp(0.0, 1.0))
+                    } else {
+                        fill_c
                     };
                     let idx = row_base + (x as usize);
                     self.pixels[idx] = blend_rgba(self.pixels[idx], col, outer);
@@ -170,11 +193,19 @@ impl<'a> FrameCanvas<'a> {
         }
     }
 
-    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: u32) {
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb) {
+        self.fill_circle_alpha(cx, cy, r, color, 1.0);
+    }
+
+    pub fn fill_circle_alpha(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, opacity: f32) {
+        if opacity <= 0.01 || r <= 0.4 {
+            return;
+        }
         let x0 = ((cx - r - 1.5).floor() as i32).clamp(0, self.width);
         let x1 = ((cx + r + 1.5).ceil() as i32).clamp(0, self.width);
         let y0 = ((cy - r - 1.5).floor() as i32).clamp(0, self.height);
         let y1 = ((cy + r + 1.5).ceil() as i32).clamp(0, self.height);
+        let c = color.rgba();
         for y in y0..y1 {
             let dy = (y as f32 + 0.5) - cy;
             let row = (y as usize) * (self.stride as usize);
@@ -182,25 +213,33 @@ impl<'a> FrameCanvas<'a> {
                 let dx = (x as f32 + 0.5) - cx;
                 let d = (dx * dx + dy * dy).sqrt() - r;
                 if d <= -0.8 {
-                    self.pixels[row + (x as usize)] = color;
+                    let idx = row + (x as usize);
+                    self.pixels[idx] = if opacity >= 0.995 {
+                        c
+                    } else {
+                        blend_rgba(self.pixels[idx], c, opacity)
+                    };
                 } else if d < 0.8 {
                     let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], color, 0.5 - d);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, (0.5 - d) * opacity);
                 }
             }
         }
     }
 
-    pub fn draw_divider(&mut self, x0: i32, x1: i32, y: i32, color: u32) {
+    pub fn draw_divider(&mut self, x0: i32, x1: i32, y: i32, color: Rgb) {
         self.fill_rect(UiRect::new(x0, y, x1, y + 2), color);
     }
 
-    pub fn draw_radio_dot(&mut self, cx: f32, cy: f32, r: f32, active: bool, accent: u32, border: u32) {
+    /// Spring-animated radio indicator (`active_t` animates 0.0 -> 1.0).
+    pub fn draw_radio_dot(&mut self, cx: f32, cy: f32, r: f32, active_t: f32, opacity: f32) {
+        let t = active_t.clamp(0.0, 1.0);
+        let ring_col = palette::BORDER_HOVER.lerp(palette::ACCENT, t).rgba();
+        let dot_col = palette::ACCENT.rgba();
         let x0 = ((cx - r - 2.0).floor() as i32).clamp(0, self.width);
         let x1 = ((cx + r + 2.0).ceil() as i32).clamp(0, self.width);
         let y0 = ((cy - r - 2.0).floor() as i32).clamp(0, self.height);
         let y1 = ((cy + r + 2.0).ceil() as i32).clamp(0, self.height);
-        let ring_col = if active { accent } else { border };
         let ring_w = (r * 0.24).max(2.5);
         for y in y0..y1 {
             let dy = (y as f32 + 0.5) - cy;
@@ -211,21 +250,57 @@ impl<'a> FrameCanvas<'a> {
                 let d_ring = (dist - (r - ring_w * 0.5)).abs() - ring_w * 0.5;
                 if d_ring < 0.8 {
                     let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], ring_col, 0.5 - d_ring);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], ring_col, (0.5 - d_ring) * opacity);
                 }
-                if active {
-                    let d_dot = dist - r * 0.48;
+                if t > 0.02 {
+                    let d_dot = dist - r * 0.50 * t;
                     if d_dot < 0.8 {
                         let idx = row + (x as usize);
-                        self.pixels[idx] = blend_rgba(self.pixels[idx], accent, 0.5 - d_dot);
+                        self.pixels[idx] = blend_rgba(self.pixels[idx], dot_col, (0.5 - d_dot) * opacity);
                     }
                 }
             }
         }
     }
 
-    /// Official 2-color Concept C "Beacon Mic" SDF icon rendered crisp at any pixel size.
-    pub fn draw_beacon_mic(&mut self, rc: UiRect, fg: u32) {
+    /// Spring-animated pill toggle switch (`pos` animates 0.0 -> 1.0).
+    pub fn toggle_switch(&mut self, rc: UiRect, pos: f32, opacity: f32) {
+        let p = pos.clamp(0.0, 1.0);
+        let h = rc.h() as f32;
+        let bg = palette::SUBTLE.lerp(palette::ACCENT, p);
+        let bd = palette::BORDER.lerp(palette::ACCENT, p);
+        self.fill_round_card_alpha(rc, bg, bd, h * 0.5, opacity);
+        let cy = (rc.y0 + rc.y1) as f32 * 0.5;
+        let cx_off = rc.x0 as f32 + h * 0.5;
+        let cx_on = rc.x1 as f32 - h * 0.5;
+        let cx = cx_off + (cx_on - cx_off) * p;
+        self.fill_circle_alpha(cx, cy, h * 0.36, palette::KNOB, opacity);
+    }
+
+    /// Animated slider with glowing drag halo expansion.
+    pub fn slider(&mut self, rc: UiRect, frac: f32, accent: Rgb, halo_t: f32, opacity: f32) {
+        let f = frac.clamp(0.0, 1.0);
+        let cy = (rc.y0 + rc.y1) / 2;
+        let th = (rc.h() / 5).max(8);
+        let track = UiRect::new(rc.x0, cy - th / 2, rc.x1, cy + th / 2);
+        self.fill_round_card_alpha(track, palette::WELL, palette::BORDER, (th as f32) * 0.5, opacity);
+        let thumb_x = rc.x0 + (((rc.w() as f32) * f) as i32);
+        if thumb_x > rc.x0 + th {
+            let filled = UiRect::new(rc.x0, cy - th / 2, thumb_x, cy + th / 2);
+            self.fill_round_card_alpha(filled, accent, accent, (th as f32) * 0.5, opacity);
+        }
+        let tr = (rc.h() as f32 * 0.33).clamp(14.0, 25.0);
+        if halo_t > 0.02 {
+            self.fill_circle_alpha(thumb_x as f32, cy as f32, tr + halo_t * tr * 0.75, accent, 0.24 * halo_t * opacity);
+        }
+        self.fill_circle_alpha(thumb_x as f32, cy as f32, tr + halo_t * 2.5, palette::KNOB, opacity);
+        self.fill_circle_alpha(thumb_x as f32, cy as f32, tr * 0.50, accent, opacity);
+    }
+
+    pub fn draw_beacon_mic(&mut self, rc: UiRect, fg: Rgb, opacity: f32) {
+        if opacity <= 0.01 {
+            return;
+        }
         let x0 = rc.x0.clamp(0, self.width);
         let x1 = rc.x1.clamp(0, self.width);
         let y0 = rc.y0.clamp(0, self.height);
@@ -236,6 +311,7 @@ impl<'a> FrameCanvas<'a> {
         let inv_w = 108.0 / (rc.w().max(1) as f32);
         let inv_h = 108.0 / (rc.h().max(1) as f32);
         let px_unit = inv_w.max(inv_h);
+        let c = fg.rgba();
         for y in y0..y1 {
             let uy = ((y - rc.y0) as f32 + 0.5) * inv_h;
             let row = (y as usize) * (self.stride as usize);
@@ -243,16 +319,15 @@ impl<'a> FrameCanvas<'a> {
                 let ux = ((x - rc.x0) as f32 + 0.5) * inv_w;
                 let d = sdf_beacon_mic(ux, uy);
                 if d < px_unit {
-                    let cov = (0.5 - d / px_unit).clamp(0.0, 1.0);
+                    let cov = (0.5 - d / px_unit).clamp(0.0, 1.0) * opacity;
                     let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], fg, cov);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, cov);
                 }
             }
         }
     }
 
-    /// Crisp minimalist bottom-bar SDF icons: 0 = Connect (beacon), 1 = Audio (equalizer), 2 = Settings (sliders).
-    pub fn draw_tab_icon(&mut self, rc: UiRect, kind: u8, color: u32) {
+    pub fn draw_tab_icon(&mut self, rc: UiRect, kind: u8, color: Rgb) {
         let x0 = rc.x0.clamp(0, self.width);
         let x1 = rc.x1.clamp(0, self.width);
         let y0 = rc.y0.clamp(0, self.height);
@@ -263,6 +338,7 @@ impl<'a> FrameCanvas<'a> {
         let inv_w = 24.0 / (rc.w().max(1) as f32);
         let inv_h = 24.0 / (rc.h().max(1) as f32);
         let px_u = inv_w.max(inv_h);
+        let c = color.rgba();
         for y in y0..y1 {
             let uy = ((y - rc.y0) as f32 + 0.5) * inv_h;
             let row = (y as usize) * (self.stride as usize);
@@ -270,7 +346,6 @@ impl<'a> FrameCanvas<'a> {
                 let ux = ((x - rc.x0) as f32 + 0.5) * inv_w;
                 let d = match kind {
                     0 => {
-                        // Connect: mini mic + signal dot/arc
                         let mut v = sdf_rbox(ux, uy, 10.5, 10.0, 3.0, 5.2, 3.0);
                         v = v.min(sdf_arc(ux, uy, 10.5, 12.0, 5.4, 12.0, 168.0, 1.15));
                         v = v.min(sdf_seg(ux, uy, 10.5, 17.4, 10.5, 20.4) - 1.15);
@@ -279,14 +354,12 @@ impl<'a> FrameCanvas<'a> {
                         v
                     }
                     1 => {
-                        // Audio: 3 clean vertical equalizer pills
                         let mut v = sdf_rbox(ux, uy, 6.0, 12.0, 1.5, 4.5, 1.5);
                         v = v.min(sdf_rbox(ux, uy, 12.0, 12.0, 1.5, 7.8, 1.5));
                         v = v.min(sdf_rbox(ux, uy, 18.0, 12.0, 1.5, 5.4, 1.5));
                         v
                     }
                     _ => {
-                        // Settings: 2 clean horizontal slider tracks with knobs
                         let mut v = sdf_seg(ux, uy, 4.0, 8.5, 20.0, 8.5) - 1.1;
                         v = v.min(sdf_seg(ux, uy, 4.0, 15.5, 20.0, 15.5) - 1.1);
                         let d1 = ((ux - 14.5).powi(2) + (uy - 8.5).powi(2)).sqrt() - 2.6;
@@ -297,43 +370,10 @@ impl<'a> FrameCanvas<'a> {
                 if d < px_u {
                     let cov = (0.5 - d / px_u).clamp(0.0, 1.0);
                     let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], color, cov);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, cov);
                 }
             }
         }
-    }
-
-    pub fn toggle_switch(&mut self, rc: UiRect, on: bool, accent: u32, off_bg: u32, border: u32) {
-        let h = rc.h() as f32;
-        self.fill_round_card(
-            rc,
-            if on { accent } else { off_bg },
-            if on { accent } else { border },
-            h * 0.5,
-        );
-        let cy = (rc.y0 + rc.y1) as f32 * 0.5;
-        let cx = if on {
-            rc.x1 as f32 - h * 0.5
-        } else {
-            rc.x0 as f32 + h * 0.5
-        };
-        self.fill_circle(cx, cy, h * 0.36, rgba(244, 246, 250));
-    }
-
-    pub fn slider(&mut self, rc: UiRect, frac: f32, accent: u32, track_bg: u32, border: u32) {
-        let f = frac.clamp(0.0, 1.0);
-        let cy = (rc.y0 + rc.y1) / 2;
-        let th = (rc.h() / 5).max(8);
-        let track = UiRect::new(rc.x0, cy - th / 2, rc.x1, cy + th / 2);
-        self.fill_round_card(track, track_bg, border, (th as f32) * 0.5);
-        let thumb_x = rc.x0 + (((rc.w() as f32) * f) as i32);
-        if thumb_x > rc.x0 + th {
-            let filled = UiRect::new(rc.x0, cy - th / 2, thumb_x, cy + th / 2);
-            self.fill_round_card(filled, accent, accent, (th as f32) * 0.5);
-        }
-        let tr = (rc.h() as f32 * 0.34).clamp(14.0, 26.0);
-        self.fill_circle(thumb_x as f32, cy as f32, tr, rgba(244, 246, 250));
-        self.fill_circle(thumb_x as f32, cy as f32, tr * 0.52, accent);
     }
 
     pub fn draw_text_ttf(
@@ -344,12 +384,12 @@ impl<'a> FrameCanvas<'a> {
         text: &str,
         px_size: u16,
         bold: bool,
-        color: u32,
+        color: Rgb,
     ) {
-        self.draw_text_ttf_clipped(font, x, top_y, self.width - 8, text, px_size, bold, color);
+        self.draw_text_ttf_alpha(font, x, top_y, self.width - 8, text, px_size, bold, color, 1.0);
     }
 
-    pub fn draw_text_ttf_clipped(
+    pub fn draw_text_ttf_alpha(
         &mut self,
         font: &mut Option<TtfFont>,
         x: i32,
@@ -358,13 +398,18 @@ impl<'a> FrameCanvas<'a> {
         text: &str,
         px_size: u16,
         bold: bool,
-        color: u32,
+        color: Rgb,
+        opacity: f32,
     ) {
+        if opacity <= 0.01 {
+            return;
+        }
         let Some(f) = font.as_mut() else {
             return;
         };
         let baseline = top_y + f.line_ascent(px_size);
         let clip_x = max_x.min(self.width);
+        let c = color.rgba();
         let mut pen_x = x;
         for ch in text.chars() {
             let g = f.get_glyph(ch, px_size, bold);
@@ -390,7 +435,7 @@ impl<'a> FrameCanvas<'a> {
                         if a_u8 > 3 {
                             let idx = dst_row + (px as usize);
                             self.pixels[idx] =
-                                blend_rgba(self.pixels[idx], color, (a_u8 as f32) / 255.0);
+                                blend_rgba(self.pixels[idx], c, ((a_u8 as f32) / 255.0) * opacity);
                         }
                     }
                 }
@@ -406,8 +451,24 @@ impl<'a> FrameCanvas<'a> {
         text: &str,
         px_size: u16,
         bold: bool,
-        color: u32,
+        color: Rgb,
     ) {
+        self.draw_text_centered_ttf_alpha(font, rc, text, px_size, bold, color, 1.0);
+    }
+
+    pub fn draw_text_centered_ttf_alpha(
+        &mut self,
+        font: &mut Option<TtfFont>,
+        rc: UiRect,
+        text: &str,
+        px_size: u16,
+        bold: bool,
+        color: Rgb,
+        opacity: f32,
+    ) {
+        if opacity <= 0.01 {
+            return;
+        }
         let (tw, ascent, cap_h) = if let Some(f) = font.as_mut() {
             (
                 f.measure_width(text, px_size, bold),
@@ -418,10 +479,9 @@ impl<'a> FrameCanvas<'a> {
             return;
         };
         let x = rc.x0 + ((rc.w() - tw) / 2).max(4);
-        // Optical vertical centering: places baseline so cap-height sits dead-center inside `rc`
         let baseline = rc.y0 + (rc.h() + cap_h) / 2;
         let top_y = baseline - ascent;
-        self.draw_text_ttf_clipped(font, x, top_y, rc.x1 - 4, text, px_size, bold, color);
+        self.draw_text_ttf_alpha(font, x, top_y, rc.x1 - 4, text, px_size, bold, color, opacity);
     }
 }
 

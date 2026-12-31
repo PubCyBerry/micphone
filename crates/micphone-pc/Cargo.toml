@@ -1,6 +1,6 @@
 [package]
 name = "micphone-pc"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Zero-dependency native Windows wireless microphone receiver (WASAPI + Win32 GUI/Tray + x86_64 SSE2 Assembly)"
 

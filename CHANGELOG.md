@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/PubCyBerry/micphone/compare/v0.4.0...v0.5.0) (2026-12-31)
+
+
+### Features
+
+* **audio:** add spectral denoiser, keyboard suppression, multi-device routing, and smooth Vsync animations ([6dc5f4a](https://github.com/PubCyBerry/micphone/commit/6dc5f4ade8b69f7efb45e28fe9b13452197bb4d7))
+
 ## [0.4.0](https://github.com/PubCyBerry/micphone/compare/v0.3.0...v0.4.0) (2026-12-31)
 
 

@@ -1614,14 +1614,20 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
                 _ => tr.pc_mode_connected,
             };
             let khz = c.sample_rate / 1000;
-            if c.rtt_ms > 0.0 {
-                format!("{} · {} ({}) · {} kHz {} · {:.1} ms", c.name, c.ip, c.transport, khz, mode_lbl, c.rtt_ms)
+            let ip_s = c.ip.to_string();
+            let dev_tag = if c.name.contains(&ip_s) {
+                format!("{} ({})", c.name, c.transport)
             } else {
-                format!("{} · {} ({}) · {} kHz {}", c.name, c.ip, c.transport, khz, mode_lbl)
+                format!("{} | {} ({})", c.name, ip_s, c.transport)
+            };
+            if c.rtt_ms > 0.0 {
+                format!("{dev_tag} | {} kHz {} | {:.1} ms", khz, mode_lbl, c.rtt_ms)
+            } else {
+                format!("{dev_tag} | {} kHz {}", khz, mode_lbl)
             }
         } else {
             let names: Vec<&str> = connected.iter().map(|c| c.name.as_str()).collect();
-            format!("{} ({}) · {}", tr.pc_connected_count, connected.len(), names.join(" + "))
+            format!("{} ({}) | {}", tr.pc_connected_count, connected.len(), names.join(" + "))
         };
         draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(40), s(220), w - pad - s(96), s(244)).offset_y(dy), &line, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         let stop_rc = RECT::new(w - pad - s(88), s(218), w - pad - s(16), s(246)).offset_y(dy);
@@ -1649,18 +1655,20 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
             FONT_BOLD,
             txt_pri,
             RECT::new(pad + s(40), s(220), w - pad - s(16), s(244)).offset_y(dy),
-            &format!("{} {port}  ·  {primary_ip}", tr.pc_ready_on_port),
+            &format!("{} {port} | {primary_ip}", tr.pc_ready_on_port),
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
     }
 
-    // Smooth Animated VU Meter with Peak-Hold
+    // Smooth Animated VU Meter with Symmetrical Horizontal Centering & Peak-Hold
     let vu_rc = RECT::new(pad + s(16), s(258), w - pad - s(16), s(284)).offset_y(dy);
     cv.round_rect_alpha(vu_rc, palette::WELL, palette::BORDER, s(radius::SM) as f32, alpha);
     let segs = 36;
     let inner_w = vu_rc.right - vu_rc.left - s(12);
     let seg_gap = s(3).max(2);
-    let seg_w = ((inner_w / segs) - seg_gap).max(3);
+    let seg_w = ((inner_w - (segs - 1) * seg_gap) / segs).max(3);
+    let total_segs_w = segs * seg_w + (segs - 1) * seg_gap;
+    let vu_start_x = vu_rc.left + ((vu_rc.right - vu_rc.left) - total_segs_w) / 2;
     let lit = (ui.anim.vu_level * (segs as f32)).round() as i32;
     let peak_idx = if ui.anim.vu_peak > 0.03 {
         ((ui.anim.vu_peak * (segs as f32)).round() as i32 - 1).clamp(0, segs - 1)
@@ -1668,7 +1676,7 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         -1
     };
     for i in 0..segs {
-        let sx = vu_rc.left + s(6) + i * (seg_w + seg_gap);
+        let sx = vu_start_x + i * (seg_w + seg_gap);
         let sr = RECT::new(sx, vu_rc.top + s(5), sx + seg_w, vu_rc.bottom - s(5));
         let col = if i < lit || i == peak_idx {
             if i > 30 { palette::DANGER } else if i > 23 { palette::WARN } else { palette::LIVE }
@@ -1710,9 +1718,9 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         _ => tr.label_off,
     };
     let sub_info = if is_live {
-        format!("{} {target_ms} ms   ·   {lost} {}   ·   {}: {denoise_tag}", tr.pc_buffer_lbl, tr.pc_dropped_lbl, tr.pc_env_denoise)
+        format!("{} {target_ms} ms | {lost} {} | {}: {denoise_tag}", tr.pc_buffer_lbl, tr.pc_dropped_lbl, tr.pc_env_denoise)
     } else {
-        format!("{} {target_ms} ms   ·   {}", tr.pc_buffer_lbl, tr.pc_waiting_for_phone)
+        format!("{} {target_ms} ms | {}", tr.pc_buffer_lbl, tr.pc_waiting_for_phone)
     };
     draw_str(hdc, FONT_SUB, palette::TEXT_TERTIARY, RECT::new(pad + s(16), s(336), w - pad - s(16), s(356)).offset_y(dy), &sub_info, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
 
@@ -1773,13 +1781,19 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
 
         let khz = c.sample_rate / 1000;
         let sub = if c.muted {
-            format!("{}  ·  {} kHz", tr.pc_mode_muted, khz)
+            format!("{} | {} kHz", tr.pc_mode_muted, khz)
         } else if c.rtt_ms > 0.0 {
-            format!("{}  ·  {} kHz  ·  {:.1} ms", tr.btn_active, khz, c.rtt_ms)
+            format!("{} | {} kHz | {:.1} ms", tr.btn_active, khz, c.rtt_ms)
         } else {
-            format!("{}  ·  {} kHz", tr.btn_active, khz)
+            format!("{} | {} kHz", tr.btn_active, khz)
         };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(28), row.top + s(6), row.right - s(172), row.top + s(26)), &format!("{}  ·  {} ({})", c.name, c.ip, c.transport), DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
+        let ip_s = c.ip.to_string();
+        let row_title = if c.name.contains(&ip_s) {
+            format!("{} ({})", c.name, c.transport)
+        } else {
+            format!("{} | {} ({})", c.name, ip_s, c.transport)
+        };
+        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(28), row.top + s(6), row.right - s(172), row.top + s(26)), &row_title, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
         draw_str(hdc, FONT_SUB, if c.muted { palette::WARN } else { palette::LIVE_TEXT }, RECT::new(row.left + s(28), row.top + s(26), row.right - s(172), row.bottom - s(4)), &sub, DT_SINGLELINE | DT_LEFT);
 
         // Per-device Mute button
@@ -1826,7 +1840,13 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         cv.round_rect_alpha(row, palette::WELL, palette::BORDER, s(radius::MD) as f32, alpha);
 
         let badge = if p.app_ready { tr.pc_badge_ready } else if p.saved { tr.pc_badge_saved } else { tr.pc_badge_recent };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(14), row.top + s(6), row.right - s(106), row.top + s(26)), &format!("{}  ·  {} ({})", p.name, p.ip, p.transport), DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
+        let ip_s = p.ip.to_string();
+        let peer_title = if p.name.contains(&ip_s) {
+            format!("{} ({})", p.name, p.transport)
+        } else {
+            format!("{} | {} ({})", p.name, ip_s, p.transport)
+        };
+        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(14), row.top + s(6), row.right - s(106), row.top + s(26)), &peer_title, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
         draw_str(hdc, FONT_SUB, if p.app_ready { palette::LIVE_TEXT } else { txt_sec }, RECT::new(row.left + s(14), row.top + s(26), row.right - s(106), row.bottom - s(4)), badge, DT_SINGLELINE | DT_LEFT);
 
         let cbtn = RECT::new(row.right - s(94), row.top + s(9), row.right - s(10), row.bottom - s(9));
@@ -2021,10 +2041,10 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
     let txt_pri = palette::CANVAS.lerp(palette::TEXT_PRIMARY, alpha);
     let txt_sec = palette::CANVAS.lerp(palette::TEXT_SECONDARY, alpha);
 
-    // Card 1: General Preferences + Gliding Language Switcher
-    let c1 = RECT::new(pad, s(80), w - pad, s(356)).offset_y(dy);
+    // Card 1: General Preferences + Gliding Language Switcher (uniform 14px top/bottom, 12px inter-card gap)
+    let c1 = RECT::new(pad, s(80), w - pad, s(358)).offset_y(dy);
     cv.round_rect_alpha(c1, palette::SURFACE, palette::BORDER, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(93), s(260), s(117)).offset_y(dy), tr.pc_general, DT_SINGLELINE | DT_LEFT);
+    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(94), s(260), s(118)).offset_y(dy), tr.pc_general, DT_SINGLELINE | DT_LEFT);
 
     let toggles = [
         (tr.pc_startup, tr.pc_startup_sub, ui.anim.sw_boot.value, HitAction::ToggleStartOnBoot),
@@ -2076,7 +2096,7 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
     // Card 2: Network & Security
     let c2 = RECT::new(pad, s(370), w - pad, s(674)).offset_y(dy);
     cv.round_rect_alpha(c2, palette::SURFACE, palette::BORDER, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(383), s(360), s(407)).offset_y(dy), tr.pc_net_sec, DT_SINGLELINE | DT_LEFT);
+    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(384), s(360), s(408)).offset_y(dy), tr.pc_net_sec, DT_SINGLELINE | DT_LEFT);
 
     let quit_rc = RECT::new(w - pad - s(88), s(380), w - pad - s(16), s(408)).offset_y(dy);
     let qh = ui.hover_for(HitAction::QuitApp);
@@ -2149,6 +2169,14 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
         draw_str(hdc, FONT_SUB, txt_pri, cp_rc, tr.btn_copy, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         ui.hit_zones.push(HitZone { rect: cp_rc, action: HitAction::CopyAdapterIp(iface.ip) });
     }
+    draw_str(
+        hdc,
+        FONT_SUB,
+        palette::TEXT_TERTIARY,
+        RECT::new(pad + s(16), s(646), w - pad - s(16), s(666)).offset_y(dy),
+        tr.pc_vpn_tip_short,
+        DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
+    );
 }
 
 fn apply_slider_drag(ui: &mut UiState, which: DragSlider, x: i32) {
@@ -2414,7 +2442,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                 if let (Some(mid), Some(mname)) = (dev.paired_mic_id, dev.paired_mic_name) {
                     drop(ui);
                     let (ok, msg) = match probe_virtual_loopback(&dev.id, &mid) {
-                        Ok(p) if p > 0.01 => (true, format!("{} · {mname}", tr.pc_test_ok_prefix)),
+                        Ok(p) if p > 0.01 => (true, format!("{} | {mname}", tr.pc_test_ok_prefix)),
                         Ok(_) => (false, tr.pc_test_no_sig.to_string()),
                         Err(e) => (false, e),
                     };
@@ -2495,7 +2523,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             let port = STATE.port.load(Ordering::Relaxed);
             let txt = format!("{ip}:{port}");
             copy_to_clipboard(hwnd, &txt);
-            ui.show_toast(format!("{} · {txt}", tr.toast_copied));
+            ui.show_toast(format!("{} | {txt}", tr.toast_copied));
         }
         HitAction::HideToTray => {
             drop(ui);

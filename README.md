@@ -6,18 +6,18 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/PubCyBerry/micphone/ci.yml?style=flat-square&label=build)](https://github.com/PubCyBerry/micphone/actions)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%2010%2B%20%7C%20Android%2013%2B-181C25?style=flat-square)](#compatibility)
 
-MicPhone streams crisp microphone audio between your Android devices and Windows PCs over **Wi-Fi, Ethernet, USB tethering, or VPN (Tailscale, WireGuard, etc.)** — with no cloud servers, no accounts, and no background bloat.
+MicPhone streams crisp microphone audio between your Android devices and Windows PCs over **Wi-Fi, Ethernet, USB tethering, or VPN (Tailscale, WireGuard, etc.)**, with no cloud servers, no accounts, and no background bloat.
 
 ---
 
 ## Highlights
 
-- **Smart Noise & Keyboard Suppression** — Built-in real-time spectral ambient noise removal (`Off` / `Balanced` / `Strong`) and dedicated mechanical keyboard typing & mouse click suppression, plus an adjustable noise gate and peak protection.
-- **Audio Quality, Uncompressed & Low-Latency Control** — Independently pick your sample rate (`16 kHz` / `24 kHz` / `48 kHz`), switch live between **Uncompressed lossless PCM** and bandwidth-saving compressed audio, and tune frame & jitter buffers (`5 ms` / `10 ms` / `20 ms` on Android, `5–150 ms` on Windows).
-- **Flexible Multi-Device Routing** — Connect `1 PC ↔ 1 Phone`, mix **`2+ Phones / Tablets → 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone → 2+ PCs`** at once with a single tap.
-- **Works on Any Network** — Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
-- **Built for Daily Use** — Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, screen-off background support, and built-in loopback test.
-- **Fluid, Calm Interface (EN / 한국어)** — Unified low-fatigue dark design system with hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery) and automatic **English & 한국어** localization.
+- **Smart Noise & Keyboard Suppression**: Built-in real-time spectral ambient noise removal (`Off` / `Balanced` / `Strong`) and dedicated mechanical keyboard typing & mouse click suppression, plus an adjustable noise gate and peak protection.
+- **Audio Quality, Uncompressed & Low-Latency Control**: Independently pick your sample rate (`16 kHz` / `24 kHz` / `48 kHz`), switch live between **Uncompressed lossless PCM** and bandwidth-saving compressed audio, and tune frame & jitter buffers (`5 ms` / `10 ms` / `20 ms` on Android, `5-150 ms` on Windows).
+- **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
+- **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
+- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, screen-off background support, and built-in loopback test.
+- **Fluid, Calm Interface (EN / 한국어)**: Unified low-fatigue dark design system with hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery) and automatic **English & 한국어** localization.
 
 ---
 
@@ -30,7 +30,7 @@ MicPhone streams crisp microphone audio between your Android devices and Windows
 2. **Install on Android**
    - Download and install `micphone-mobile.apk` from [GitHub Releases](https://github.com/PubCyBerry/micphone/releases/latest).
 3. **Connect (Single or Multi-Device)**
-   - Open MicPhone on both devices. On the same Wi-Fi or USB connection, devices appear automatically — tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
+   - Open MicPhone on both devices. On the same Wi-Fi or USB connection, devices appear automatically: tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
    - Over VPN (such as Tailscale) or another subnet, enter the IP shown on screen once; MicPhone remembers it for quick reconnection.
 
 ---

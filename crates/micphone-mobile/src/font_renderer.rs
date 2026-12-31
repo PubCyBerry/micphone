@@ -539,6 +539,42 @@ impl<'a> FrameCanvas<'a> {
         let top_y = baseline - ascent;
         self.draw_text_ttf_alpha(font, x, top_y, rc.x1 - 4, text, px_size, bold, color, opacity);
     }
+
+    /// Left-aligned single-line text optically centered vertically inside `rc` with explicit `left_pad` & `right_pad`.
+    pub fn draw_text_vcenter_left_ttf_alpha(
+        &mut self,
+        font: &mut Option<TtfFont>,
+        rc: UiRect,
+        left_pad: i32,
+        right_pad: i32,
+        text: &str,
+        px_size: u16,
+        bold: bool,
+        color: Rgb,
+        opacity: f32,
+    ) {
+        if opacity <= 0.01 || rc.y1 <= self.clip_y0 || rc.y0 >= self.clip_y1 {
+            return;
+        }
+        let (ascent, cap_h) = if let Some(f) = font.as_mut() {
+            (f.line_ascent(px_size), f.cap_height(px_size))
+        } else {
+            return;
+        };
+        let baseline = rc.y0 + (rc.h() + cap_h) / 2;
+        let top_y = baseline - ascent;
+        self.draw_text_ttf_alpha(
+            font,
+            rc.x0 + left_pad,
+            top_y,
+            rc.x1 - right_pad,
+            text,
+            px_size,
+            bold,
+            color,
+            opacity,
+        );
+    }
 }
 
 #[inline]

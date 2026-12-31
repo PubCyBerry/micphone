@@ -17,11 +17,15 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use soundlink_core::design::{approach, ease_out_cubic, radius, Rgb, Spring, ThemeColors, ThemeMode};
+use soundlink_core::components::{self, Canvas, LinkState, Look, Rect, Tone};
+use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
 use soundlink_core::icons::{
     brand_badge_sdf, brand_mark_sdf, icon_sdf, transport_icon, Icon, BRAND_BG, BRAND_BOX, BRAND_FG,
 };
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
+use soundlink_core::motion::{
+    selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, FADE_RATE, PULSE_RATE,
+};
 use soundlink_core::protocol::{is_device_name_char, MAX_DEVICE_NAME_BYTES};
 
 use crate::config::{
@@ -152,13 +156,16 @@ const BASE_H: i32 = 668;
 // Logical layout grid shared by every tab.
 const CARD_L: i32 = 20;
 const CARD_R: i32 = BASE_W - CARD_L;
-const COL_L: i32 = CARD_L + 16;
-const COL_R: i32 = CARD_R - 16;
+const COL_L: i32 = CARD_L + space::CARD_PAD;
+const COL_R: i32 = CARD_R - space::CARD_PAD;
 /// Second column: everything that follows a 32 px leading control.
 const COL_2: i32 = COL_L + 40;
 const ROW_H: i32 = 40;
 const SEG_W: i32 = 228;
 const SLIDER_KNOB_R: i32 = 8;
+const HEADER_H: i32 = 60;
+const MAX_ENTRIES: usize = 3;
+const BUFFER_PRESETS: [u32; 3] = [10, 25, 60];
 
 #[repr(C)]
 struct WNDCLASSW {
@@ -194,14 +201,6 @@ impl RECT {
     #[inline]
     const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
         Self { left, top, right, bottom }
-    }
-    #[inline]
-    fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.left && x < self.right && y >= self.top && y < self.bottom
-    }
-    #[inline]
-    fn offset_y(self, dy: i32) -> Self {
-        Self { left: self.left, top: self.top + dy, right: self.right, bottom: self.bottom + dy }
     }
 }
 
@@ -347,6 +346,7 @@ extern "system" {
     ) -> HBITMAP;
     fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     fn DeleteDC(hdc: HDC) -> i32;
+    fn GdiFlush() -> i32;
     fn DeleteObject(ho: HGDIOBJ) -> i32;
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
@@ -588,11 +588,11 @@ impl<'a> DibCanvas<'a> {
         self.px.fill(color.bgra());
     }
 
-    fn fill_rect_solid(&mut self, rc: RECT, color: Rgb) {
-        let x0 = rc.left.clamp(0, self.w);
-        let x1 = rc.right.clamp(0, self.w);
-        let y0 = rc.top.clamp(0, self.h);
-        let y1 = rc.bottom.clamp(0, self.h);
+    fn fill_rect_solid(&mut self, rc: Rect, color: Rgb) {
+        let x0 = rc.x0.clamp(0, self.w);
+        let x1 = rc.x1.clamp(0, self.w);
+        let y0 = rc.y0.clamp(0, self.h);
+        let y1 = rc.y1.clamp(0, self.h);
         let c = color.bgra();
         for y in y0..y1 {
             let off = (y * self.w) as usize;
@@ -600,21 +600,21 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn round_rect_alpha(&mut self, rc: RECT, fill: Rgb, border: Rgb, rad: f32, opacity: f32) {
+    fn round_rect_alpha(&mut self, rc: Rect, fill: Rgb, border: Rgb, rad: f32, opacity: f32) {
         if opacity <= 0.01 {
             return;
         }
-        let x0 = rc.left.clamp(0, self.w);
-        let x1 = rc.right.clamp(0, self.w);
-        let y0 = rc.top.clamp(0, self.h);
-        let y1 = rc.bottom.clamp(0, self.h);
+        let x0 = rc.x0.clamp(0, self.w);
+        let x1 = rc.x1.clamp(0, self.w);
+        let y0 = rc.y0.clamp(0, self.h);
+        let y1 = rc.y1.clamp(0, self.h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let cx = (rc.left + rc.right) as f32 * 0.5;
-        let cy = (rc.top + rc.bottom) as f32 * 0.5;
-        let hx = ((rc.right - rc.left) as f32 * 0.5).max(1.0);
-        let hy = ((rc.bottom - rc.top) as f32 * 0.5).max(1.0);
+        let cx = (rc.x0 + rc.x1) as f32 * 0.5;
+        let cy = (rc.y0 + rc.y1) as f32 * 0.5;
+        let hx = ((rc.x1 - rc.x0) as f32 * 0.5).max(1.0);
+        let hy = ((rc.y1 - rc.y0) as f32 * 0.5).max(1.0);
         let r = rad.min(hx).min(hy).max(1.0);
         let bx = hx - r;
         let by = hy - r;
@@ -624,12 +624,12 @@ impl<'a> DibCanvas<'a> {
         let op_u8 = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
 
         let cpad = (r.ceil() as i32) + 2;
-        let mid_y0 = (rc.top + cpad).clamp(y0, y1);
-        let mid_y1 = (rc.bottom - cpad).clamp(mid_y0, y1);
-        let mid_x0 = (rc.left + cpad).clamp(x0, x1);
-        let mid_x1 = (rc.right - cpad).clamp(mid_x0, x1);
-        let edge_x0 = (rc.left + 2).clamp(x0, x1);
-        let edge_x1 = (rc.right - 2).clamp(edge_x0, x1);
+        let mid_y0 = (rc.y0 + cpad).clamp(y0, y1);
+        let mid_y1 = (rc.y1 - cpad).clamp(mid_y0, y1);
+        let mid_x0 = (rc.x0 + cpad).clamp(x0, x1);
+        let mid_x1 = (rc.x1 - cpad).clamp(mid_x0, x1);
+        let edge_x0 = (rc.x0 + 2).clamp(x0, x1);
+        let edge_x1 = (rc.x1 - 2).clamp(edge_x0, x1);
 
         let eval_sdf = |px_arr: &mut [u32], row: usize, x: i32, py: f32, py_pos: f32| {
             let px = (x as f32 + 0.5 - cx).abs() - bx;
@@ -661,7 +661,7 @@ impl<'a> DibCanvas<'a> {
                 let py_pos = py.max(0.0);
                 for x in x0..mid_x0 { eval_sdf(self.px, row, x, py, py_pos); }
                 if mid_x1 > mid_x0 {
-                    let top_or_bot = (y - rc.top) < 2 || (rc.bottom - 1 - y) < 2;
+                    let top_or_bot = (y - rc.y0) < 2 || (rc.y1 - 1 - y) < 2;
                     if top_or_bot {
                         let d = py - r;
                         if d <= -1.2 {
@@ -730,116 +730,33 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn toggle_switch(&mut self, rc: RECT, pos: f32, hover: f32, th: &ThemeColors, opacity: f32) {
-        let p = pos.clamp(0.0, 1.0);
-        let h = (rc.bottom - rc.top) as f32;
-        let track_off = th.subtle.lerp(th.subtle_hover, hover);
-        let border_off = th.border.lerp(th.border_hover, hover);
-        let track_col = track_off.lerp(th.accent, p);
-        let border_col = border_off.lerp(th.accent, p);
-        self.round_rect_alpha(rc, track_col, border_col, h * 0.5, opacity);
-        let r = h * 0.35;
-        let cy = (rc.top + rc.bottom) as f32 * 0.5;
-        let cx_off = rc.left as f32 + h * 0.5;
-        let cx_on = rc.right as f32 - h * 0.5;
-        let cx = cx_off + (cx_on - cx_off) * p;
-        self.circle_alpha(cx, cy, r, th.knob, opacity);
-    }
-
-    /// `travel` is the horizontal range of the knob center. The track extends past it by the knob radius,
-    /// so the knob never leaves the content column. `u` is the DPI scale.
-    fn slider(&mut self, travel: RECT, frac: f32, accent: Rgb, halo_t: f32, u: f32, th: &ThemeColors, opacity: f32) {
-        let knob_r = SLIDER_KNOB_R as f32 * u;
-        let cy = (travel.top + travel.bottom) / 2;
-        let half = (3.0 * u).round() as i32;
-        let ext = knob_r.round() as i32;
-        let track = RECT::new(travel.left - ext, cy - half, travel.right + ext, cy + half);
-        self.round_rect_alpha(track, th.well, th.border, half as f32, opacity);
-        let x = travel.left + ((travel.right - travel.left) as f32 * frac.clamp(0.0, 1.0)).round() as i32;
-        self.round_rect_alpha(RECT::new(track.left, track.top, x, track.bottom), accent, accent, half as f32, opacity);
-        let (cx, cy) = (x as f32, cy as f32);
-        if halo_t > 0.02 {
-            self.circle_alpha(cx, cy, knob_r + halo_t * 6.0 * u, accent, 0.22 * halo_t * opacity);
-        }
-        self.circle_alpha(cx, cy, knob_r, th.knob, opacity);
-        self.circle_ring(cx, cy, knob_r - 0.6 * u, 1.2 * u, th.border_hover, opacity);
-        self.circle_alpha(cx, cy, knob_r * 0.48, accent, opacity);
-    }
-
-    fn divider(&mut self, x0: i32, x1: i32, y: i32, color: Rgb) {
-        self.fill_rect_solid(RECT::new(x0, y, x1, y + 1), color);
-    }
-
-    fn draw_chevron(&mut self, rc: RECT, right: bool, color: Rgb, opacity: f32) {
-        let cx = (rc.left + rc.right) as f32 * 0.5;
-        let cy = (rc.top + rc.bottom) as f32 * 0.5;
-        let h = ((rc.bottom - rc.top) as f32 * 0.21).max(4.0);
-        let w = h * 0.54;
-        let stroke = (h * 0.25).max(1.2);
-        let (ax, bx) = if right { (cx - w * 0.5, cx + w * 0.6) } else { (cx + w * 0.5, cx - w * 0.6) };
-        let x0 = rc.left.clamp(0, self.w);
-        let x1 = rc.right.clamp(0, self.w);
-        let y0 = rc.top.clamp(0, self.h);
-        let y1 = rc.bottom.clamp(0, self.h);
+    /// Icon whose `size` px box is centered on `(cx, cy)`, turned by `angle` radians.
+    fn draw_icon(&mut self, cx: f32, cy: f32, size: f32, icon: Icon, color: Rgb, angle: f32) {
+        let unit = 24.0 / size.max(1.0);
+        let half = size * 0.5;
         let c = color.bgra();
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
+        let (sin, cos) = angle.sin_cos();
+        for y in ((cy - half).floor() as i32).max(0)..((cy + half).ceil() as i32).min(self.h) {
+            let dy = (y as f32 + 0.5 - cy) * unit;
             let row = (y * self.w) as usize;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let d = stroke_distance(px, py, ax, cy - h, bx, cy)
-                    .min(stroke_distance(px, py, bx, cy, ax, cy + h))
-                    - stroke;
-                if d < 0.7 {
+            for x in ((cx - half).floor() as i32).max(0)..((cx + half).ceil() as i32).min(self.w) {
+                let dx = (x as f32 + 0.5 - cx) * unit;
+                let d = icon_sdf(icon, 12.0 + dx * cos - dy * sin, 12.0 + dx * sin + dy * cos) / unit;
+                if d < 0.5 {
                     let idx = row + (x as usize);
-                    self.px[idx] = blend_bgra(self.px[idx], c, (0.5 - d) * opacity);
-                }
-            }
-        }
-    }
-
-    fn draw_icon(&mut self, rc: RECT, icon: Icon, color: Rgb, opacity: f32, angle_rad: f32) {
-        if opacity <= 0.01 { return; }
-        let x0 = rc.left.clamp(0, self.w);
-        let x1 = rc.right.clamp(0, self.w);
-        let y0 = rc.top.clamp(0, self.h);
-        let y1 = rc.bottom.clamp(0, self.h);
-        if x1 <= x0 || y1 <= y0 { return; }
-        let inv_w = 24.0 / ((rc.right - rc.left).max(1) as f32);
-        let inv_h = 24.0 / ((rc.bottom - rc.top).max(1) as f32);
-        let px_u = inv_w.max(inv_h);
-        let c = color.bgra();
-        let (sin_a, cos_a) = if angle_rad.abs() > 0.001 { angle_rad.sin_cos() } else { (0.0, 1.0) };
-
-        for y in y0..y1 {
-            let raw_y = ((y - rc.top) as f32 + 0.5) * inv_h;
-            let row = (y * self.w) as usize;
-            for x in x0..x1 {
-                let raw_x = ((x - rc.left) as f32 + 0.5) * inv_w;
-                let (ux, uy) = if angle_rad.abs() > 0.001 {
-                    let dx = raw_x - 12.0;
-                    let dy = raw_y - 12.0;
-                    (12.0 + dx * cos_a - dy * sin_a, 12.0 + dx * sin_a + dy * cos_a)
-                } else {
-                    (raw_x, raw_y)
-                };
-                let d = icon_sdf(icon, ux, uy);
-                if d < px_u {
-                    let cov = (0.5 - d / px_u).clamp(0.0, 1.0) * opacity;
-                    let idx = row + (x as usize);
-                    self.px[idx] = blend_bgra(self.px[idx], c, cov);
+                    self.px[idx] = blend_bgra(self.px[idx], c, 0.5 - d);
                 }
             }
         }
     }
 
     /// Brand badge: the same two colors and proportions as the tray, taskbar and launcher icons.
-    fn draw_brand_badge(&mut self, rc: RECT) {
-        let unit = BRAND_BOX / ((rc.right - rc.left).max(1) as f32);
-        for y in rc.top.max(0)..rc.bottom.min(self.h) {
-            let uy = ((y - rc.top) as f32 + 0.5) * unit;
-            for x in rc.left.max(0)..rc.right.min(self.w) {
-                let ux = ((x - rc.left) as f32 + 0.5) * unit;
+    fn draw_brand_badge(&mut self, rc: Rect) {
+        let unit = BRAND_BOX / ((rc.x1 - rc.x0).max(1) as f32);
+        for y in rc.y0.max(0)..rc.y1.min(self.h) {
+            let uy = ((y - rc.y0) as f32 + 0.5) * unit;
+            for x in rc.x0.max(0)..rc.x1.min(self.w) {
+                let ux = ((x - rc.x0) as f32 + 0.5) * unit;
                 let badge = 0.5 - brand_badge_sdf(ux, uy) / unit;
                 if badge > 0.0 {
                     let color = BRAND_BG.lerp(BRAND_FG, 0.5 - brand_mark_sdf(ux, uy) / unit);
@@ -851,11 +768,18 @@ impl<'a> DibCanvas<'a> {
     }
 }
 
-#[inline]
-fn stroke_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (pax, pay, bax, bay) = (px - ax, py - ay, bx - ax, by - ay);
-    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
-    (pax - bax * h).hypot(pay - bay * h)
+impl Canvas for DibCanvas<'_> {
+    fn round_rect(&mut self, rc: Rect, fill: Rgb, border: Rgb, radius: f32, opacity: f32) {
+        self.round_rect_alpha(rc, fill, border, radius, opacity);
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, opacity: f32) {
+        self.circle_alpha(cx, cy, r, color, opacity);
+    }
+
+    fn ring(&mut self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgb, opacity: f32) {
+        self.circle_ring(cx, cy, r, stroke, color, opacity);
+    }
 }
 
 // ============================================================================
@@ -924,28 +848,40 @@ enum HitAction {
     ToggleAutoReconnect,
     SetTheme(ThemeMode),
     SetLangPref(LangPref),
-    ApplyNetworkSettings,
     CopyAdapterIp(Ipv4Addr),
     HideToTray,
     QuitApp,
 }
 
 struct HitZone {
-    rect: RECT,
+    rect: Rect,
     action: HitAction,
 }
 
 struct MotionState {
     last_tick: Instant,
-    theme_from: ThemeColors,
-    theme_to: ThemeColors,
-    theme_t: f32,
-    mode_pill: Spring,
+    theme: ThemeFade,
+    page: PageMotion,
+    /// Status dot, status text and stop button follow this one value.
+    stage: Exchange<LinkState>,
+    mute: Exchange<bool>,
+    device: Exchange<usize>,
+    entries: ListMotion<Ipv4Addr, MAX_ENTRIES>,
+    muted_entries: ListMotion<Ipv4Addr, MAX_ENTRIES>,
+    hover: Levels<HitAction, 8>,
+    press: Levels<HitAction, 4>,
+    grip: Levels<DragSlider, 3>,
+    focus: Levels<TextField, 4>,
+    copied: Levels<Ipv4Addr, 2>,
+    toast: ToastMotion,
+    meter: LevelMeter,
     tab_pill: Spring,
-    tab_enter: f32,
-    tab_shift: f32,
+    mode_pill: Spring,
     lang_pill: Spring,
     denoise_pill: Spring,
+    output_pill: Spring,
+    preset_pill: Spring,
+    preset_shown: f32,
     sw_kb_suppress: Spring,
     sw_limiter: Spring,
     sw_ac3: Spring,
@@ -956,17 +892,9 @@ struct MotionState {
     vol_anim: Spring,
     buf_anim: Spring,
     gate_anim: Spring,
-    drag_halo: Spring,
-    toast_anim: Spring,
-    toast_hold_sec: f32,
     refresh_spin: f32,
     copied_ip: Option<Ipv4Addr>,
     copied_hold_sec: f32,
-    hover_levels: Vec<(HitAction, f32)>,
-    press_levels: Vec<(HitAction, f32)>,
-    vu_level: f32,
-    vu_peak: f32,
-    vu_peak_hold: f32,
     pulse_phase: f32,
     caret_phase: f32,
     fast_timer: bool,
@@ -981,39 +909,45 @@ impl MotionState {
             LangPref::Ko => 1.0,
             LangPref::En => 2.0,
         };
-        let th = cfg.theme.colors(os_dark);
+        let switch = |on: bool| Spring::control(on as u8 as f32);
+        let device = STATE.selected_device_idx.load(Ordering::Relaxed);
+        let preset = BUFFER_PRESETS.iter().position(|&ms| ms == cfg.target_buffer_ms);
         Self {
             last_tick: Instant::now(),
-            theme_from: th,
-            theme_to: th,
-            theme_t: 1.0,
-            mode_pill: Spring::control(cfg.theme as u8 as f32),
+            theme: ThemeFade::new(cfg.theme.colors(os_dark)),
+            page: PageMotion::settled(),
+            stage: Exchange::new(LinkState::Idle),
+            mute: Exchange::new(false),
+            device: Exchange::new(device),
+            entries: ListMotion::new(),
+            muted_entries: ListMotion::new(),
+            hover: Levels::new(),
+            press: Levels::new(),
+            grip: Levels::new(),
+            focus: Levels::new(),
+            copied: Levels::new(),
+            toast: ToastMotion::hidden(),
+            meter: LevelMeter::default(),
             tab_pill: Spring::nav(0.0),
-            tab_enter: 1.0,
-            tab_shift: 1.0,
+            mode_pill: Spring::control(cfg.theme as u8 as f32),
             lang_pill: Spring::control(lp),
             denoise_pill: Spring::control(cfg.denoise_level.min(2) as f32),
-            sw_kb_suppress: Spring::control(if cfg.keyboard_suppress { 1.0 } else { 0.0 }),
-            sw_limiter: Spring::control(if cfg.soft_limiter { 1.0 } else { 0.0 }),
-            sw_ac3: Spring::control(if cfg.use_iaudioclient3 { 1.0 } else { 0.0 }),
-            sw_boot: Spring::control(if cfg.start_on_boot { 1.0 } else { 0.0 }),
-            sw_min: Spring::control(if cfg.start_minimized { 1.0 } else { 0.0 }),
-            sw_tray_close: Spring::control(if cfg.minimize_to_tray_on_close { 1.0 } else { 0.0 }),
-            sw_reconnect: Spring::control(if cfg.auto_reconnect { 1.0 } else { 0.0 }),
+            output_pill: Spring::control(0.0),
+            preset_pill: Spring::control(preset.unwrap_or(1) as f32),
+            preset_shown: preset.is_some() as u8 as f32,
+            sw_kb_suppress: switch(cfg.keyboard_suppress),
+            sw_limiter: switch(cfg.soft_limiter),
+            sw_ac3: switch(cfg.use_iaudioclient3),
+            sw_boot: switch(cfg.start_on_boot),
+            sw_min: switch(cfg.start_minimized),
+            sw_tray_close: switch(cfg.minimize_to_tray_on_close),
+            sw_reconnect: switch(cfg.auto_reconnect),
             vol_anim: Spring::control(cfg.gain_pct as f32 / 300.0),
             buf_anim: Spring::control(cfg.target_buffer_ms.saturating_sub(5) as f32 / 145.0),
             gate_anim: Spring::control(cfg.noise_gate_permille as f32 / 150.0),
-            drag_halo: Spring::micro(0.0),
-            toast_anim: Spring::nav(0.0),
-            toast_hold_sec: 0.0,
             refresh_spin: 0.0,
             copied_ip: None,
             copied_hold_sec: 0.0,
-            hover_levels: Vec::with_capacity(16),
-            press_levels: Vec::with_capacity(8),
-            vu_level: 0.0,
-            vu_peak: 0.0,
-            vu_peak_hold: 0.0,
             pulse_phase: 0.0,
             caret_phase: 0.0,
             fast_timer: false,
@@ -1021,6 +955,17 @@ impl MotionState {
             last_tray_sig: u32::MAX,
         }
     }
+}
+
+/// One line of the device list, connected or available.
+struct DeviceEntry {
+    ip: Ipv4Addr,
+    name: String,
+    transport: &'static str,
+    status: String,
+    connected: bool,
+    muted: bool,
+    ready: bool,
 }
 
 struct UiState {
@@ -1049,10 +994,12 @@ struct UiState {
     caret_pos: POINT,
     drop_ime_result: bool,
     high_surrogate: u16,
-    vol_rect: RECT,
-    buf_rect: RECT,
-    gate_rect: RECT,
+    vol_rect: Rect,
+    buf_rect: Rect,
+    gate_rect: Rect,
     toast_msg: String,
+    /// Latest description of the connected devices, kept while it fades out.
+    link_line: String,
     probe_status: String,
     probe_ok: bool,
     last_recorded_clients: Vec<u32>,
@@ -1077,11 +1024,18 @@ impl UiState {
 
     #[inline]
     fn active_colors(&self) -> ThemeColors {
-        self.anim.theme_from.lerp(self.anim.theme_to, ease_out_cubic(self.anim.theme_t))
+        self.anim.theme.colors()
     }
 
     fn device_name(&self) -> &str {
         self.cfg.effective_name(&self.net_info.hostname)
+    }
+
+    /// Makes the fields show what is saved.
+    fn reset_fields(&mut self) {
+        self.port_input = self.cfg.port.to_string();
+        self.pin_input = if self.cfg.pin > 0 { self.cfg.pin.to_string() } else { String::new() };
+        self.name_input = self.cfg.device_name.clone();
     }
 
     /// Joins the UTF-16 units of successive `WM_CHAR` messages.
@@ -1098,18 +1052,54 @@ impl UiState {
 
     /// Crossfades to the palette of the current mode.
     fn refresh_palette(&mut self) {
-        let next = self.cfg.theme.colors(self.os_dark);
-        if next != self.anim.theme_to {
-            self.anim.theme_from = self.active_colors();
-            self.anim.theme_to = next;
-            self.anim.theme_t = 0.0;
-        }
+        self.anim.theme.set(self.cfg.theme.colors(self.os_dark));
+    }
+
+    /// Connected devices first, then the ones that can be connected.
+    fn device_entries(&self) -> Vec<DeviceEntry> {
+        let tr = self.tr();
+        let connected = self.connected_cache.iter().map(|c| DeviceEntry {
+            ip: c.ip,
+            name: c.name.clone(),
+            transport: c.transport,
+            status: link_stats(c),
+            connected: true,
+            muted: c.muted,
+            ready: true,
+        });
+        let available = self.phones_cache.iter().filter(|p| !self.connected_cache.iter().any(|c| c.ip == p.ip));
+        let available = available.map(|p| DeviceEntry {
+            ip: p.ip,
+            name: p.name.clone(),
+            transport: p.transport,
+            status: match (p.app_ready, p.saved) {
+                (true, _) => tr.pc_badge_ready,
+                (_, true) => tr.pc_badge_saved,
+                _ => tr.pc_badge_recent,
+            }
+            .to_string(),
+            connected: false,
+            muted: false,
+            ready: p.app_ready,
+        });
+        connected.chain(available).take(MAX_ENTRIES).collect()
+    }
+
+    fn update_link_line(&mut self) {
+        self.link_line = match self.connected_cache.as_slice() {
+            [] => return,
+            [c] => format!("{} | {}", peer_title(&c.name, c.ip), link_stats(c)),
+            many => {
+                let names: Vec<String> =
+                    many.iter().map(|c| if c.name.is_empty() { c.ip.to_string() } else { c.name.clone() }).collect();
+                format!("{} ({}) | {}", self.tr().pc_connected_count, many.len(), names.join(" + "))
+            }
+        };
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
-        self.anim.toast_hold_sec = 2.0;
-        self.anim.toast_anim.set_target(1.0);
+        self.anim.toast.show();
     }
 
     fn step_animations(&mut self) -> bool {
@@ -1117,125 +1107,81 @@ impl UiState {
         let dt = now.duration_since(self.anim.last_tick).as_secs_f32().clamp(0.001, 0.035);
         self.anim.last_tick = now;
 
-        let mut active = false;
-        if self.anim.theme_t < 1.0 {
-            self.anim.theme_t = (self.anim.theme_t + dt * 4.8).min(1.0);
-            active = true;
-        }
-        active |= self.anim.mode_pill.step(dt);
-        active |= self.anim.tab_pill.step(dt);
-        if self.anim.tab_enter < 1.0 {
-            self.anim.tab_enter = (self.anim.tab_enter + dt * 5.2).min(1.0);
-            active = true;
-        }
-        active |= self.anim.lang_pill.step(dt);
-        active |= self.anim.denoise_pill.step(dt);
-        active |= self.anim.sw_kb_suppress.step(dt);
-        active |= self.anim.sw_limiter.step(dt);
-        active |= self.anim.sw_ac3.step(dt);
-        active |= self.anim.sw_boot.step(dt);
-        active |= self.anim.sw_min.step(dt);
-        active |= self.anim.sw_tray_close.step(dt);
-        active |= self.anim.sw_reconnect.step(dt);
-        active |= self.anim.vol_anim.step(dt);
-        active |= self.anim.buf_anim.step(dt);
-        active |= self.anim.gate_anim.step(dt);
-        active |= self.anim.drag_halo.step(dt);
-
-        if self.anim.refresh_spin > 0.01 {
-            self.anim.refresh_spin = (self.anim.refresh_spin - dt * 11.0).max(0.0);
-            active = true;
-        }
-        if self.anim.copied_hold_sec > 0.0 {
-            self.anim.copied_hold_sec = (self.anim.copied_hold_sec - dt).max(0.0);
-            if self.anim.copied_hold_sec <= 0.0 {
-                self.anim.copied_ip = None;
-            }
-            active = true;
-        }
-
-        if self.anim.toast_hold_sec > 0.0 {
-            self.anim.toast_hold_sec = (self.anim.toast_hold_sec - dt).max(0.0);
-            if self.anim.toast_hold_sec <= 0.0 {
-                self.anim.toast_anim.set_target(0.0);
-            }
-            active = true;
-        }
-        active |= self.anim.toast_anim.step(dt);
-
-        if let Some(ha) = self.hover_action {
-            if !self.anim.hover_levels.iter().any(|(a, _)| *a == ha) {
-                self.anim.hover_levels.push((ha, 0.0));
-            }
-        }
-        let cur_h = self.hover_action;
-        for (a, val) in &mut self.anim.hover_levels {
-            let tgt = if cur_h == Some(*a) { 1.0 } else { 0.0 };
-            let rate = if tgt > *val { 18.0 } else { 13.0 };
-            let (nv, m) = approach(*val, tgt, rate, dt);
-            *val = nv;
-            active |= m;
-        }
-        self.anim.hover_levels.retain(|(a, v)| cur_h == Some(*a) || *v > 0.005);
-
-        if let Some(pa) = self.pressed_action {
-            if !self.anim.press_levels.iter().any(|(a, _)| *a == pa) {
-                self.anim.press_levels.push((pa, 0.0));
-            }
-        }
-        let cur_p = self.pressed_action;
-        for (a, val) in &mut self.anim.press_levels {
-            let tgt = if cur_p == Some(*a) { 1.0 } else { 0.0 };
-            let rate = if tgt > *val { 28.0 } else { 18.0 };
-            let (nv, m) = approach(*val, tgt, rate, dt);
-            *val = nv;
-            active |= m;
-        }
-        self.anim.press_levels.retain(|(a, v)| cur_p == Some(*a) || *v > 0.005);
-
-        let live = !self.connected_cache.is_empty();
         let muted = STATE.master_muted.load(Ordering::Relaxed);
-        let raw_peak = if live && !muted {
-            ((STATE.last_peak_permille.load(Ordering::Relaxed).min(1000) as f32) / 1000.0).powf(0.68)
-        } else {
-            0.0
+        let state = match (self.connected_cache.is_empty(), muted) {
+            (true, _) => LinkState::Idle,
+            (_, true) => LinkState::Muted,
+            _ => LinkState::Live,
         };
-        let vu_rate = if raw_peak > self.anim.vu_level { 26.0 } else { 9.5 };
-        let (nv, vm) = approach(self.anim.vu_level, raw_peak, vu_rate, dt);
-        self.anim.vu_level = nv;
-        active |= vm;
+        let device = STATE.selected_device_idx.load(Ordering::Relaxed).min(self.devices.len().saturating_sub(1));
+        let is_virtual = self.devices.get(device).is_some_and(|d| d.is_virtual);
+        let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
+        let preset = BUFFER_PRESETS.iter().position(|&ms| ms == target_ms);
+        let entries = self.device_entries();
+        let dragging = (self.dragging != DragSlider::None).then_some(self.dragging);
+        let focus = (self.focus != TextField::None).then_some(self.focus);
 
-        if self.anim.vu_level >= self.anim.vu_peak {
-            self.anim.vu_peak = self.anim.vu_level;
-            self.anim.vu_peak_hold = 0.45;
-        } else if self.anim.vu_peak > 0.004 {
-            if self.anim.vu_peak_hold > 0.0 {
-                self.anim.vu_peak_hold = (self.anim.vu_peak_hold - dt).max(0.0);
-            } else {
-                self.anim.vu_peak = (self.anim.vu_peak - dt * 0.65).max(0.0);
-            }
+        let a = &mut self.anim;
+        a.output_pill.set_target(!is_virtual as u8 as f32);
+        if let Some(index) = preset {
+            a.preset_pill.set_target(index as f32);
+        }
+        a.copied_hold_sec = (a.copied_hold_sec - dt).max(0.0);
+        if a.copied_hold_sec == 0.0 {
+            a.copied_ip = None;
+        }
+        let mut active = a.theme.step(dt);
+        active |= a.page.step(dt);
+        active |= a.stage.step(state, dt);
+        active |= a.mute.step(muted, dt);
+        active |= a.device.step(device, dt);
+        active |= a.entries.step(entries.iter().map(|e| (e.ip, e.connected)), dt);
+        active |= a.muted_entries.step(entries.iter().map(|e| (e.ip, e.muted)), dt);
+        active |= a.hover.step(self.hover_action, dt);
+        active |= a.press.step(self.pressed_action, dt);
+        active |= a.grip.step(dragging, dt);
+        active |= a.focus.step(focus, dt);
+        active |= a.copied.step(a.copied_ip, dt) | a.copied_ip.is_some();
+        active |= a.toast.step(dt);
+        let (shown, moving) = approach(a.preset_shown, preset.is_some() as u8 as f32, FADE_RATE, dt);
+        a.preset_shown = shown;
+        active |= moving;
+        for spring in [
+            &mut a.tab_pill,
+            &mut a.mode_pill,
+            &mut a.lang_pill,
+            &mut a.denoise_pill,
+            &mut a.output_pill,
+            &mut a.preset_pill,
+            &mut a.sw_kb_suppress,
+            &mut a.sw_limiter,
+            &mut a.sw_ac3,
+            &mut a.sw_boot,
+            &mut a.sw_min,
+            &mut a.sw_tray_close,
+            &mut a.sw_reconnect,
+            &mut a.vol_anim,
+            &mut a.buf_anim,
+            &mut a.gate_anim,
+        ] {
+            active |= spring.step(dt);
+        }
+        if a.refresh_spin > 0.01 {
+            a.refresh_spin = (a.refresh_spin - dt * 11.0).max(0.0);
             active = true;
         }
 
-        if live {
-            self.anim.pulse_phase = (self.anim.pulse_phase + dt * 2.4) % core::f32::consts::TAU;
+        let peak = STATE.last_peak_permille.load(Ordering::Relaxed).min(1000) as f32 / 1000.0;
+        active |= a.meter.step(if state == LinkState::Live { peak.powf(0.68) } else { 0.0 }, dt);
+        if state != LinkState::Idle {
+            a.pulse_phase = (a.pulse_phase + dt * PULSE_RATE) % core::f32::consts::TAU;
             active = true;
         }
-        if self.focus != TextField::None {
-            self.anim.caret_phase = (self.anim.caret_phase + dt) % 1.0;
+        if focus.is_some() {
+            a.caret_phase = (a.caret_phase + dt) % 1.0;
             active = true;
         }
         active
-    }
-
-    #[inline]
-    fn hover_for(&self, act: HitAction) -> f32 {
-        self.anim.hover_levels.iter().find(|(a, _)| *a == act).map(|(_, v)| *v).unwrap_or(0.0)
-    }
-
-    #[inline]
-    fn press_for(&self, act: HitAction) -> f32 {
-        self.anim.press_levels.iter().find(|(a, _)| *a == act).map(|(_, v)| *v).unwrap_or(0.0)
     }
 }
 
@@ -1275,7 +1221,8 @@ fn wide(s: &str) -> Vec<u16> {
     v
 }
 
-unsafe fn draw_str(hdc: HDC, font: Font, color: Rgb, mut rc: RECT, text: &str, flags: u32) {
+unsafe fn draw_str(hdc: HDC, font: Font, color: Rgb, rc: Rect, text: &str, flags: u32) {
+    let mut rc = RECT::new(rc.x0, rc.y0, rc.x1, rc.y1);
     let w: Vec<u16> = text.encode_utf16().collect();
     select_font(hdc, font, &w);
     SetTextColor(hdc, color.gdi());
@@ -1432,16 +1379,6 @@ unsafe fn sync_timer_rate(hwnd: HWND, ui: &mut UiState, active: bool) {
 // Rendering: one Painter, one logical grid for every tab
 // ============================================================================
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
-    Neutral,
-    Selected,
-    Primary,
-    Live,
-    Warn,
-    Danger,
-}
-
 struct Painter<'a, 'b> {
     hdc: HDC,
     cv: &'a mut DibCanvas<'b>,
@@ -1449,8 +1386,9 @@ struct Painter<'a, 'b> {
     tr: &'static Strings,
     th: ThemeColors,
     dpi: i32,
+    /// Device pixel offset of the group being drawn.
+    dx: i32,
     dy: i32,
-    alpha: f32,
 }
 
 impl Painter<'_, '_> {
@@ -1458,32 +1396,48 @@ impl Painter<'_, '_> {
         scale_dpi(v, self.dpi)
     }
 
-    /// Logical rectangle to device pixels, including the tab entrance offset.
-    fn rc(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> RECT {
-        RECT::new(self.s(x0), self.s(y0), self.s(x1), self.s(y1)).offset_y(self.dy)
+    fn unit(&self) -> f32 {
+        self.dpi as f32 / 96.0
     }
 
-    fn fade(&self, color: Rgb) -> Rgb {
-        self.th.surface.lerp(color, self.alpha)
+    /// Logical rectangle to device pixels, including the offset of the current group.
+    fn rc(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
+        Rect::new(self.s(x0), self.s(y0), self.s(x1), self.s(y1)).offset(self.dx, self.dy)
     }
 
-    fn zone(&mut self, rect: RECT, action: HitAction) {
+    fn zone(&mut self, rect: Rect, action: HitAction) {
         self.ui.hit_zones.push(HitZone { rect, action });
     }
 
-    unsafe fn text(&mut self, rc: RECT, text: &str, font: Font, color: Rgb, align: u32) {
-        draw_str(self.hdc, font, self.fade(color), rc, text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
+    /// Draws one group and fades it as a whole into the flat `backdrop` behind it.
+    unsafe fn group(&mut self, rc: Rect, backdrop: Rgb, opacity: f32, draw: impl FnOnce(&mut Self)) {
+        if opacity > 0.01 {
+            draw(self);
+            // GDI batches text, which has to reach the bitmap before the pixels above it change.
+            GdiFlush();
+            components::veil(self.cv, rc, backdrop, opacity);
+        }
     }
 
-    fn icon(&mut self, rc: RECT, size: i32, icon: Icon, color: Rgb) {
+    unsafe fn text(&mut self, rc: Rect, text: &str, font: Font, color: Rgb, align: u32) {
+        draw_str(self.hdc, font, color, rc, text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
+    }
+
+    fn icon(&mut self, rc: Rect, size: i32, icon: Icon, color: Rgb) {
         let size = self.s(size);
-        let (x, y) = ((rc.left + rc.right - size) / 2, (rc.top + rc.bottom - size) / 2);
-        self.cv.draw_icon(RECT::new(x, y, x + size, y + size), icon, color, self.alpha, 0.0);
+        let (x, y) = ((rc.x0 + rc.x1 - size) / 2, (rc.y0 + rc.y1 - size) / 2);
+        let half = size as f32 * 0.5;
+        self.cv.draw_icon(x as f32 + half, y as f32 + half, size as f32, icon, color, 0.0);
     }
 
-    fn fill(&mut self, rc: RECT, bg: Rgb, border: Rgb, rad: i32) {
+    fn fill(&mut self, rc: Rect, fill: Rgb, border: Rgb, rad: i32) {
         let rad = self.s(rad) as f32;
-        self.cv.round_rect_alpha(rc, bg, border, rad, self.alpha);
+        self.cv.round_rect_alpha(rc, fill, border, rad, 1.0);
+    }
+
+    fn dot(&mut self, rc: Rect, r: f32, color: Rgb) {
+        let (cx, cy) = ((rc.x0 + rc.x1) as f32 * 0.5, (rc.y0 + rc.y1) as f32 * 0.5);
+        self.cv.circle_alpha(cx, cy, r * self.unit(), color, 1.0);
     }
 
     /// Card with its title in the 28 px band that header buttons share.
@@ -1496,24 +1450,13 @@ impl Painter<'_, '_> {
         }
     }
 
-    fn tone_colors(&self, tone: Tone, act: HitAction) -> (Rgb, Rgb, Rgb) {
-        let th = &self.th;
-        let (h, p) = (self.ui.hover_for(act), self.ui.press_for(act));
-        match tone {
-            Tone::Neutral => (
-                th.subtle.lerp(th.subtle_hover, h).lerp(th.subtle_pressed, p),
-                th.border.lerp(th.border_hover, h),
-                th.text_secondary.lerp(th.text_primary, h),
-            ),
-            Tone::Selected => (th.accent_soft, th.accent_border.lerp(th.accent, h), th.accent_text),
-            Tone::Primary => {
-                let bg = th.accent.lerp(th.accent_hover, h).lerp(th.accent_pressed, p);
-                (bg, bg, th.accent_on)
-            }
-            Tone::Live => (th.live_soft, th.live_border.lerp(th.live, h), th.live_text),
-            Tone::Warn => (th.warn_soft, th.warn_border.lerp(th.warn, h), th.warn),
-            Tone::Danger => (th.danger_soft.lerp(th.danger, h * 0.2), th.danger_border.lerp(th.danger, h), th.danger),
-        }
+    fn look(&self, tone: Tone, act: HitAction) -> Look {
+        tone.look(&self.th, self.ui.anim.hover.get(act), self.ui.anim.press.get(act))
+    }
+
+    /// Look of a button that changes its role as `t` runs from 0 to 1.
+    fn mix(&self, from: Tone, to: Tone, t: f32, act: HitAction) -> Look {
+        self.look(from, act).lerp(self.look(to, act), t)
     }
 
     unsafe fn text_width(&self, text: &str, font: Font) -> i32 {
@@ -1524,96 +1467,127 @@ impl Painter<'_, '_> {
         size.x
     }
 
-    /// Button whose icon and label are centered together as one group.
-    unsafe fn button(&mut self, rc: RECT, tone: Tone, icon: Option<Icon>, label: &str, act: HitAction) {
-        let (bg, bd, fg) = self.tone_colors(tone, act);
-        self.fill(rc, bg, bd, radius::SM);
-        let font = if tone == Tone::Primary { Font::Bold } else { Font::Sub };
+    /// Icon and label centered together in `rc`.
+    unsafe fn icon_label(&mut self, rc: Rect, icon: Option<Icon>, icon_size: i32, label: &str, font: Font, color: Rgb) {
         let text_w = if label.is_empty() { 0 } else { self.text_width(label, font) };
-        let icon_w = if icon.is_some() { self.s(18) } else { 0 };
+        let icon_w = if icon.is_some() { self.s(icon_size) } else { 0 };
         let gap = if icon.is_some() && text_w > 0 { self.s(6) } else { 0 };
-        let mut x = (rc.left + rc.right - icon_w - gap - text_w) / 2;
-        if let Some(ic) = icon {
-            self.icon(RECT::new(x, rc.top, x + icon_w, rc.bottom), 18, ic, fg);
+        let mut x = (rc.x0 + rc.x1 - icon_w - gap - text_w) / 2;
+        if let Some(icon) = icon {
+            self.icon(Rect::new(x, rc.y0, x + icon_w, rc.y1), icon_size, icon, color);
             x += icon_w + gap;
         }
         if text_w > 0 {
-            let color = if tone == Tone::Selected { self.th.text_primary } else { fg };
             let slack = self.s(2);
-            self.text(RECT::new(x, rc.top, x + text_w + slack, rc.bottom), label, font, color, DT_LEFT);
+            self.text(Rect::new(x, rc.y0, x + text_w + slack, rc.y1), label, font, color, DT_LEFT);
         }
+    }
+
+    /// Button whose icon and label fade together while its content changes.
+    unsafe fn button(&mut self, rc: Rect, look: Look, opacity: f32, icon: Option<Icon>, label: &str, act: HitAction) {
+        self.fill(rc, look.fill, look.border, radius::SM);
+        let inner = rc.inset(self.s(3));
+        self.group(inner, look.fill, opacity, |p| {
+            p.icon_label(rc, icon, icon_size::BUTTON, label, Font::Bold, look.ink);
+        });
         self.zone(rc, act);
     }
 
-    /// Three-way segmented control filling the control column of the row at `y`.
-    unsafe fn segmented(&mut self, y: i32, pill: f32, items: [(&str, bool, HitAction); 3]) {
-        let rc = self.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
-        self.fill(rc, self.th.well, self.th.border, radius::SM);
+    unsafe fn icon_button(&mut self, rc: Rect, tone: Tone, icon: Icon, act: HitAction) {
+        self.button(rc, self.look(tone, act), 1.0, Some(icon), "", act);
+    }
+
+    /// Exclusive choice. `shown` fades the pill out while no entry is chosen.
+    unsafe fn segmented(&mut self, rc: Rect, font: Font, pill: f32, shown: f32, items: &[(Option<Icon>, &str, HitAction)]) {
+        let th = self.th;
+        self.fill(rc, th.well, th.border, radius::SM);
         let pad = self.s(3);
-        let item_w = (rc.right - rc.left - pad * 2) / 3;
-        let item = |i: i32, x_off: i32| {
-            let x = rc.left + pad + i * item_w + x_off;
-            RECT::new(x, rc.top + pad, x + item_w, rc.bottom - pad)
-        };
-        let glide = (pill * item_w as f32).round() as i32;
-        self.fill(item(0, glide), self.th.accent_soft, self.th.accent_border, radius::XS);
-        for (i, (label, active, act)) in items.into_iter().enumerate() {
-            let hover = self.ui.hover_for(act);
-            let color = if active { self.th.text_primary } else { self.th.text_secondary.lerp(self.th.text_primary, hover) };
-            self.text(item(i as i32, 0), label, Font::Sub, color, DT_CENTER);
-            self.zone(item(i as i32, 0), act);
+        let item_w = (rc.w() - pad * 2) / items.len() as i32;
+        let item = |x: i32| Rect::new(rc.x0 + pad + x, rc.y0 + pad, rc.x0 + pad + x + item_w, rc.y1 - pad);
+        let glide = (pill.clamp(0.0, items.len() as f32 - 1.0) * item_w as f32).round() as i32;
+        self.fill(item(glide), th.well.lerp(th.accent_soft, shown), th.well.lerp(th.accent_border, shown), radius::XS);
+        for (i, &(icon, label, act)) in items.iter().enumerate() {
+            let rc = item(i as i32 * item_w);
+            let strong = (selection(pill, i) * shown).max(self.ui.anim.hover.get(act));
+            let color = th.text_secondary.lerp(th.text_primary, strong);
+            self.icon_label(rc, icon, icon_size::SUB, label, font, color);
+            self.zone(rc, act);
         }
     }
 
-    /// Row of a settings list: divider, 20 px icon in the first column, label in the second.
-    unsafe fn row(&mut self, y: i32, first: bool, icon: Icon, on: bool, label: &str) {
+    /// Segmented control filling the control column of the row at `y`.
+    unsafe fn segmented_row(&mut self, y: i32, first: bool, icon: Icon, on: f32, label: &str, pill: f32, items: [(&str, HitAction); 3]) {
+        self.row(y, first, icon, on, label, SEG_W, None);
+        let rc = self.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
+        self.segmented(rc, Font::Sub, pill, 1.0, &items.map(|(label, act)| (None, label, act)));
+    }
+
+    /// Row of a settings list: divider, icon in the first column, label in the second. The whole row is
+    /// one target when it has an action. `on` runs from 0 to 1 together with the control, whose width in
+    /// logical pixels is `control_w`.
+    unsafe fn row(&mut self, y: i32, first: bool, icon: Icon, on: f32, label: &str, control_w: i32, act: Option<HitAction>) {
+        let th = self.th;
+        let touch = act.map_or(0.0, |a| self.ui.anim.press.get(a).max(self.ui.anim.hover.get(a) * 0.45));
+        if touch > 0.01 {
+            let rc = self.rc(CARD_L + 6, y + 2, CARD_R - 6, y + ROW_H - 2);
+            let color = th.surface.lerp(th.subtle, touch);
+            self.fill(rc, color, color, radius::SM);
+        }
         if !first {
             let line = self.rc(COL_L, y, COL_R, y);
-            self.cv.divider(line.left, line.right, line.top, self.th.divider);
+            self.cv.fill_rect_solid(Rect { y1: line.y0 + 1, ..line }, th.divider);
         }
-        let color = if on { self.th.accent } else { self.th.text_secondary };
-        let rc = self.rc(COL_L, y, COL_L + 20, y + ROW_H);
-        self.icon(rc, 20, icon, color);
-        let rc = self.rc(COL_L + 32, y, COL_R - SEG_W - 8, y + ROW_H);
-        self.text(rc, label, Font::Bold, self.th.text_primary, DT_LEFT);
+        let rc = self.rc(COL_L, y, COL_L + icon_size::ROW, y + ROW_H);
+        self.icon(rc, icon_size::ROW, icon, th.text_secondary.lerp(th.accent, on));
+        let rc = self.rc(COL_L + 32, y, COL_R - control_w - 8, y + ROW_H);
+        self.text(rc, label, Font::Bold, th.text_primary, DT_LEFT);
+        if let Some(act) = act {
+            let rc = self.rc(CARD_L, y, CARD_R, y + ROW_H);
+            self.zone(rc, act);
+        }
     }
 
-    unsafe fn toggle_row(&mut self, y: i32, first: bool, icon: Icon, label: &str, on: bool, pos: f32, act: HitAction) {
-        self.row(y, first, icon, on, label);
-        let sw = self.rc(COL_R - 48, y + 7, COL_R, y + ROW_H - 7);
-        let hover = self.ui.hover_for(act);
-        self.cv.toggle_switch(sw, pos, hover, &self.th, self.alpha);
-        let rc = self.rc(COL_L, y, COL_R, y + ROW_H);
-        self.zone(rc, act);
+    unsafe fn toggle_row(&mut self, y: i32, first: bool, icon: Icon, label: &str, pos: f32, act: HitAction) {
+        self.row(y, first, icon, pos, label, 48, Some(act));
+        let rc = self.rc(COL_R - 48, y + 7, COL_R, y + ROW_H - 7);
+        components::toggle(self.cv, rc, pos, self.ui.anim.hover.get(act), &self.th);
     }
 
-    fn slider(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, frac: f32, color: Rgb, which: DragSlider) -> RECT {
+    fn slider(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, frac: f32, which: DragSlider) -> Rect {
         let travel = self.rc(x0 + SLIDER_KNOB_R, y0, x1 - SLIDER_KNOB_R, y1);
-        let halo = if self.ui.dragging == which { self.ui.anim.drag_halo.value } else { 0.0 };
-        self.cv.slider(travel, frac, color, halo, self.dpi as f32 / 96.0, &self.th, self.alpha);
+        let knob_r = SLIDER_KNOB_R as f32 * self.unit();
+        components::slider(self.cv, travel, frac, knob_r, self.ui.anim.grip.get(which), &self.th);
         let rc = self.rc(x0, y0, x1, y1);
         self.zone(rc, HitAction::Drag(which));
         travel
     }
 
-    unsafe fn field(&mut self, rc: RECT, which: TextField, value: &str, placeholder: &str) {
-        let focused = self.ui.focus == which;
-        self.fill(rc, self.th.well, if focused { self.th.accent } else { self.th.border }, radius::SM);
-        let inner = RECT::new(rc.left + self.s(12), rc.top, rc.right - self.s(10), rc.bottom);
-        if focused {
-            let shown = format!("{value}{}", self.ui.composition);
-            self.text(inner, &shown, Font::Body, self.th.text_primary, DT_LEFT);
-            let caret_x = (inner.left + self.text_width(&shown, Font::Body) + self.s(1)).min(inner.right);
-            if self.ui.anim.caret_phase < 0.55 {
-                let (mid, half) = ((rc.top + rc.bottom) / 2, self.s(8));
-                let caret = RECT::new(caret_x, mid - half, caret_x + self.s(1).max(1), mid + half);
-                self.cv.fill_rect_solid(caret, self.th.accent);
+    /// Text field. Long text moves left so that the caret stays visible.
+    unsafe fn field(&mut self, rc: Rect, which: TextField, value: &str, placeholder: &str) {
+        let th = self.th;
+        let border = th.border.lerp(th.border_hover, self.ui.anim.hover.get(HitAction::FocusField(which)));
+        self.fill(rc, th.well, border.lerp(th.accent, self.ui.anim.focus.get(which)), radius::SM);
+        let inner = Rect::new(rc.x0 + self.s(12), rc.y0, rc.x1 - self.s(10), rc.y1);
+        let mut shown = value.to_string();
+        if self.ui.focus == which {
+            shown += &self.ui.composition;
+            let caret_w = self.s(1).max(1);
+            let mut width = self.text_width(&shown, Font::Body);
+            while width > inner.w() - caret_w * 2 {
+                shown.remove(0);
+                width = self.text_width(&shown, Font::Body);
             }
-            self.ui.caret_pos = POINT { x: caret_x, y: rc.top };
-        } else if value.is_empty() {
-            self.text(inner, placeholder, Font::Body, self.th.text_tertiary, DT_LEFT);
+            let caret_x = inner.x0 + width + caret_w;
+            if self.ui.anim.caret_phase < 0.55 {
+                let (mid, half) = ((rc.y0 + rc.y1) / 2, self.s(8));
+                self.cv.fill_rect_solid(Rect::new(caret_x, mid - half, caret_x + caret_w, mid + half), th.accent);
+            }
+            self.ui.caret_pos = POINT { x: caret_x, y: rc.y0 };
+        }
+        if shown.is_empty() {
+            self.text(inner, placeholder, Font::Body, th.text_tertiary, DT_LEFT);
         } else {
-            self.text(inner, value, Font::Body, self.th.text_primary, DT_LEFT);
+            self.text(inner, &shown, Font::Body, th.text_primary, DT_LEFT);
         }
         self.zone(rc, HitAction::FocusField(which));
     }
@@ -1638,263 +1612,224 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     }
 
     let th = ui.active_colors();
-    let (dpi, tab) = (ui.dpi, ui.tab);
+    let (dpi, page) = (ui.dpi, ui.anim.page);
     cv.clear(th.canvas);
     SetBkMode(hdc, TRANSPARENT);
 
-    let mut p = Painter { hdc, cv, tr: ui.tr(), ui, th, dpi, dy: 0, alpha: 1.0 };
+    let mut p = Painter { hdc, cv, tr: ui.tr(), ui, th, dpi, dx: 0, dy: 0 };
     p.header();
-
-    let enter = ease_out_cubic(p.ui.anim.tab_enter);
-    p.dy = ((1.0 - enter) * p.ui.anim.tab_shift * p.s(9) as f32).round() as i32;
-    p.alpha = 0.25 + 0.75 * enter;
-    match tab {
+    let rc = p.rc(0, HEADER_H, BASE_W, BASE_H - 34);
+    p.dx = (page.shift() * p.unit()).round() as i32;
+    p.group(rc, th.canvas, page.opacity(), |p| match p.ui.tab {
         Tab::Player => p.player_tab(),
         Tab::Audio => p.audio_tab(),
         Tab::Settings => p.settings_tab(),
-    }
-    (p.dy, p.alpha) = (0, 1.0);
+    });
+    p.dx = 0;
     p.footer();
 }
 
 impl Painter<'_, '_> {
     unsafe fn header(&mut self) {
-        let th = self.th;
-        let bar = self.rc(0, 0, BASE_W, 60);
+        let (th, tr) = (self.th, self.tr);
+        let bar = self.rc(0, 0, BASE_W, HEADER_H);
         self.cv.fill_rect_solid(bar, th.chrome);
-        self.cv.divider(0, bar.right, bar.bottom - 1, th.border);
+        self.cv.fill_rect_solid(Rect { y0: bar.y1 - 1, ..bar }, th.border);
         let badge = self.rc(CARD_L, 13, CARD_L + 34, 47);
         self.cv.draw_brand_badge(badge);
         let rc = self.rc(CARD_L + 44, 13, 220, 47);
         self.text(rc, "Soundlink", Font::Title, th.text_primary, DT_LEFT);
 
         let tray = self.rc(CARD_R - 34, 13, CARD_R, 47);
-        self.button(tray, Tone::Neutral, Some(Icon::TrayDock), "", HitAction::HideToTray);
+        self.icon_button(tray, Tone::Neutral, Icon::TrayDock, HitAction::HideToTray);
 
-        let seg = self.rc(CARD_R - 42 - 234, 13, CARD_R - 42, 47);
-        self.fill(seg, th.well, th.border, radius::SM);
-        let (pad, item_w) = (self.s(3), self.s(76));
-        let item = |x_off: i32| {
-            let x = seg.left + pad + x_off;
-            RECT::new(x, seg.top + pad, x + item_w, seg.bottom - pad)
-        };
-        let glide = (self.ui.anim.tab_pill.value * item_w as f32).round() as i32;
-        self.fill(item(glide), th.accent_soft, th.accent_border, radius::XS);
-        let tabs = [(Tab::Player, self.tr.tab_connect), (Tab::Audio, self.tr.tab_audio), (Tab::Settings, self.tr.tab_settings)];
-        for (i, (tab, label)) in tabs.into_iter().enumerate() {
-            let act = HitAction::SwitchTab(tab);
-            let hover = self.ui.hover_for(act);
-            let color = if self.ui.tab == tab { th.text_primary } else { th.text_secondary.lerp(th.text_primary, hover) };
-            let rc = item(i as i32 * item_w);
-            self.text(rc, label, Font::Bold, color, DT_CENTER);
-            self.zone(rc, act);
-        }
+        let (pill, relabel) = (self.ui.anim.tab_pill.value, self.ui.anim.page.chrome_opacity());
+        let rc = self.rc(CARD_R - 42 - 234, 13, CARD_R - 42, 47);
+        let tabs = [(Tab::Player, tr.tab_connect), (Tab::Audio, tr.tab_audio), (Tab::Settings, tr.tab_settings)];
+        let tabs = tabs.map(|(tab, label)| (None, label, HitAction::SwitchTab(tab)));
+        self.group(rc, th.chrome, relabel, |p| p.segmented(rc, Font::Bold, pill, 1.0, &tabs));
     }
 
+    /// Version, and the toast that slides out from behind the bottom edge of the window.
     unsafe fn footer(&mut self) {
+        let th = self.th;
         let rc = self.rc(CARD_L, BASE_H - 30, CARD_R, BASE_H - 8);
-        self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), Font::Sub, self.th.text_tertiary, DT_CENTER);
+        self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), Font::Sub, th.text_tertiary, DT_CENTER);
 
-        let t = self.ui.anim.toast_anim.value.clamp(0.0, 1.0);
-        if t > 0.02 && !self.ui.toast_msg.is_empty() {
-            self.dy = ((1.0 - t) * self.s(20) as f32).round() as i32;
-            self.alpha = t;
-            let rc = self.rc(CARD_L, BASE_H - 46, CARD_R, BASE_H - 12);
-            self.fill(rc, self.th.accent_soft, self.th.accent_border, radius::SM);
-            if t > 0.35 {
-                let msg = self.ui.toast_msg.clone();
-                self.text(rc, &msg, Font::Sub, self.th.text_primary, DT_CENTER);
-            }
+        let t = self.ui.anim.toast.position();
+        if t > 0.0 {
+            let slide = ((1.0 - t) * self.s(48) as f32).round() as i32;
+            let rc = self.rc(CARD_L, BASE_H - 46, CARD_R, BASE_H - 12).offset(0, slide);
+            GdiFlush();
+            self.fill(rc, th.accent_soft, th.accent_border, radius::SM);
+            let msg = self.ui.toast_msg.clone();
+            self.text(rc, &msg, Font::Bold, th.text_primary, DT_CENTER);
         }
     }
 
     unsafe fn player_tab(&mut self) {
         let (tr, th) = (self.tr, self.th);
 
-        // Output device
+        // Output device: name, status and color follow the chosen device together
         self.card(74, 188, tr.pc_audio_output);
-        let sel = STATE.selected_device_idx.load(Ordering::Relaxed).min(self.ui.devices.len().saturating_sub(1));
-        let device = self.ui.devices.get(sel).cloned();
-        let is_vmic = device.as_ref().is_some_and(|d| d.is_virtual);
-        let pick = |on: bool| if on { Tone::Selected } else { Tone::Neutral };
-        let rc = self.rc(COL_R - 240, 86, COL_R - 136, 114);
-        self.button(rc, pick(is_vmic), Some(Icon::Mic), tr.pc_virtual_mic, HitAction::SelectVirtualMicMode);
-        let rc = self.rc(COL_R - 128, 86, COL_R - 40, 114);
-        self.button(rc, pick(!is_vmic), Some(Icon::Speaker), tr.pc_speakers, HitAction::SelectSpeakerMode);
+        let rc = self.rc(COL_R - 256, 86, COL_R - 40, 114);
+        let pill = self.ui.anim.output_pill.value;
+        self.segmented(rc, Font::Sub, pill, 1.0, &[
+            (Some(Icon::Mic), tr.pc_virtual_mic, HitAction::SelectVirtualMicMode),
+            (Some(Icon::Speaker), tr.pc_speakers, HitAction::SelectSpeakerMode),
+        ]);
         let rc = self.rc(COL_R - 32, 86, COL_R, 114);
-        self.button(rc, Tone::Neutral, Some(Icon::Sliders), "", HitAction::OpenSoundCpl);
+        self.icon_button(rc, Tone::Neutral, Icon::Sliders, HitAction::OpenSoundCpl);
 
-        for (x, delta) in [(COL_L, -1), (COL_R - 32, 1)] {
+        for (x, delta, icon) in [(COL_L, -1, Icon::Previous), (COL_R - 32, 1, Icon::Next)] {
             let rc = self.rc(x, 124, x + 32, 156);
             let act = HitAction::CycleDevice(delta);
-            let (bg, bd, fg) = self.tone_colors(Tone::Neutral, act);
-            self.fill(rc, bg, bd, radius::SM);
-            self.cv.draw_chevron(rc, delta > 0, fg, self.alpha);
-            self.zone(rc, act);
+            self.icon_button(rc, Tone::Neutral, icon, act);
         }
+        let device = self.ui.anim.device;
+        let devices = self.ui.devices.clone();
+        let (index, opacity) = device.content(|i| i);
+        let shown = devices.get(index);
         let rc = self.rc(COL_2, 124, COL_R - 40, 156);
         self.fill(rc, th.well, th.border, radius::SM);
-        let name = device.as_ref().map_or(tr.pc_no_device, |d| d.name.as_str());
-        let rc = RECT::new(rc.left + self.s(12), rc.top, rc.right - self.s(12), rc.bottom);
-        self.text(rc, name, Font::Body, th.text_primary, DT_LEFT);
+        let rc = Rect::new(rc.x0 + self.s(12), rc.y0 + self.s(4), rc.x1 - self.s(12), rc.y1 - self.s(4));
+        let name = shown.map_or(tr.pc_no_device, |d| d.name.as_str());
+        self.group(rc, th.well, opacity, |p| p.text(rc, name, Font::Body, th.text_primary, DT_LEFT));
 
-        let status = match device.and_then(|d| d.paired_mic_name) {
+        let status = match shown.and_then(|d| d.paired_mic_name.as_ref()) {
             Some(mic) => format!("{} {mic}", tr.pc_active_mic_prefix),
             None => tr.pc_monitor_hint.to_string(),
         };
-        let (dot, color) = if is_vmic { (th.live, th.live_text) } else { (th.warn, th.warn) };
+        let ready = device.amount(|i| devices.get(i).is_some_and(|d| d.is_virtual));
         let rc = self.rc(COL_L, 162, COL_L + 32, 180);
-        self.dot(rc, 3.0, dot);
+        self.dot(rc, 3.0, th.warn.lerp(th.accent, ready));
         let rc = self.rc(COL_2, 162, COL_R, 180);
-        self.text(rc, &status, Font::Sub, color, DT_LEFT);
+        self.group(rc, th.surface, opacity, |p| {
+            p.text(rc, &status, Font::Sub, th.warn.lerp(th.accent_text, ready), DT_LEFT);
+        });
 
-        // Live mixer
-        self.card(200, 336, "");
-        let connected = self.ui.connected_cache.clone();
-        let is_live = !connected.is_empty();
-        let muted = STATE.master_muted.load(Ordering::Relaxed);
-        let (halo, dot) = match (is_live, muted) {
-            (true, true) => (th.warn_soft, th.warn),
-            (true, false) => (th.live_soft, th.live),
-            _ => (th.accent_soft, th.accent),
-        };
-        let pulse = if is_live { 0.5 + 0.5 * self.ui.anim.pulse_phase.sin() } else { 0.0 };
-        let rc = self.rc(COL_L, 212, COL_L + 32, 240);
-        self.dot(rc, 8.0 + pulse * 3.0, halo);
-        self.dot(rc, 4.0, dot);
-        let line = match connected.as_slice() {
-            [] => {
-                let ip = self.ui.net_info.interfaces.first().map_or(Ipv4Addr::UNSPECIFIED, |i| i.ip);
-                format!("{} | {ip}:{}", self.ui.device_name(), STATE.port.load(Ordering::Relaxed))
-            }
-            [c] => format!("{} | {}", peer_title(&c.name, c.ip), link_stats(c)),
-            many => {
-                let names: Vec<String> =
-                    many.iter().map(|c| if c.name.is_empty() { c.ip.to_string() } else { c.name.clone() }).collect();
-                format!("{} ({}) | {}", tr.pc_connected_count, many.len(), names.join(" + "))
-            }
-        };
-        let rc = self.rc(COL_2, 212, COL_R - if is_live { 40 } else { 0 }, 240);
-        self.text(rc, &line, Font::Bold, th.text_primary, DT_LEFT);
-        if is_live {
-            let rc = self.rc(COL_R - 32, 212, COL_R, 240);
-            self.button(rc, Tone::Danger, Some(Icon::Stop), "", HitAction::DisconnectAll);
-        }
-
-        self.level_meter(250, 276);
-
-        let rc = self.rc(COL_L, 288, COL_L + 32, 320);
-        let (tone, icon) = if muted { (Tone::Warn, Icon::MicMuted) } else { (Tone::Neutral, Icon::Mic) };
-        self.button(rc, tone, Some(icon), "", HitAction::ToggleMute);
-        let frac = self.ui.anim.vol_anim.value;
-        self.ui.vol_rect = self.slider(COL_2, 288, COL_R - 132, 320, frac, th.accent, DragSlider::Volume);
-        let gain = STATE.gain_pct.load(Ordering::Relaxed);
-        let rc = self.rc(COL_R - 124, 288, COL_R - 80, 320);
-        self.text(rc, &format!("{gain}%"), Font::Bold, th.text_primary, DT_RIGHT);
-        let lost = total_dropped_packets();
-        let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
-        let badge = if is_live && lost > 0 { format!("{target_ms} ms | -{lost}") } else { format!("{target_ms} ms") };
-        let rc = self.rc(COL_R - 72, 292, COL_R, 316);
-        self.fill(rc, th.well, th.border, radius::XS);
-        self.text(rc, &badge, Font::Sub, th.text_secondary, DT_CENTER);
+        self.mixer_card();
 
         // Devices
         self.card(348, 628, tr.pc_connect_phone);
         let rc = self.rc(COL_R - 32, 360, COL_R, 388);
-        let (bg, bd, fg) = self.tone_colors(Tone::Neutral, HitAction::RefreshDevices);
-        self.fill(rc, bg, bd, radius::SM);
-        let (half, spin) = (self.s(9), self.ui.anim.refresh_spin);
-        let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
-        self.cv.draw_icon(RECT::new(cx - half, cy - half, cx + half, cy + half), Icon::Refresh, fg, self.alpha, spin);
+        let look = self.look(Tone::Neutral, HitAction::RefreshDevices);
+        self.fill(rc, look.fill, look.border, radius::SM);
+        let (cx, cy) = ((rc.x0 + rc.x1) as f32 * 0.5, (rc.y0 + rc.y1) as f32 * 0.5);
+        let size = self.s(icon_size::BUTTON) as f32;
+        self.cv.draw_icon(cx, cy, size, Icon::Refresh, look.ink, self.ui.anim.refresh_spin);
         self.zone(rc, HitAction::RefreshDevices);
 
         let ip_input = self.ui.ip_input.clone();
         let rc = self.rc(COL_L, 398, COL_R - 96, 432);
         self.field(rc, TextField::ConnectIp, &ip_input, tr.pc_ip_placeholder);
         let rc = self.rc(COL_R - 88, 398, COL_R, 432);
-        self.button(rc, Tone::Primary, None, tr.btn_connect, HitAction::ConnectManualIp);
+        let act = HitAction::ConnectManualIp;
+        self.button(rc, self.look(Tone::Primary, act), 1.0, None, tr.btn_connect, act);
 
-        let mut y = 444;
-        for c in connected.iter().take(3) {
-            let (icon_color, border) = if c.muted { (th.warn, th.warn_border) } else { (th.live, th.live_border) };
-            let sub_color = if c.muted { th.warn } else { th.live_text };
-            self.device_row(y, icon_color, border, &peer_title(&c.name, c.ip), c.transport, &link_stats(c), sub_color);
-            let rc = self.rc(COL_R - 80, y + 8, COL_R - 48, y + 40);
-            let (tone, icon) = if c.muted { (Tone::Warn, Icon::MicMuted) } else { (Tone::Neutral, Icon::Mic) };
-            self.button(rc, tone, Some(icon), "", HitAction::ToggleSourceMute(c.ip));
-            let rc = self.rc(COL_R - 40, y + 8, COL_R - 8, y + 40);
-            self.button(rc, Tone::Danger, Some(Icon::Stop), "", HitAction::DisconnectSource(c.ip));
-            y += 60;
+        for entry in self.ui.device_entries() {
+            let Some((row, opacity, on)) = self.ui.anim.entries.row(entry.ip) else { continue };
+            let muted = self.ui.anim.muted_entries.row(entry.ip).map_or(0.0, |(_, _, on)| on);
+            let top = self.dy;
+            self.dy += (row * 60.0 * self.unit()).round() as i32;
+            let rc = self.rc(COL_L, 444, COL_R, 444 + 48);
+            self.group(rc, th.surface, opacity, |p| p.device_row(444, &entry, on, muted));
+            self.dy = top;
         }
-        for p in self.ui.phones_cache.clone() {
-            if y > 564 {
-                break;
-            }
-            if connected.iter().any(|c| c.ip == p.ip) {
-                continue;
-            }
-            let (icon_color, sub_color, badge) = match (p.app_ready, p.saved) {
-                (true, _) => (th.live, th.live_text, tr.pc_badge_ready),
-                (_, true) => (th.text_tertiary, th.text_secondary, tr.pc_badge_saved),
-                _ => (th.text_tertiary, th.text_secondary, tr.pc_badge_recent),
-            };
-            self.device_row(y, icon_color, th.border, &peer_title(&p.name, p.ip), p.transport, badge, sub_color);
-            let rc = self.rc(COL_R - 88, y + 8, COL_R - 8, y + 40);
-            self.button(rc, Tone::Primary, None, tr.btn_connect, HitAction::ConnectPeer(p.ip));
-            y += 60;
-        }
-        if y == 444 {
-            let rc = self.rc(COL_L, 496, COL_R, 520);
-            self.text(rc, tr.pc_listening_lan, Font::Body, th.text_secondary, DT_CENTER);
-            let rc = self.rc(COL_L, 520, COL_R, 542);
-            self.text(rc, tr.pc_add_device_hint, Font::Sub, th.text_tertiary, DT_CENTER);
-        }
+        let hint = 1.0 - self.ui.anim.entries.len();
+        let rc = self.rc(COL_L, 496, COL_R, 542);
+        self.group(rc, th.surface, hint, |p| {
+            let rc = p.rc(COL_L, 496, COL_R, 520);
+            p.text(rc, tr.pc_listening_lan, Font::Body, th.text_secondary, DT_CENTER);
+            let rc = p.rc(COL_L, 520, COL_R, 542);
+            p.text(rc, tr.pc_add_device_hint, Font::Sub, th.text_tertiary, DT_CENTER);
+        });
     }
 
-    fn dot(&mut self, rc: RECT, r: f32, color: Rgb) {
-        let (cx, cy) = ((rc.left + rc.right) as f32 * 0.5, (rc.top + rc.bottom) as f32 * 0.5);
-        self.cv.circle_alpha(cx, cy, r * self.dpi as f32 / 96.0, color, self.alpha);
-    }
-
-    /// List entry shared by devices and network adapters: 22 px icon, title, transport and state.
-    unsafe fn device_row(&mut self, y: i32, icon: Rgb, border: Rgb, title: &str, transport: &str, sub: &str, sub_color: Rgb) {
-        let rc = self.rc(COL_L, y, COL_R, y + 48);
-        self.fill(rc, self.th.well, border, radius::SM);
-        let rc = self.rc(COL_L + 5, y, COL_L + 35, y + 48);
-        self.icon(rc, 22, Icon::Phone, icon);
-        let rc = self.rc(COL_2, y + 5, COL_R - 96, y + 25);
-        self.text(rc, title, Font::Bold, self.th.text_primary, DT_LEFT);
-        let rc = self.rc(COL_2, y + 25, COL_2 + 14, y + 43);
-        self.icon(rc, 14, transport_icon(transport), sub_color);
-        let rc = self.rc(COL_2 + 20, y + 25, COL_R - 96, y + 43);
-        self.text(rc, sub, Font::Sub, sub_color, DT_LEFT);
-    }
-
-    fn level_meter(&mut self, y0: i32, y1: i32) {
+    /// Link status, level and volume. The status dot, text and stop button follow `anim.stage`.
+    unsafe fn mixer_card(&mut self) {
         let th = self.th;
-        let rc = self.rc(COL_L, y0, COL_R, y1);
-        self.fill(rc, th.well, th.border, radius::SM);
-        const SEGS: i32 = 36;
-        let gap = self.s(3).max(2);
-        let seg_w = ((rc.right - rc.left - self.s(12) - (SEGS - 1) * gap) / SEGS).max(3);
-        let start = (rc.left + rc.right - SEGS * seg_w - (SEGS - 1) * gap) / 2;
-        let lit = (self.ui.anim.vu_level * SEGS as f32).round() as i32;
-        let peak = if self.ui.anim.vu_peak > 0.03 {
-            ((self.ui.anim.vu_peak * SEGS as f32).round() as i32 - 1).clamp(0, SEGS - 1)
+        self.card(200, 336, "");
+        let stage = self.ui.anim.stage;
+        let live = stage.amount(|s| s != LinkState::Idle);
+        let pulse = live * (0.5 + 0.5 * self.ui.anim.pulse_phase.sin());
+        let rc = self.rc(COL_L, 212, COL_L + 32, 240);
+        self.dot(rc, 8.0 + pulse * 3.0, stage.blend(|s| s.colors(&th).soft));
+        self.dot(rc, 4.0, stage.blend(|s| s.colors(&th).fill));
+
+        self.ui.update_link_line();
+        let (linked, opacity) = stage.content(|s| s != LinkState::Idle);
+        let line = if linked {
+            self.ui.link_line.clone()
         } else {
-            -1
+            let ip = self.ui.net_info.interfaces.first().map_or(Ipv4Addr::UNSPECIFIED, |i| i.ip);
+            format!("{} | {ip}:{}", self.ui.device_name(), STATE.port.load(Ordering::Relaxed))
         };
-        for i in 0..SEGS {
-            let x = start + i * (seg_w + gap);
-            let color = match i {
-                _ if i >= lit && i != peak => th.subtle,
-                31.. => th.danger,
-                24.. => th.warn,
-                _ => th.live,
-            };
-            let seg = RECT::new(x, rc.top + self.s(5), x + seg_w, rc.bottom - self.s(5));
-            self.cv.round_rect_alpha(seg, color, color, 2.0, self.alpha);
-        }
+        let rc = self.rc(COL_2, 212, COL_R, 240);
+        self.group(rc, th.surface, opacity, |p| {
+            let rc = p.rc(COL_2, 212, COL_R - if linked { 40 } else { 0 }, 240);
+            p.text(rc, &line, Font::Bold, th.text_primary, DT_LEFT);
+            if linked {
+                let rc = p.rc(COL_R - 32, 212, COL_R, 240);
+                p.icon_button(rc, Tone::Danger, Icon::Stop, HitAction::DisconnectAll);
+            }
+        });
+
+        let rc = self.rc(COL_L, 250, COL_R, 276);
+        components::level_meter(self.cv, rc, 36, &self.ui.anim.meter, self.unit(), &th);
+
+        let rc = self.rc(COL_L, 288, COL_L + 32, 320);
+        let mute = self.ui.anim.mute;
+        let (icon, opacity) = mute.content(|m| if m { Icon::MicMuted } else { Icon::Mic });
+        let look = self.mix(Tone::Neutral, Tone::Warn, mute.amount(|m| m), HitAction::ToggleMute);
+        self.button(rc, look, opacity, Some(icon), "", HitAction::ToggleMute);
+        let frac = self.ui.anim.vol_anim.value;
+        self.ui.vol_rect = self.slider(COL_2, 288, COL_R - 132, 320, frac, DragSlider::Volume);
+        let gain = STATE.gain_pct.load(Ordering::Relaxed);
+        let rc = self.rc(COL_R - 124, 288, COL_R - 80, 320);
+        self.text(rc, &format!("{gain}%"), Font::Bold, th.text_primary, DT_RIGHT);
+        let lost = total_dropped_packets();
+        let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
+        let badge = if linked && lost > 0 { format!("{target_ms} ms | -{lost}") } else { format!("{target_ms} ms") };
+        let rc = self.rc(COL_R - 72, 292, COL_R, 316);
+        self.fill(rc, th.well, th.border, radius::XS);
+        self.text(rc, &badge, Font::Sub, th.text_secondary, DT_CENTER);
+    }
+
+    /// Entry of the device list. `on` runs to 1 as the device connects and `muted` as it is muted.
+    unsafe fn device_row(&mut self, y: i32, entry: &DeviceEntry, on: f32, muted: f32) {
+        let (tr, th) = (self.tr, self.th);
+        let state = |live: Rgb, warn: Rgb| live.lerp(warn, muted);
+        let rc = self.rc(COL_L, y, COL_R, y + 48);
+        self.fill(rc, th.well, th.border.lerp(state(th.live_border, th.warn_border), on), radius::SM);
+        let rc = self.rc(COL_L + 5, y, COL_L + 35, y + 48);
+        let idle = if entry.ready { th.accent } else { th.text_tertiary };
+        self.icon(rc, icon_size::ENTRY, Icon::Phone, idle.lerp(state(th.live, th.warn), on));
+        let rc = self.rc(COL_2, y + 5, COL_R - 96, y + 25);
+        self.text(rc, &peer_title(&entry.name, entry.ip), Font::Bold, th.text_primary, DT_LEFT);
+        let idle = if entry.ready { th.accent_text } else { th.text_secondary };
+        let sub_color = idle.lerp(state(th.live_text, th.warn), on);
+        let rc = self.rc(COL_2, y + 25, COL_2 + 14, y + 43);
+        self.icon(rc, icon_size::SUB, transport_icon(entry.transport), sub_color);
+        let rc = self.rc(COL_2 + 20, y + 25, COL_R - 96, y + 43);
+        self.text(rc, &entry.status, Font::Sub, sub_color, DT_LEFT);
+
+        // The controls of the new state fade in while the colors move over.
+        let rc = self.rc(COL_R - 88, y + 8, COL_R - 8, y + 40);
+        self.group(rc, th.well, if entry.connected { on } else { 1.0 - on }, |p| {
+            if entry.connected {
+                let rc = p.rc(COL_R - 80, y + 8, COL_R - 48, y + 40);
+                let act = HitAction::ToggleSourceMute(entry.ip);
+                let (off, opacity) = swap(muted);
+                let icon = if off { Icon::MicMuted } else { Icon::Mic };
+                p.button(rc, p.mix(Tone::Neutral, Tone::Warn, muted, act), opacity, Some(icon), "", act);
+                let rc = p.rc(COL_R - 40, y + 8, COL_R - 8, y + 40);
+                p.icon_button(rc, Tone::Danger, Icon::Stop, HitAction::DisconnectSource(entry.ip));
+            } else {
+                let act = HitAction::ConnectPeer(entry.ip);
+                p.button(rc, p.look(Tone::Primary, act), 1.0, None, tr.btn_connect, act);
+            }
+        });
     }
 
     unsafe fn audio_tab(&mut self) {
@@ -1905,52 +1840,49 @@ impl Painter<'_, '_> {
         let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
         let rc = self.rc(COL_L, 86, COL_R, 114);
         self.text(rc, &format!("{target_ms} ms"), Font::Bold, th.accent_text, DT_RIGHT);
-        let step = (COL_R - COL_L + 8) / 3;
-        for (i, (ms, label)) in [(10, tr.pc_preset_low), (25, tr.pc_preset_balanced), (60, tr.pc_preset_safe)].into_iter().enumerate() {
-            let x = COL_L + i as i32 * step;
-            let x1 = if i == 2 { COL_R } else { x + step - 8 };
-            let rc = self.rc(x, 124, x1, 156);
-            let tone = if target_ms == ms { Tone::Selected } else { Tone::Neutral };
-            self.button(rc, tone, None, label, HitAction::SetBufferPreset(ms));
-        }
+        let rc = self.rc(COL_L, 122, COL_R, 154);
+        let labels = [tr.pc_preset_low, tr.pc_preset_balanced, tr.pc_preset_safe];
+        let presets: [_; 3] = core::array::from_fn(|i| (None, labels[i], HitAction::SetBufferPreset(BUFFER_PRESETS[i])));
+        let (pill, shown) = (self.ui.anim.preset_pill.value, self.ui.anim.preset_shown);
+        self.segmented(rc, Font::Sub, pill, shown, &presets);
         let frac = self.ui.anim.buf_anim.value;
-        self.ui.buf_rect = self.slider(COL_L, 162, COL_R, 186, frac, th.accent, DragSlider::BufferMs);
+        self.ui.buf_rect = self.slider(COL_L, 162, COL_R, 186, frac, DragSlider::BufferMs);
         let rc = self.rc(COL_L, 186, COL_R, 204);
         self.text(rc, "5 ms", Font::Sub, th.text_tertiary, DT_LEFT);
         self.text(rc, "150 ms", Font::Sub, th.text_tertiary, DT_RIGHT);
 
         // Processing
         self.card(230, 510, tr.pc_audio_proc);
-        let level = STATE.denoise_level.load(Ordering::Relaxed);
-        self.row(274, true, Icon::WaveFilter, level > 0, tr.pc_env_denoise);
         let pill = self.ui.anim.denoise_pill.value;
-        self.segmented(274, pill, [
-            (tr.label_off, level == 0, HitAction::SetDenoiseLevel(0)),
-            (tr.pc_denoise_bal, level == 1, HitAction::SetDenoiseLevel(1)),
-            (tr.pc_denoise_strong, level == 2, HitAction::SetDenoiseLevel(2)),
+        self.segmented_row(274, true, Icon::WaveFilter, pill.clamp(0.0, 1.0), tr.pc_env_denoise, pill, [
+            (tr.label_off, HitAction::SetDenoiseLevel(0)),
+            (tr.pc_denoise_bal, HitAction::SetDenoiseLevel(1)),
+            (tr.pc_denoise_strong, HitAction::SetDenoiseLevel(2)),
         ]);
-        let (on, pos) = (self.ui.cfg.keyboard_suppress, self.ui.anim.sw_kb_suppress.value);
-        self.toggle_row(314, false, Icon::Keyboard, tr.pc_kb_suppress, on, pos, HitAction::ToggleKeyboardSuppress);
+        let pos = self.ui.anim.sw_kb_suppress.value;
+        self.toggle_row(314, false, Icon::Keyboard, tr.pc_kb_suppress, pos, HitAction::ToggleKeyboardSuppress);
 
         let gate = STATE.noise_gate_permille.load(Ordering::Relaxed);
-        self.row(354, false, Icon::Gate, gate > 0, tr.pc_noise_gate);
-        let value = if gate == 0 { tr.label_off.to_string() } else { format!("{:.1}%", gate as f32 * 0.1) };
-        let rc = self.rc(COL_R - SEG_W, 354, COL_R, 394);
-        self.text(rc, &value, Font::Bold, if gate > 0 { th.accent_text } else { th.text_tertiary }, DT_RIGHT);
         let frac = self.ui.anim.gate_anim.value;
-        self.ui.gate_rect = self.slider(COL_L, 388, COL_R, 412, frac, th.accent, DragSlider::NoiseGate);
+        let on = (frac * 20.0).clamp(0.0, 1.0);
+        self.row(354, false, Icon::Gate, on, tr.pc_noise_gate, 60, None);
+        let value = if gate == 0 { tr.label_off.to_string() } else { format!("{:.1}%", gate as f32 * 0.1) };
+        let rc = self.rc(COL_R - 60, 354, COL_R, 394);
+        self.text(rc, &value, Font::Bold, th.text_tertiary.lerp(th.accent_text, on), DT_RIGHT);
+        self.ui.gate_rect = self.slider(COL_L, 388, COL_R, 412, frac, DragSlider::NoiseGate);
 
-        let (on, pos) = (self.ui.cfg.soft_limiter, self.ui.anim.sw_limiter.value);
-        self.toggle_row(422, false, Icon::Limiter, tr.pc_peak_protect, on, pos, HitAction::ToggleSoftLimiter);
-        let (on, pos) = (self.ui.cfg.use_iaudioclient3, self.ui.anim.sw_ac3.value);
-        self.toggle_row(462, false, Icon::Bolt, tr.pc_low_lat_mode, on, pos, HitAction::ToggleIAudioClient3);
+        let pos = self.ui.anim.sw_limiter.value;
+        self.toggle_row(422, false, Icon::Limiter, tr.pc_peak_protect, pos, HitAction::ToggleSoftLimiter);
+        let pos = self.ui.anim.sw_ac3.value;
+        self.toggle_row(462, false, Icon::Bolt, tr.pc_low_lat_mode, pos, HitAction::ToggleIAudioClient3);
 
         // Loopback test
         self.card(522, 628, tr.pc_mic_test);
         let rc = self.rc(COL_L, 578, COL_L + 148, 612);
-        self.button(rc, Tone::Primary, Some(Icon::Play), tr.pc_run_test, HitAction::RunLoopbackProbe);
+        let act = HitAction::RunLoopbackProbe;
+        self.button(rc, self.look(Tone::Primary, act), 1.0, Some(Icon::Play), tr.pc_run_test, act);
         let rc = self.rc(COL_L + 156, 578, COL_L + 190, 612);
-        self.button(rc, Tone::Neutral, Some(Icon::Sliders), "", HitAction::OpenSoundCpl);
+        self.icon_button(rc, Tone::Neutral, Icon::Sliders, HitAction::OpenSoundCpl);
         let (msg, color) = if self.ui.probe_status.is_empty() {
             (tr.pc_test_hint.to_string(), th.text_tertiary)
         } else {
@@ -1966,53 +1898,52 @@ impl Painter<'_, '_> {
         // General
         self.card(74, 406, tr.pc_general);
         let rc = self.rc(COL_R - 32, 86, COL_R, 114);
-        self.button(rc, Tone::Danger, Some(Icon::Power), "", HitAction::QuitApp);
+        self.icon_button(rc, Tone::Danger, Icon::Power, HitAction::QuitApp);
 
-        self.row(118, true, Icon::Monitor, true, tr.pc_device_name);
+        let name_field = HitAction::FocusField(TextField::DeviceName);
+        self.row(118, true, Icon::Monitor, 1.0, tr.pc_device_name, SEG_W, Some(name_field));
         let (name, host) = (self.ui.name_input.clone(), self.ui.net_info.hostname.clone());
         let rc = self.rc(COL_R - SEG_W, 122, COL_R, 154);
         self.field(rc, TextField::DeviceName, &name, &host);
 
         let a = &self.ui.anim;
-        let c = &self.ui.cfg;
         let toggles = [
-            (Icon::AutoStart, tr.pc_startup, c.start_on_boot, a.sw_boot.value, HitAction::ToggleStartOnBoot),
-            (Icon::TrayDock, tr.pc_start_min, c.start_minimized, a.sw_min.value, HitAction::ToggleStartMinimized),
-            (Icon::WindowClose, tr.pc_tray_close, c.minimize_to_tray_on_close, a.sw_tray_close.value, HitAction::ToggleTrayOnClose),
-            (Icon::Reconnect, tr.pc_auto_reconn, c.auto_reconnect, a.sw_reconnect.value, HitAction::ToggleAutoReconnect),
+            (Icon::AutoStart, tr.pc_startup, a.sw_boot.value, HitAction::ToggleStartOnBoot),
+            (Icon::TrayDock, tr.pc_start_min, a.sw_min.value, HitAction::ToggleStartMinimized),
+            (Icon::WindowClose, tr.pc_tray_close, a.sw_tray_close.value, HitAction::ToggleTrayOnClose),
+            (Icon::Reconnect, tr.pc_auto_reconn, a.sw_reconnect.value, HitAction::ToggleAutoReconnect),
         ];
-        for (i, (icon, label, on, pos, act)) in toggles.into_iter().enumerate() {
-            self.toggle_row(158 + i as i32 * ROW_H, false, icon, label, on, pos, act);
+        for (i, (icon, label, pos, act)) in toggles.into_iter().enumerate() {
+            self.toggle_row(158 + i as i32 * ROW_H, false, icon, label, pos, act);
         }
-
-        self.row(318, false, Icon::Theme, true, tr.theme_section);
-        let (mode, pill) = (self.ui.cfg.theme, self.ui.anim.mode_pill.value);
-        self.segmented(318, pill, [
-            (tr.lang_auto, mode == ThemeMode::Auto, HitAction::SetTheme(ThemeMode::Auto)),
-            (tr.theme_light, mode == ThemeMode::Light, HitAction::SetTheme(ThemeMode::Light)),
-            (tr.theme_dark, mode == ThemeMode::Dark, HitAction::SetTheme(ThemeMode::Dark)),
+        let pill = self.ui.anim.mode_pill.value;
+        self.segmented_row(318, false, Icon::Theme, 1.0, tr.theme_section, pill, [
+            (tr.lang_auto, HitAction::SetTheme(ThemeMode::Auto)),
+            (tr.theme_light, HitAction::SetTheme(ThemeMode::Light)),
+            (tr.theme_dark, HitAction::SetTheme(ThemeMode::Dark)),
         ]);
-        self.row(358, false, Icon::Globe, true, tr.lang_section);
-        let (lang, pill) = (self.ui.cfg.lang, self.ui.anim.lang_pill.value);
-        self.segmented(358, pill, [
-            (tr.lang_auto, lang == LangPref::Auto, HitAction::SetLangPref(LangPref::Auto)),
-            (tr.lang_ko, lang == LangPref::Ko, HitAction::SetLangPref(LangPref::Ko)),
-            (tr.lang_en, lang == LangPref::En, HitAction::SetLangPref(LangPref::En)),
+        let pill = self.ui.anim.lang_pill.value;
+        self.segmented_row(358, false, Icon::Globe, 1.0, tr.lang_section, pill, [
+            (tr.lang_auto, HitAction::SetLangPref(LangPref::Auto)),
+            (tr.lang_ko, HitAction::SetLangPref(LangPref::Ko)),
+            (tr.lang_en, HitAction::SetLangPref(LangPref::En)),
         ]);
 
-        // Network
+        // Network: two equal columns shared by the fields and the adapter rows
         self.card(418, 628, tr.pc_net_sec);
-        for (x, x1, label) in [(COL_L, COL_L + 250, tr.pc_port), (COL_L + 258, COL_R - 40, tr.pc_pin_opt)] {
-            let rc = self.rc(x, 460, x1, 478);
-            self.text(rc, label, Font::Sub, th.text_secondary, DT_LEFT);
-        }
+        const HALF: i32 = (COL_R - COL_L - space::CONTROL_GAP) / 2;
+        const RIGHT: i32 = COL_R - HALF;
         let (port, pin) = (self.ui.port_input.clone(), self.ui.pin_input.clone());
-        let rc = self.rc(COL_L, 480, COL_L + 250, 512);
-        self.field(rc, TextField::UdpPort, &port, "48765");
-        let rc = self.rc(COL_L + 258, 480, COL_R - 40, 512);
-        self.field(rc, TextField::SecurityPin, &pin, tr.label_off);
-        let rc = self.rc(COL_R - 32, 480, COL_R, 512);
-        self.button(rc, Tone::Selected, Some(Icon::Check), "", HitAction::ApplyNetworkSettings);
+        for (x, label, field, value, placeholder) in [
+            (COL_L, tr.pc_port, TextField::UdpPort, port, "48765"),
+            (RIGHT, tr.pc_pin_opt, TextField::SecurityPin, pin, tr.label_off),
+        ] {
+            let rc = self.rc(x, 460, x + HALF, 478);
+            self.text(rc, label, Font::Sub, th.text_secondary, DT_LEFT);
+            self.zone(rc, HitAction::FocusField(field));
+            let rc = self.rc(x, 480, x + HALF, 512);
+            self.field(rc, field, &value, placeholder);
+        }
 
         let port = STATE.port.load(Ordering::Relaxed);
         for (i, iface) in self.ui.net_info.interfaces.clone().iter().take(2).enumerate() {
@@ -2020,15 +1951,17 @@ impl Painter<'_, '_> {
             let rc = self.rc(COL_L, y, COL_R, y + ROW_H);
             self.fill(rc, th.well, th.border, radius::SM);
             let rc = self.rc(COL_L + 5, y, COL_L + 35, y + ROW_H);
-            self.icon(rc, 20, transport_icon(iface.kind), th.accent);
-            let rc = self.rc(COL_2, y, COL_L + 250, y + ROW_H);
+            self.icon(rc, icon_size::ROW, transport_icon(iface.kind), th.accent);
+            let rc = self.rc(COL_2, y, COL_L + HALF, y + ROW_H);
             self.text(rc, &format!("{}:{port}", iface.ip), Font::Bold, th.text_primary, DT_LEFT);
-            let rc = self.rc(COL_L + 258, y, COL_R - 48, y + ROW_H);
+            let rc = self.rc(RIGHT, y, COL_R - 48, y + ROW_H);
             self.text(rc, &iface.adapter_name, Font::Sub, th.text_secondary, DT_LEFT);
-            let copied = self.ui.anim.copied_ip == Some(iface.ip);
-            let (tone, icon) = if copied { (Tone::Live, Icon::Check) } else { (Tone::Neutral, Icon::Copy) };
-            let rc = self.rc(COL_R - 40, y + 5, COL_R - 8, y + ROW_H - 5);
-            self.button(rc, tone, Some(icon), "", HitAction::CopyAdapterIp(iface.ip));
+            let act = HitAction::CopyAdapterIp(iface.ip);
+            let copied = self.ui.anim.copied.get(iface.ip);
+            let (done, opacity) = swap(copied);
+            let rc = self.rc(COL_R - 40, y + 4, COL_R - 8, y + ROW_H - 4);
+            let icon = if done { Icon::Check } else { Icon::Copy };
+            self.button(rc, self.mix(Tone::Neutral, Tone::Live, copied, act), opacity, Some(icon), "", act);
         }
     }
 }
@@ -2041,16 +1974,16 @@ fn link_stats(c: &ConnectedSourceInfo) -> String {
 fn apply_slider_drag(ui: &mut UiState, which: DragSlider, x: i32) {
     match which {
         DragSlider::Volume => {
-            let span = (ui.vol_rect.right - ui.vol_rect.left).max(1);
-            let rel = (x - ui.vol_rect.left).clamp(0, span);
+            let span = ui.vol_rect.w().max(1);
+            let rel = (x - ui.vol_rect.x0).clamp(0, span);
             let pct = (((rel as u32) * 300) / (span as u32)).clamp(10, 300);
             STATE.gain_pct.store(pct, Ordering::Relaxed);
             ui.cfg.gain_pct = pct;
             ui.anim.vol_anim.snap(pct as f32 / 300.0);
         }
         DragSlider::BufferMs => {
-            let span = (ui.buf_rect.right - ui.buf_rect.left).max(1);
-            let rel = (x - ui.buf_rect.left).clamp(0, span);
+            let span = ui.buf_rect.w().max(1);
+            let rel = (x - ui.buf_rect.x0).clamp(0, span);
             let ms = 5 + (((rel as u32) * 145) / (span as u32));
             let snapped = ((ms + 2) / 5) * 5;
             set_target_buffer_ms(snapped);
@@ -2058,8 +1991,8 @@ fn apply_slider_drag(ui: &mut UiState, which: DragSlider, x: i32) {
             ui.anim.buf_anim.snap(snapped.saturating_sub(5) as f32 / 145.0);
         }
         DragSlider::NoiseGate => {
-            let span = (ui.gate_rect.right - ui.gate_rect.left).max(1);
-            let rel = (x - ui.gate_rect.left).clamp(0, span);
+            let span = ui.gate_rect.w().max(1);
+            let rel = (x - ui.gate_rect.x0).clamp(0, span);
             let pm = ((rel as u32) * 150) / (span as u32);
             STATE.noise_gate_permille.store(pm, Ordering::Relaxed);
             ui.cfg.noise_gate_permille = pm;
@@ -2073,26 +2006,26 @@ fn commit_text_field(ui: &mut UiState) {
     let tr = ui.tr();
     match ui.focus {
         TextField::UdpPort => {
-            if let Ok(p) = ui.port_input.trim().parse::<u16>() {
-                if p > 0 {
-                    ui.cfg.port = p;
-                    ui.cfg.save();
-                    ui.show_toast(tr.toast_saved_port_restart);
-                }
+            let port = ui.port_input.parse::<u16>().unwrap_or(0);
+            if port > 0 && port != ui.cfg.port {
+                ui.cfg.port = port;
+                ui.cfg.save();
+                ui.show_toast(tr.toast_saved_port_restart);
             }
         }
         TextField::SecurityPin => {
-            let pin_val = ui.pin_input.trim().parse::<u32>().unwrap_or(0);
-            ui.cfg.pin = pin_val;
-            STATE.pin.store(pin_val, Ordering::Relaxed);
-            ui.cfg.save();
-            ui.show_toast(tr.toast_saved_net);
+            let pin = ui.pin_input.parse::<u32>().unwrap_or(0);
+            if pin != ui.cfg.pin {
+                ui.cfg.pin = pin;
+                STATE.pin.store(pin, Ordering::Relaxed);
+                ui.cfg.save();
+                ui.show_toast(tr.toast_saved_net);
+            }
         }
         TextField::DeviceName => {
             let typed = format!("{}{}", ui.name_input, core::mem::take(&mut ui.composition));
             let name = normalize_device_name(&typed);
             let name = if name == ui.net_info.hostname { String::new() } else { name };
-            ui.name_input = name.clone();
             if ui.cfg.device_name != name {
                 ui.cfg.device_name = name;
                 ui.cfg.save();
@@ -2100,8 +2033,22 @@ fn commit_text_field(ui: &mut UiState) {
                 ui.show_toast(tr.toast_name_saved);
             }
         }
-        _ => {}
+        TextField::ConnectIp | TextField::None => {}
     }
+    ui.reset_fields();
+}
+
+fn connect_manual_ip(ui: &mut UiState) {
+    let tr = ui.tr();
+    let Ok(ip) = ui.ip_input.split(':').next().unwrap_or("").parse::<Ipv4Addr>() else {
+        ui.show_toast(tr.toast_invalid_ip);
+        return;
+    };
+    ui.cfg.remember_peer(ip, "");
+    seed_saved_peers(&ui.cfg.saved_peers);
+    ui.phones_cache = list_discovered_phones();
+    send_connect_invite(ip);
+    ui.show_toast(format!("{} ({ip})", tr.toast_invited));
 }
 
 /// Saves the focused field and leaves it. An IME composition in progress counts as typed text.
@@ -2132,7 +2079,6 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
         Some(HitAction::Drag(which)) => {
             ui.dragging = which;
             ui.pressed_action = None;
-            ui.anim.drag_halo.set_target(1.0);
             apply_slider_drag(&mut ui, which, x);
             sync_timer_rate(hwnd, &mut ui, true);
             drop(ui);
@@ -2169,7 +2115,6 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         let wd = ui.dragging != DragSlider::None;
         if wd {
             ui.dragging = DragSlider::None;
-            ui.anim.drag_halo.set_target(0.0);
             ui.cfg.save();
             sync_timer_rate(hwnd, &mut ui, true);
         }
@@ -2197,9 +2142,10 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
     match pressed {
         HitAction::SwitchTab(t) => {
             if ui.tab != t {
+                let moved = t.index() - ui.tab.index();
+                ui.anim.page.enter(moved);
                 ui.tab = t;
                 ui.anim.tab_pill.set_target(t.index());
-                (ui.anim.tab_enter, ui.anim.tab_shift) = (0.0, 1.0);
             }
         }
         HitAction::SelectVirtualMicMode => {
@@ -2252,17 +2198,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             update_tray_tooltip(hwnd, &mut ui);
         }
         HitAction::ConnectManualIp => {
-            let raw = ui.ip_input.trim().to_string();
-            let ip_part = raw.split(':').next().unwrap_or("").trim();
-            if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
-                ui.cfg.remember_peer(ip, "");
-                seed_saved_peers(&ui.cfg.saved_peers);
-                ui.phones_cache = list_discovered_phones();
-                send_connect_invite(ip);
-                ui.show_toast(format!("{} ({ip})", tr.toast_invited));
-            } else {
-                ui.show_toast(tr.toast_invalid_ip);
-            }
+            connect_manual_ip(&mut ui);
         }
         HitAction::ConnectPeer(ip) => {
             ui.ip_input = ip.to_string();
@@ -2295,14 +2231,14 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             let next = !ui.cfg.keyboard_suppress;
             ui.cfg.keyboard_suppress = next;
             STATE.keyboard_suppress.store(next, Ordering::Relaxed);
-            ui.anim.sw_kb_suppress.set_target(if next { 1.0 } else { 0.0 });
+            ui.anim.sw_kb_suppress.set_target(next as u8 as f32);
             ui.cfg.save();
         }
         HitAction::ToggleSoftLimiter => {
             let next = !ui.cfg.soft_limiter;
             ui.cfg.soft_limiter = next;
             STATE.soft_limiter.store(next, Ordering::Relaxed);
-            ui.anim.sw_limiter.set_target(if next { 1.0 } else { 0.0 });
+            ui.anim.sw_limiter.set_target(next as u8 as f32);
             ui.cfg.save();
         }
         HitAction::ToggleIAudioClient3 => {
@@ -2310,7 +2246,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             ui.cfg.use_iaudioclient3 = next;
             STATE.use_iaudioclient3.store(next, Ordering::Relaxed);
             STATE.device_switch_seq.fetch_add(1, Ordering::Release);
-            ui.anim.sw_ac3.set_target(if next { 1.0 } else { 0.0 });
+            ui.anim.sw_ac3.set_target(next as u8 as f32);
             ui.cfg.save();
         }
         HitAction::RunLoopbackProbe => {
@@ -2340,7 +2276,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             match set_windows_startup(next, ui.cfg.start_minimized) {
                 Ok(()) => {
                     ui.cfg.start_on_boot = next;
-                    ui.anim.sw_boot.set_target(if next { 1.0 } else { 0.0 });
+                    ui.anim.sw_boot.set_target(next as u8 as f32);
                     ui.cfg.save();
                 }
                 Err(e) => ui.show_toast(e),
@@ -2349,20 +2285,20 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::ToggleStartMinimized => {
             let next = !ui.cfg.start_minimized;
             ui.cfg.start_minimized = next;
-            ui.anim.sw_min.set_target(if next { 1.0 } else { 0.0 });
+            ui.anim.sw_min.set_target(next as u8 as f32);
             if ui.cfg.start_on_boot { let _ = set_windows_startup(true, next); }
             ui.cfg.save();
         }
         HitAction::ToggleTrayOnClose => {
             let next = !ui.cfg.minimize_to_tray_on_close;
             ui.cfg.minimize_to_tray_on_close = next;
-            ui.anim.sw_tray_close.set_target(if next { 1.0 } else { 0.0 });
+            ui.anim.sw_tray_close.set_target(next as u8 as f32);
             ui.cfg.save();
         }
         HitAction::ToggleAutoReconnect => {
             let next = !ui.cfg.auto_reconnect;
             ui.cfg.auto_reconnect = next;
-            ui.anim.sw_reconnect.set_target(if next { 1.0 } else { 0.0 });
+            ui.anim.sw_reconnect.set_target(next as u8 as f32);
             ui.cfg.save();
         }
         HitAction::SetTheme(mode) => {
@@ -2371,7 +2307,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                 ui.anim.mode_pill.set_target(mode as u8 as f32);
                 ui.refresh_palette();
                 ui.cfg.save();
-                apply_window_theme(hwnd, ui.anim.theme_to, mode.is_dark(ui.os_dark));
+                apply_window_theme(hwnd, ui.anim.theme.target(), mode.is_dark(ui.os_dark));
             }
         }
         HitAction::SetLangPref(pref) => {
@@ -2382,24 +2318,9 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                     LangPref::Ko => 1.0,
                     LangPref::En => 2.0,
                 });
-                // Fade the new text in without moving the page.
-                (ui.anim.tab_enter, ui.anim.tab_shift) = (0.25, 0.0);
+                ui.anim.page.relabel();
                 ui.cfg.save();
             }
-        }
-        HitAction::ApplyNetworkSettings => {
-            let mut msg = tr.toast_saved_net;
-            if let Ok(p) = ui.port_input.trim().parse::<u16>() {
-                if p > 0 {
-                    ui.cfg.port = p;
-                    if p != STATE.port.load(Ordering::Relaxed) { msg = tr.toast_saved_port_restart; }
-                }
-            }
-            let pin_val = ui.pin_input.trim().parse::<u32>().unwrap_or(0);
-            ui.cfg.pin = pin_val;
-            STATE.pin.store(pin_val, Ordering::Relaxed);
-            ui.cfg.save();
-            ui.show_toast(msg);
         }
         HitAction::CopyAdapterIp(ip) => {
             let port = STATE.port.load(Ordering::Relaxed);
@@ -2482,7 +2403,7 @@ unsafe fn show_from_tray(hwnd: HWND) {
     if let Ok(mut g) = UI.get().unwrap().lock() {
         g.anim.hidden_to_tray = false;
         g.anim.fast_timer = true;
-        (g.anim.tab_enter, g.anim.tab_shift) = (0.0, 1.0);
+        g.anim.page.enter(0.0);
         g.anim.last_tick = Instant::now();
     }
     set_hires_timer(true);
@@ -2689,7 +2610,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 g.pressed_action = None;
                 if g.dragging != DragSlider::None {
                     g.dragging = DragSlider::None;
-                    g.anim.drag_halo.set_target(0.0);
                     g.cfg.save();
                 }
                 sync_timer_rate(hwnd, &mut g, true);
@@ -2738,15 +2658,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         13 => {
                             if g.focus == TextField::ConnectIp {
-                                let raw = g.ip_input.trim().to_string();
-                                let ip_part = raw.split(':').next().unwrap_or("").trim();
-                                if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
-                                    let tr = g.tr();
-                                    g.cfg.remember_peer(ip, "");
-                                    seed_saved_peers(&g.cfg.saved_peers);
-                                    send_connect_invite(ip);
-                                    g.show_toast(format!("{} ({ip})", tr.toast_invited));
-                                }
+                                connect_manual_ip(&mut g);
                                 g.focus = TextField::None;
                             } else {
                                 leave_text_field(hwnd, &mut g);
@@ -2755,7 +2667,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             dirty = true;
                         }
                         27 => {
-                            g.name_input = g.cfg.device_name.clone();
+                            g.reset_fields();
                             g.composition.clear();
                             g.focus = TextField::None;
                             dirty = true;
@@ -2825,7 +2737,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if g.os_dark != dark {
                     g.os_dark = dark;
                     g.refresh_palette();
-                    apply_window_theme(hwnd, g.anim.theme_to, g.cfg.theme.is_dark(dark));
+                    apply_window_theme(hwnd, g.anim.theme.target(), g.cfg.theme.is_dark(dark));
                     sync_timer_rate(hwnd, &mut g, true);
                 }
             }
@@ -2933,10 +2845,11 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         caret_pos: POINT { x: 0, y: 0 },
         drop_ime_result: false,
         high_surrogate: 0,
-        vol_rect: RECT::new(0, 0, 0, 0),
-        buf_rect: RECT::new(0, 0, 0, 0),
-        gate_rect: RECT::new(0, 0, 0, 0),
+        vol_rect: Rect::new(0, 0, 0, 0),
+        buf_rect: Rect::new(0, 0, 0, 0),
+        gate_rect: Rect::new(0, 0, 0, 0),
         toast_msg: String::new(),
+        link_line: String::new(),
         probe_status: String::new(),
         probe_ok: false,
         last_recorded_clients: Vec::new(),

@@ -12,7 +12,7 @@
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::net::Ipv4Addr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -99,6 +99,7 @@ const WM_SHOW_EXISTING: u32 = WM_APP + 2;
 const WM_FINISH_IME: u32 = WM_APP + 3;
 
 const SC_MINIMIZE: usize = 0xF020;
+const ASFW_ANY: u32 = u32::MAX;
 
 const ICON_SMALL: usize = 0;
 const ICON_BIG: usize = 1;
@@ -328,6 +329,7 @@ extern "system" {
     fn GetClipboardData(uFormat: u32) -> *mut c_void;
     fn CloseClipboard() -> i32;
     fn GetKeyState(nVirtKey: i32) -> i16;
+    fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
     fn AdjustWindowRectEx(lpRect: *mut RECT, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
     fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
 }
@@ -2180,7 +2182,13 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             }
         }
         HitAction::OpenSoundCpl => {
-            let _ = Command::new("control.exe").args(["mmsys.cpl", ",1"]).spawn();
+            // The console of this process is closed, so its handles must not be inherited.
+            let mut cmd = Command::new("control.exe");
+            cmd.args(["mmsys.cpl", ",1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            AllowSetForegroundWindow(ASFW_ANY);
+            if cmd.spawn().is_err() {
+                ui.show_toast(tr.toast_no_sound_settings);
+            }
         }
         HitAction::ToggleMute => {
             let next = !STATE.master_muted.load(Ordering::Relaxed);

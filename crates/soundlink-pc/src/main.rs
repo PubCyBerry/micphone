@@ -10,7 +10,8 @@ mod net_if;
 mod wasapi;
 
 use std::net::Ipv4Addr;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use soundlink_core::asm_dsp::has_x86_64_avx2;
 use soundlink_core::protocol::DEFAULT_UDP_PORT;
 use net::{
     list_connected_sources, run_udp_receiver, seed_saved_peers, send_connect_invite,
-    set_interface_broadcasts, set_target_buffer_ms, total_dropped_packets, STATE,
+    set_interface_broadcasts, set_local_name, set_target_buffer_ms, total_dropped_packets, STATE,
 };
 use net_if::query_local_network;
 use wasapi::{enumerate_output_devices, probe_virtual_loopback, run_wasapi_render_loop};
@@ -64,7 +65,7 @@ USAGE:
   soundlink-pc.exe [OPTIONS]
 
 MODES:
-  (default)          Launch modern Win10+ dark GUI + system tray
+  (default)          Launch the native GUI and system tray icon
   --cli              Run headless console daemon (~2 MB RAM, 0% GUI overhead)
   --tray             Start minimized directly in the Windows system tray
   --devices          List active WASAPI output endpoints and paired virtual mics
@@ -117,7 +118,7 @@ fn cmd_doctor() -> i32 {
     }
 
     let net_info = query_local_network();
-    println!("[OK]   Host Name:      {}", net_info.hostname);
+    println!("[OK]   Device Name:    {}", AppConfig::load().effective_name(&net_info.hostname));
     if net_info.interfaces.is_empty() {
         println!("[WARN] No active IPv4 network adapters detected.");
     } else {
@@ -163,64 +164,106 @@ fn cmd_doctor() -> i32 {
     }
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: *const core::ffi::c_void, dwItem2: *const core::ffi::c_void);
+}
+
+/// Makes Explorer and the taskbar drop cached icons of a replaced executable.
+fn refresh_shell_icons() {
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, core::ptr::null(), core::ptr::null()) }
+}
+
+fn install_dir(product: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(product))
+}
+
+fn start_menu_shortcut(product: &str) -> Option<PathBuf> {
+    let programs = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Start Menu\Programs");
+    Some(programs.join(format!("{product}.lnk")))
+}
+
+fn stop_other_instances(image: &str) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/FI", &format!("IMAGENAME eq {image}"), "/FI", &format!("PID ne {}", std::process::id())])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    thread::sleep(Duration::from_millis(400));
+}
+
+/// Removes what a MicPhone installation left behind. Unknown files in its folders are kept.
+fn remove_legacy_install() {
+    if let Some(dir) = install_dir(config::LEGACY_PRODUCT).filter(|d| d.exists()) {
+        stop_other_instances("micphone-pc.exe");
+        let _ = std::fs::remove_file(dir.join("micphone-pc.exe"));
+        let _ = std::fs::remove_dir(&dir);
+        println!("  Replaced: {}", dir.display());
+    }
+    if let Some(lnk) = start_menu_shortcut(config::LEGACY_PRODUCT) {
+        let _ = std::fs::remove_file(lnk);
+    }
+    config::remove_legacy_settings();
+}
+
 fn cmd_install() -> i32 {
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("Failed to locate current executable.");
         return 1;
     };
-    let Ok(local_app) = std::env::var("LOCALAPPDATA") else {
-        eprintln!("LOCALAPPDATA not set.");
+    let (Some(dir), Some(shortcut)) = (install_dir("Soundlink"), start_menu_shortcut("Soundlink")) else {
+        eprintln!("LOCALAPPDATA or APPDATA not set.");
         return 1;
     };
-    let Ok(appdata) = std::env::var("APPDATA") else {
-        eprintln!("APPDATA not set.");
-        return 1;
-    };
-
-    let install_dir = std::path::Path::new(&local_app).join("Soundlink");
-    if let Err(e) = std::fs::create_dir_all(&install_dir) {
-        eprintln!("Failed to create {}: {e}", install_dir.display());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("Failed to create {}: {e}", dir.display());
         return 1;
     }
-    let dst_exe = install_dir.join("soundlink-pc.exe");
+    let dst_exe = dir.join("soundlink-pc.exe");
     if exe != dst_exe {
-        if let Err(e) = std::fs::copy(&exe, &dst_exe) {
+        let copied = std::fs::copy(&exe, &dst_exe).or_else(|_| {
+            stop_other_instances("soundlink-pc.exe");
+            std::fs::copy(&exe, &dst_exe)
+        });
+        if let Err(e) = copied {
             eprintln!("Failed to copy binary to {}: {e}", dst_exe.display());
             return 1;
         }
     }
 
-    let shortcut = std::path::Path::new(&appdata)
-        .join(r"Microsoft\Windows\Start Menu\Programs\Soundlink.lnk");
     let ps_cmd = format!(
-        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='Soundlink Wireless IP Microphone Receiver';$s.Save()",
+        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='Soundlink wireless microphone';$s.Save()",
         shortcut.display(),
         dst_exe.display(),
-        install_dir.display()
+        dir.display()
     );
     let _ = Command::new("powershell")
         .args(["-NoProfile", "-Command", &ps_cmd])
         .status();
 
-    println!("Installed Soundlink PC Receiver:");
+    println!("Installed Soundlink:");
     println!("  Binary:   {}", dst_exe.display());
     println!("  Shortcut: {}", shortcut.display());
+    config::migrate_legacy_settings();
+    config::migrate_startup_entry(&dst_exe);
+    remove_legacy_install();
+    refresh_shell_icons();
     0
 }
 
 fn cmd_uninstall() -> i32 {
     let _ = config::set_windows_startup(false, false);
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let dir = std::path::Path::new(&local_app).join("Soundlink");
+    stop_other_instances("soundlink-pc.exe");
+    if let Some(dir) = install_dir("Soundlink") {
         let _ = std::fs::remove_dir_all(&dir);
         println!("Removed {}", dir.display());
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let shortcut = std::path::Path::new(&appdata)
-            .join(r"Microsoft\Windows\Start Menu\Programs\Soundlink.lnk");
+    if let Some(shortcut) = start_menu_shortcut("Soundlink") {
         let _ = std::fs::remove_file(&shortcut);
         println!("Removed {}", shortcut.display());
     }
+    refresh_shell_icons();
     0
 }
 
@@ -231,6 +274,7 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    config::migrate_legacy_settings();
     let mut cfg = AppConfig::load();
     let mut cli_mode = false;
     let mut force_tray = false;
@@ -336,6 +380,7 @@ fn main() {
     let net_info = query_local_network();
     set_interface_broadcasts(&net_info.interfaces);
     seed_saved_peers(&cfg.saved_peers);
+    set_local_name(cfg.effective_name(&net_info.hostname));
 
     let render_devices = devices.clone();
     let _audio_thread = thread::Builder::new()
@@ -343,11 +388,10 @@ fn main() {
         .spawn(move || run_wasapi_render_loop(render_devices))
         .expect("spawn wasapi thread");
 
-    let host_name = net_info.hostname.clone();
     let _net_thread = thread::Builder::new()
         .name("soundlink-udp".into())
         .spawn(move || {
-            if let Err(e) = run_udp_receiver(host_name) {
+            if let Err(e) = run_udp_receiver() {
                 eprintln!("[ERROR] {e}");
                 STATE.running.store(false, Ordering::Release);
             }
@@ -357,10 +401,9 @@ fn main() {
     // Auto-reconnect last known phone IP if configured
     if cfg.auto_reconnect && !cfg.last_phone_ip.is_empty() {
         if let Ok(ip) = cfg.last_phone_ip.parse::<Ipv4Addr>() {
-            let hn = net_info.hostname.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(350));
-                send_connect_invite(ip, &hn);
+                send_connect_invite(ip);
             });
         }
     }

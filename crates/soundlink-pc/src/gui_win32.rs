@@ -1,10 +1,11 @@
-//! Soundlink Windows 10/11 Native UI: 4 Selectable Themes, Visual-First Vector Icons,
-//! Always-Resident System Tray (Minimize & Close to Tray), and High-FPS Spring Motion.
+//! Soundlink Windows 10/11 native UI: light/dark modes, shared vector icons,
+//! always-resident system tray (minimize and close to tray), and spring motion.
 //!
 //! - Persistent reusable DIB backbuffer + corner-only SDF rasterizer (<1.5 ms/frame)
 //! - Adaptive 1 ms multimedia timer (`winmm.dll::timeBeginPeriod`) active ONLY during animation/streaming
 //! - Always-resident tray icon with live tooltip updates, `TaskbarCreated` auto-restore, and minimize/close-to-tray
-//! - Visual-first controls (vector silhouettes, morphing copy->check, spinning refresh, 4 circular theme swatches)
+//! - Every tab is drawn by `Painter` on one logical grid: the card edge, content edge, icon column and
+//!   control column are the same everywhere
 
 #![allow(non_snake_case, non_camel_case_types)]
 
@@ -16,14 +17,20 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use soundlink_core::design::{approach, ease_out_cubic, radius, Rgb, Spring, ThemeColors, ThemeId};
+use soundlink_core::design::{approach, ease_out_cubic, radius, Rgb, Spring, ThemeColors, ThemeMode};
+use soundlink_core::icons::{
+    brand_badge_sdf, brand_mark_sdf, icon_sdf, transport_icon, Icon, BRAND_BG, BRAND_BOX, BRAND_FG,
+};
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
+use soundlink_core::protocol::{is_device_name_char, MAX_DEVICE_NAME_BYTES};
 
-use crate::config::{detect_windows_ui_lang, set_windows_startup, AppConfig};
+use crate::config::{
+    detect_windows_ui_lang, normalize_device_name, set_windows_startup, windows_prefers_dark, AppConfig,
+};
 use crate::net::{
     disconnect_all_sources, disconnect_source_by_ip, list_connected_sources,
     list_discovered_phones, seed_saved_peers, send_connect_invite, set_interface_broadcasts,
-    set_target_buffer_ms, toggle_source_mute, total_dropped_packets, ConnectedSourceInfo,
+    set_local_name, set_target_buffer_ms, toggle_source_mute, total_dropped_packets, ConnectedSourceInfo,
     DiscoveredPhone, STATE,
 };
 use crate::net_if::{query_local_network, HostNetworkInfo};
@@ -60,6 +67,19 @@ const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_TIMER: u32 = 0x0113;
 const WM_CHAR: u32 = 0x0102;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_KILLFOCUS: u32 = 0x0008;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+const WM_IME_SETCONTEXT: u32 = 0x0281;
+const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x8000_0000;
+const GCS_COMPSTR: u32 = 0x0008;
+const CFS_CANDIDATEPOS: u32 = 0x0040;
+const NI_COMPOSITIONSTR: u32 = 0x0015;
+const CPS_COMPLETE: u32 = 0x0001;
+const SM_CXICON: i32 = 11;
+const SM_CXSMICON: i32 = 49;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -72,6 +92,7 @@ const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_SHOW_EXISTING: u32 = WM_APP + 2;
+const WM_FINISH_IME: u32 = WM_APP + 3;
 
 const SC_MINIMIZE: usize = 0xF020;
 
@@ -99,6 +120,7 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const MF_STRING: u32 = 0x0000;
 
 const TRANSPARENT: i32 = 1;
+const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
 const SRCCOPY: u32 = 0x00CC_0020;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
@@ -126,6 +148,17 @@ const TIMER_IDLE_MS: u32 = 400;
 
 const BASE_W: i32 = 620;
 const BASE_H: i32 = 668;
+
+// Logical layout grid shared by every tab.
+const CARD_L: i32 = 20;
+const CARD_R: i32 = BASE_W - CARD_L;
+const COL_L: i32 = CARD_L + 16;
+const COL_R: i32 = CARD_R - 16;
+/// Second column: everything that follows a 32 px leading control.
+const COL_2: i32 = COL_L + 40;
+const ROW_H: i32 = 40;
+const SEG_W: i32 = 228;
+const SLIDER_KNOB_R: i32 = 8;
 
 #[repr(C)]
 struct WNDCLASSW {
@@ -170,10 +203,6 @@ impl RECT {
     fn offset_y(self, dy: i32) -> Self {
         Self { left: self.left, top: self.top + dy, right: self.right, bottom: self.bottom + dy }
     }
-    #[inline]
-    fn inset(self, px: i32) -> Self {
-        Self { left: self.left + px, top: self.top + px, right: self.right - px, bottom: self.bottom - px }
-    }
 }
 
 #[repr(C)]
@@ -205,6 +234,14 @@ struct NOTIFYICONDATAW {
     uCallbackMessage: u32,
     hIcon: HICON,
     szTip: [u16; 128],
+}
+
+#[repr(C)]
+struct CANDIDATEFORM {
+    dwIndex: u32,
+    dwStyle: u32,
+    ptCurrentPos: POINT,
+    rcArea: RECT,
 }
 
 #[repr(C)]
@@ -314,6 +351,64 @@ extern "system" {
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    fn AddFontMemResourceEx(pFileView: *const c_void, cjSize: u32, pvReserved: *mut c_void, pNumFonts: *mut u32) -> *mut c_void;
+    fn GetGlyphIndicesW(hdc: HDC, lpstr: *const u16, c: i32, pgi: *mut u16, fl: u32) -> u32;
+    fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut POINT) -> i32;
+}
+
+/// Address of an export that is missing from the import libraries or from older Windows versions.
+unsafe fn dll_export(dll: &core::ffi::CStr, name: *const u8) -> Option<*const c_void> {
+    let module = LoadLibraryA(dll.as_ptr().cast());
+    let proc: *const c_void = if module.is_null() { null() } else { GetProcAddress(module, name).cast() };
+    (!proc.is_null()).then_some(proc)
+}
+
+/// Input method functions of `imm32.dll`.
+#[derive(Clone, Copy)]
+struct Imm {
+    get_context: unsafe extern "system" fn(HWND) -> *mut c_void,
+    release_context: unsafe extern "system" fn(HWND, *mut c_void) -> i32,
+    composition_string: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32,
+    set_candidate_window: unsafe extern "system" fn(*mut c_void, *const CANDIDATEFORM) -> i32,
+    notify: unsafe extern "system" fn(*mut c_void, u32, u32, u32) -> i32,
+}
+
+impl Imm {
+    fn get() -> Option<Self> {
+        static IMM: OnceLock<Option<Imm>> = OnceLock::new();
+        *IMM.get_or_init(|| unsafe {
+            let export = |name: &core::ffi::CStr| dll_export(c"imm32.dll", name.as_ptr().cast());
+            Some(Imm {
+                get_context: core::mem::transmute(export(c"ImmGetContext")?),
+                release_context: core::mem::transmute(export(c"ImmReleaseContext")?),
+                composition_string: core::mem::transmute(export(c"ImmGetCompositionStringW")?),
+                set_candidate_window: core::mem::transmute(export(c"ImmSetCandidateWindow")?),
+                notify: core::mem::transmute(export(c"ImmNotifyIME")?),
+            })
+        })
+    }
+
+    /// Runs `f` with the input context of `hwnd`.
+    unsafe fn with<R>(hwnd: HWND, f: impl FnOnce(&Imm, *mut c_void) -> R) -> Option<R> {
+        let imm = Self::get()?;
+        let himc = (imm.get_context)(hwnd);
+        if himc.is_null() {
+            return None;
+        }
+        let out = f(&imm, himc);
+        (imm.release_context)(hwnd, himc);
+        Some(out)
+    }
+
+    unsafe fn composition(&self, himc: *mut c_void) -> String {
+        let bytes = (self.composition_string)(himc, GCS_COMPSTR, null_mut(), 0);
+        if bytes <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; bytes as usize / 2];
+        (self.composition_string)(himc, GCS_COMPSTR, buf.as_mut_ptr().cast(), bytes as u32);
+        String::from_utf16_lossy(&buf)
+    }
 }
 
 #[link(name = "shell32")]
@@ -439,34 +534,6 @@ unsafe fn ensure_backbuffer(hdc: HDC, w: i32, h: i32) -> bool {
 // Ultra-Fast Corner-Only Subpixel SDF Canvas + Vector Icon & Silhouette Library
 // ============================================================================
 
-#[derive(Clone, Copy)]
-enum PcIcon {
-    Mic,
-    MicMuted,
-    Speaker,
-    Sliders,
-    TrayDock,
-    Refresh,
-    StopSquare,
-    Copy,
-    Check,
-    Phone,
-    WaveFilter,
-    Keyboard,
-    Gate,
-    Shield,
-    Bolt,
-    Power,
-    AutoStart,
-    Reconnect,
-    ThemePalette,
-    Globe,
-    Play,
-    Wifi,
-    Usb,
-    Vpn,
-}
-
 struct DibCanvas<'a> {
     px: &'a mut [u32],
     w: i32,
@@ -531,10 +598,6 @@ impl<'a> DibCanvas<'a> {
             let off = (y * self.w) as usize;
             self.px[off + (x0 as usize)..off + (x1 as usize)].fill(c);
         }
-    }
-
-    fn round_rect(&mut self, rc: RECT, fill: Rgb, border: Rgb, rad: f32) {
-        self.round_rect_alpha(rc, fill, border, rad, 1.0);
     }
 
     fn round_rect_alpha(&mut self, rc: RECT, fill: Rgb, border: Rgb, rad: f32, opacity: f32) {
@@ -680,26 +743,27 @@ impl<'a> DibCanvas<'a> {
         let cx_off = rc.left as f32 + h * 0.5;
         let cx_on = rc.right as f32 - h * 0.5;
         let cx = cx_off + (cx_on - cx_off) * p;
-        let knob_c = th.knob.lerp(th.accent_on, if th.accent.r > 220 && th.accent.g > 220 { p } else { 0.0 });
-        self.circle_alpha(cx, cy, r, knob_c, opacity);
+        self.circle_alpha(cx, cy, r, th.knob, opacity);
     }
 
-    fn slider(&mut self, rc: RECT, frac: f32, accent: Rgb, halo_t: f32, th: &ThemeColors, opacity: f32) {
-        let f = frac.clamp(0.0, 1.0);
-        let cy = (rc.top + rc.bottom) / 2;
-        let track = RECT::new(rc.left, cy - 3, rc.right, cy + 3);
-        self.round_rect_alpha(track, th.well, th.border, 3.0, opacity);
-        let fill_x = rc.left + (((rc.right - rc.left) as f32) * f) as i32;
-        if fill_x > rc.left + 4 {
-            let filled = RECT::new(rc.left, cy - 3, fill_x, cy + 3);
-            self.round_rect_alpha(filled, accent, accent, 3.0, opacity);
-        }
+    /// `travel` is the horizontal range of the knob center. The track extends past it by the knob radius,
+    /// so the knob never leaves the content column. `u` is the DPI scale.
+    fn slider(&mut self, travel: RECT, frac: f32, accent: Rgb, halo_t: f32, u: f32, th: &ThemeColors, opacity: f32) {
+        let knob_r = SLIDER_KNOB_R as f32 * u;
+        let cy = (travel.top + travel.bottom) / 2;
+        let half = (3.0 * u).round() as i32;
+        let ext = knob_r.round() as i32;
+        let track = RECT::new(travel.left - ext, cy - half, travel.right + ext, cy + half);
+        self.round_rect_alpha(track, th.well, th.border, half as f32, opacity);
+        let x = travel.left + ((travel.right - travel.left) as f32 * frac.clamp(0.0, 1.0)).round() as i32;
+        self.round_rect_alpha(RECT::new(track.left, track.top, x, track.bottom), accent, accent, half as f32, opacity);
+        let (cx, cy) = (x as f32, cy as f32);
         if halo_t > 0.02 {
-            self.circle_alpha(fill_x as f32, cy as f32, 7.5 + halo_t * 6.5, accent, 0.22 * halo_t * opacity);
+            self.circle_alpha(cx, cy, knob_r + halo_t * 6.0 * u, accent, 0.22 * halo_t * opacity);
         }
-        self.circle_alpha(fill_x as f32, cy as f32, 7.2 + halo_t * 1.1, th.knob, opacity);
-        self.circle_ring(fill_x as f32, cy as f32, 7.2 + halo_t * 1.1, 1.3, th.border_hover, opacity);
-        self.circle_alpha(fill_x as f32, cy as f32, 3.6, accent, opacity);
+        self.circle_alpha(cx, cy, knob_r, th.knob, opacity);
+        self.circle_ring(cx, cy, knob_r - 0.6 * u, 1.2 * u, th.border_hover, opacity);
+        self.circle_alpha(cx, cy, knob_r * 0.48, accent, opacity);
     }
 
     fn divider(&mut self, x0: i32, x1: i32, y: i32, color: Rgb) {
@@ -723,8 +787,8 @@ impl<'a> DibCanvas<'a> {
             let row = (y * self.w) as usize;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
-                let d = pc_sdf_seg(px, py, ax, cy - h, bx, cy)
-                    .min(pc_sdf_seg(px, py, bx, cy, ax, cy + h))
+                let d = stroke_distance(px, py, ax, cy - h, bx, cy)
+                    .min(stroke_distance(px, py, bx, cy, ax, cy + h))
                     - stroke;
                 if d < 0.7 {
                     let idx = row + (x as usize);
@@ -734,7 +798,7 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn draw_icon(&mut self, rc: RECT, icon: PcIcon, color: Rgb, opacity: f32, angle_rad: f32) {
+    fn draw_icon(&mut self, rc: RECT, icon: Icon, color: Rgb, opacity: f32, angle_rad: f32) {
         if opacity <= 0.01 { return; }
         let x0 = rc.left.clamp(0, self.w);
         let x1 = rc.right.clamp(0, self.w);
@@ -759,7 +823,7 @@ impl<'a> DibCanvas<'a> {
                 } else {
                     (raw_x, raw_y)
                 };
-                let d = sdf_pc_icon(icon, ux, uy);
+                let d = icon_sdf(icon, ux, uy);
                 if d < px_u {
                     let cov = (0.5 - d / px_u).clamp(0.0, 1.0) * opacity;
                     let idx = row + (x as usize);
@@ -769,26 +833,18 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn draw_brand_logo(&mut self, rc: RECT, fg: Rgb) {
-        let x0 = rc.left.clamp(0, self.w);
-        let x1 = rc.right.clamp(0, self.w);
-        let y0 = rc.top.clamp(0, self.h);
-        let y1 = rc.bottom.clamp(0, self.h);
-        if x1 <= x0 || y1 <= y0 { return; }
-        let inv_w = 108.0 / ((rc.right - rc.left).max(1) as f32);
-        let inv_h = 108.0 / ((rc.bottom - rc.top).max(1) as f32);
-        let px_u = inv_w.max(inv_h);
-        let c = fg.bgra();
-        for y in y0..y1 {
-            let uy = ((y - rc.top) as f32 + 0.5) * inv_h;
-            let row = (y * self.w) as usize;
-            for x in x0..x1 {
-                let ux = ((x - rc.left) as f32 + 0.5) * inv_w;
-                let d = pc_sdf_mobius_flow(ux, uy);
-                if d < px_u {
-                    let cov = (0.5 - d / px_u).clamp(0.0, 1.0);
-                    let idx = row + (x as usize);
-                    self.px[idx] = blend_bgra(self.px[idx], c, cov);
+    /// Brand badge: the same two colors and proportions as the tray, taskbar and launcher icons.
+    fn draw_brand_badge(&mut self, rc: RECT) {
+        let unit = BRAND_BOX / ((rc.right - rc.left).max(1) as f32);
+        for y in rc.top.max(0)..rc.bottom.min(self.h) {
+            let uy = ((y - rc.top) as f32 + 0.5) * unit;
+            for x in rc.left.max(0)..rc.right.min(self.w) {
+                let ux = ((x - rc.left) as f32 + 0.5) * unit;
+                let badge = 0.5 - brand_badge_sdf(ux, uy) / unit;
+                if badge > 0.0 {
+                    let color = BRAND_BG.lerp(BRAND_FG, 0.5 - brand_mark_sdf(ux, uy) / unit);
+                    let idx = (y * self.w + x) as usize;
+                    self.px[idx] = blend_bgra(self.px[idx], color.bgra(), badge);
                 }
             }
         }
@@ -796,217 +852,10 @@ impl<'a> DibCanvas<'a> {
 }
 
 #[inline]
-fn pc_sdf_rbox(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-#[inline]
-fn pc_sdf_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax;
-    let pay = py - ay;
-    let bax = bx - ax;
-    let bay = by - ay;
+fn stroke_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (pax, pay, bax, bay) = (px - ax, py - ay, bx - ax, by - ay);
     let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
-    let dx = pax - bax * h;
-    let dy = pay - bay * h;
-    (dx * dx + dy * dy).sqrt()
-}
-
-fn pc_sdf_arc(px: f32, py: f32, cx: f32, cy: f32, rad: f32, a0_deg: f32, a1_deg: f32, half_w: f32) -> f32 {
-    let dx = px - cx;
-    let dy = py - cy;
-    let mut ang = dy.atan2(dx).to_degrees();
-    let mid = 0.5 * (a0_deg + a1_deg);
-    let half_span = 0.5 * (a1_deg - a0_deg);
-    while ang - mid > 180.0 { ang -= 360.0; }
-    while ang - mid < -180.0 { ang += 360.0; }
-    let d_center = if (ang - mid).abs() <= half_span {
-        ((dx * dx + dy * dy).sqrt() - rad).abs()
-    } else {
-        let r0 = a0_deg.to_radians();
-        let r1 = a1_deg.to_radians();
-        let d0 = ((px - (cx + rad * r0.cos())).powi(2) + (py - (cy + rad * r0.sin())).powi(2)).sqrt();
-        let d1 = ((px - (cx + rad * r1.cos())).powi(2) + (py - (cy + rad * r1.sin())).powi(2)).sqrt();
-        d0.min(d1)
-    };
-    d_center - half_w
-}
-
-fn sdf_pc_icon(icon: PcIcon, x: f32, y: f32) -> f32 {
-    match icon {
-        PcIcon::Mic => {
-            let mut d = pc_sdf_rbox(x, y, 12.0, 9.2, 3.0, 5.2, 3.0);
-            d = d.min(pc_sdf_arc(x, y, 12.0, 11.4, 5.6, 12.0, 168.0, 1.0));
-            d = d.min(pc_sdf_seg(x, y, 12.0, 17.0, 12.0, 20.2) - 1.0);
-            d = d.min(pc_sdf_seg(x, y, 8.6, 20.4, 15.4, 20.4) - 1.0);
-            d
-        }
-        PcIcon::MicMuted => {
-            let base = sdf_pc_icon(PcIcon::Mic, x, y);
-            let slash = pc_sdf_seg(x, y, 4.8, 4.8, 19.2, 19.2) - 1.15;
-            base.min(slash)
-        }
-        PcIcon::Speaker => {
-            let mut d = pc_sdf_rbox(x, y, 7.2, 12.0, 2.2, 3.2, 1.0);
-            d = d.min(pc_sdf_seg(x, y, 9.2, 9.2, 13.0, 6.2) - 1.0);
-            d = d.min(pc_sdf_seg(x, y, 9.2, 14.8, 13.0, 17.8) - 1.0);
-            d = d.min(pc_sdf_seg(x, y, 13.0, 6.2, 13.0, 17.8) - 1.0);
-            d = d.min(pc_sdf_arc(x, y, 13.2, 12.0, 4.2, -45.0, 45.0, 0.95));
-            d = d.min(pc_sdf_arc(x, y, 13.2, 12.0, 7.2, -52.0, 52.0, 0.95));
-            d
-        }
-        PcIcon::Sliders => {
-            let mut d = pc_sdf_seg(x, y, 4.5, 8.0, 19.5, 8.0) - 0.95;
-            d = d.min(pc_sdf_seg(x, y, 4.5, 16.0, 19.5, 16.0) - 0.95);
-            d = d.min(((x - 14.8).powi(2) + (y - 8.0).powi(2)).sqrt() - 2.3);
-            d = d.min(((x - 9.2).powi(2) + (y - 16.0).powi(2)).sqrt() - 2.3);
-            d
-        }
-        PcIcon::TrayDock => {
-            let mut d = pc_sdf_seg(x, y, 5.0, 18.5, 19.0, 18.5) - 1.05;
-            d = d.min(pc_sdf_seg(x, y, 5.0, 14.5, 5.0, 18.5) - 1.05);
-            d = d.min(pc_sdf_seg(x, y, 19.0, 14.5, 19.0, 18.5) - 1.05);
-            d = d.min(pc_sdf_seg(x, y, 12.0, 4.8, 12.0, 14.2) - 1.05);
-            d = d.min(pc_sdf_seg(x, y, 8.5, 10.8, 12.0, 14.4) - 1.05);
-            d = d.min(pc_sdf_seg(x, y, 15.5, 10.8, 12.0, 14.4) - 1.05);
-            d
-        }
-        PcIcon::Refresh => {
-            let mut d = pc_sdf_arc(x, y, 12.0, 12.0, 6.4, -50.0, 240.0, 1.05);
-            d = d.min(pc_sdf_seg(x, y, 16.2, 4.8, 16.8, 8.6) - 1.0);
-            d = d.min(pc_sdf_seg(x, y, 13.0, 8.2, 16.8, 8.6) - 1.0);
-            d
-        }
-        PcIcon::StopSquare => pc_sdf_rbox(x, y, 12.0, 12.0, 5.2, 5.2, 1.6),
-        PcIcon::Copy => {
-            let front = pc_sdf_rbox(x, y, 14.0, 14.0, 4.6, 5.0, 1.4).abs() - 0.95;
-            let back = pc_sdf_seg(x, y, 6.2, 14.8, 6.2, 6.2)
-                .min(pc_sdf_seg(x, y, 6.2, 6.2, 14.2, 6.2))
-                - 0.95;
-            front.min(back)
-        }
-        PcIcon::Check => {
-            pc_sdf_seg(x, y, 5.6, 12.4, 10.2, 16.8)
-                .min(pc_sdf_seg(x, y, 10.2, 16.8, 18.6, 7.6))
-                - 1.25
-        }
-        PcIcon::Phone => {
-            let body = pc_sdf_rbox(x, y, 12.0, 12.0, 4.8, 7.8, 1.8).abs() - 0.95;
-            let bar = pc_sdf_seg(x, y, 10.2, 17.4, 13.8, 17.4) - 0.85;
-            body.min(bar)
-        }
-        PcIcon::WaveFilter => {
-            let mut d = pc_sdf_rbox(x, y, 6.0, 12.0, 1.1, 3.8, 1.1);
-            d = d.min(pc_sdf_rbox(x, y, 10.0, 12.0, 1.1, 6.8, 1.1));
-            d = d.min(pc_sdf_rbox(x, y, 14.0, 12.0, 1.1, 5.0, 1.1));
-            d = d.min(pc_sdf_rbox(x, y, 18.0, 12.0, 1.1, 2.8, 1.1));
-            d
-        }
-        PcIcon::Keyboard => {
-            let frame = pc_sdf_rbox(x, y, 12.0, 12.0, 7.8, 5.2, 1.6).abs() - 0.95;
-            let k1 = pc_sdf_rbox(x, y, 8.2, 10.2, 0.9, 0.9, 0.4);
-            let k2 = pc_sdf_rbox(x, y, 12.0, 10.2, 0.9, 0.9, 0.4);
-            let k3 = pc_sdf_rbox(x, y, 15.8, 10.2, 0.9, 0.9, 0.4);
-            let sp = pc_sdf_seg(x, y, 8.6, 14.2, 15.4, 14.2) - 0.85;
-            frame.min(k1).min(k2).min(k3).min(sp)
-        }
-        PcIcon::Gate => {
-            let mut d = pc_sdf_seg(x, y, 4.5, 16.5, 19.5, 16.5) - 0.95;
-            d = d.min(pc_sdf_seg(x, y, 6.0, 11.5, 18.0, 11.5) - 0.85);
-            d = d.min(pc_sdf_rbox(x, y, 12.0, 7.8, 2.6, 2.0, 0.8));
-            d
-        }
-        PcIcon::Shield => {
-            let mut d = pc_sdf_seg(x, y, 12.0, 4.5, 18.2, 7.2) - 0.95;
-            d = d.min(pc_sdf_seg(x, y, 12.0, 4.5, 5.8, 7.2) - 0.95);
-            d = d.min(pc_sdf_seg(x, y, 18.2, 7.2, 17.2, 13.8) - 0.95);
-            d = d.min(pc_sdf_seg(x, y, 5.8, 7.2, 6.8, 13.8) - 0.95);
-            d = d.min(pc_sdf_seg(x, y, 17.2, 13.8, 12.0, 19.5) - 0.95);
-            d = d.min(pc_sdf_seg(x, y, 6.8, 13.8, 12.0, 19.5) - 0.95);
-            d
-        }
-        PcIcon::Bolt => {
-            pc_sdf_seg(x, y, 13.5, 4.5, 7.4, 12.6)
-                .min(pc_sdf_seg(x, y, 7.4, 12.6, 12.2, 12.6))
-                .min(pc_sdf_seg(x, y, 12.2, 12.6, 10.5, 19.5))
-                .min(pc_sdf_seg(x, y, 10.5, 19.5, 16.6, 11.4))
-                .min(pc_sdf_seg(x, y, 16.6, 11.4, 11.8, 11.4))
-                - 0.9
-        }
-        PcIcon::Power => {
-            let arc = pc_sdf_arc(x, y, 12.0, 12.8, 6.2, -52.0, 232.0, 1.1);
-            let stem = pc_sdf_seg(x, y, 12.0, 4.8, 12.0, 11.5) - 1.1;
-            arc.min(stem)
-        }
-        PcIcon::AutoStart => {
-            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;
-            let tri = pc_sdf_seg(x, y, 10.2, 8.6, 15.6, 12.0)
-                .min(pc_sdf_seg(x, y, 15.6, 12.0, 10.2, 15.4))
-                .min(pc_sdf_seg(x, y, 10.2, 15.4, 10.2, 8.6))
-                - 0.9;
-            ring.min(tri)
-        }
-        PcIcon::Reconnect => {
-            let a1 = pc_sdf_arc(x, y, 12.0, 12.0, 6.2, -155.0, -25.0, 1.0);
-            let h1 = pc_sdf_seg(x, y, 17.6, 9.4, 17.8, 5.8).min(pc_sdf_seg(x, y, 17.6, 9.4, 14.0, 9.4)) - 0.95;
-            let a2 = pc_sdf_arc(x, y, 12.0, 12.0, 6.2, 25.0, 155.0, 1.0);
-            let h2 = pc_sdf_seg(x, y, 6.4, 14.6, 6.2, 18.2).min(pc_sdf_seg(x, y, 6.4, 14.6, 10.0, 14.6)) - 0.95;
-            a1.min(h1).min(a2).min(h2)
-        }
-        PcIcon::ThemePalette => {
-            // Sleek overlapping dual-circle color swatch icon (filled + outlined)
-            let c1 = ((x - 9.4).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8;
-            let c2 = (((x - 14.6).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8).abs() - 1.05;
-            c1.min(c2)
-        }
-        PcIcon::Globe => {
-            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;
-            let h = pc_sdf_seg(x, y, 5.2, 12.0, 18.8, 12.0) - 0.8;
-            let v = pc_sdf_seg(x, y, 12.0, 5.2, 12.0, 18.8) - 0.8;
-            ring.min(h).min(v)
-        }
-        PcIcon::Play => {
-            pc_sdf_seg(x, y, 8.4, 6.8, 17.4, 12.0)
-                .min(pc_sdf_seg(x, y, 17.4, 12.0, 8.4, 17.2))
-                .min(pc_sdf_seg(x, y, 8.4, 17.2, 8.4, 6.8))
-                - 1.0
-        }
-        PcIcon::Wifi => {
-            let dot = ((x - 12.0).powi(2) + (y - 17.2).powi(2)).sqrt() - 1.4;
-            let a1 = pc_sdf_arc(x, y, 12.0, 17.2, 4.6, -135.0, -45.0, 0.95);
-            let a2 = pc_sdf_arc(x, y, 12.0, 17.2, 8.4, -135.0, -45.0, 0.95);
-            dot.min(a1).min(a2)
-        }
-        PcIcon::Usb => {
-            let stem = pc_sdf_seg(x, y, 12.0, 5.5, 12.0, 18.5) - 0.95;
-            let b1 = pc_sdf_seg(x, y, 12.0, 13.5, 8.2, 10.5) - 0.85;
-            let b2 = pc_sdf_seg(x, y, 12.0, 13.5, 15.8, 10.5) - 0.85;
-            let dot = ((x - 12.0).powi(2) + (y - 18.2).powi(2)).sqrt() - 1.6;
-            stem.min(b1).min(b2).min(dot)
-        }
-        PcIcon::Vpn => sdf_pc_icon(PcIcon::Shield, x, y),
-    }
-}
-
-fn pc_sdf_mobius_half(u: f32, v: f32) -> f32 {
-    let hw = 4.6f32;
-    let hw_o = 2.6f32;
-    let mut d = pc_sdf_seg(u, v, -11.5, -4.5, -6.5, -13.0) - hw;
-    d = d.min(pc_sdf_seg(u, v, -6.5, -13.0, 14.0, -13.0) - hw);
-    d = d.min(pc_sdf_arc(u, v, 14.0, 0.0, 13.0, -90.0, 45.0, hw));
-    d = d.min(pc_sdf_arc(u, v, 14.0, 0.0, 23.8, -112.0, -18.0, hw_o));
-    d
-}
-
-fn pc_sdf_mobius_flow(x: f32, y: f32) -> f32 {
-    let dx = x - 54.0;
-    let dy = y - 54.0;
-    let s = 0.70710678f32 * 0.86;
-    let u = (dx - dy) * s;
-    let v = (dx + dy) * s;
-    pc_sdf_mobius_half(u, v).min(pc_sdf_mobius_half(-u, -v))
+    (pax - bax * h).hypot(pay - bay * h)
 }
 
 // ============================================================================
@@ -1036,6 +885,7 @@ enum TextField {
     ConnectIp,
     UdpPort,
     SecurityPin,
+    DeviceName,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1072,7 +922,7 @@ enum HitAction {
     ToggleStartMinimized,
     ToggleTrayOnClose,
     ToggleAutoReconnect,
-    SetTheme(ThemeId),
+    SetTheme(ThemeMode),
     SetLangPref(LangPref),
     ApplyNetworkSettings,
     CopyAdapterIp(Ipv4Addr),
@@ -1090,8 +940,10 @@ struct MotionState {
     theme_from: ThemeColors,
     theme_to: ThemeColors,
     theme_t: f32,
+    mode_pill: Spring,
     tab_pill: Spring,
     tab_enter: f32,
+    tab_shift: f32,
     lang_pill: Spring,
     denoise_pill: Spring,
     sw_kb_suppress: Spring,
@@ -1123,20 +975,22 @@ struct MotionState {
 }
 
 impl MotionState {
-    fn new(cfg: &AppConfig) -> Self {
+    fn new(cfg: &AppConfig, os_dark: bool) -> Self {
         let lp = match cfg.lang {
             LangPref::Auto => 0.0,
             LangPref::Ko => 1.0,
             LangPref::En => 2.0,
         };
-        let th = cfg.theme.colors();
+        let th = cfg.theme.colors(os_dark);
         Self {
             last_tick: Instant::now(),
             theme_from: th,
             theme_to: th,
             theme_t: 1.0,
+            mode_pill: Spring::control(cfg.theme as u8 as f32),
             tab_pill: Spring::nav(0.0),
             tab_enter: 1.0,
+            tab_shift: 1.0,
             lang_pill: Spring::control(lp),
             denoise_pill: Spring::control(cfg.denoise_level.min(2) as f32),
             sw_kb_suppress: Spring::control(if cfg.keyboard_suppress { 1.0 } else { 0.0 }),
@@ -1172,6 +1026,7 @@ impl MotionState {
 struct UiState {
     dpi: i32,
     os_lang: Lang,
+    os_dark: bool,
     tab: Tab,
     focus: TextField,
     dragging: DragSlider,
@@ -1187,6 +1042,13 @@ struct UiState {
     ip_input: String,
     port_input: String,
     pin_input: String,
+    name_input: String,
+    /// Text the IME is still composing in the focused field.
+    composition: String,
+    /// Where the focused field draws its caret, for placing the IME candidate window.
+    caret_pos: POINT,
+    drop_ime_result: bool,
+    high_surrogate: u16,
     vol_rect: RECT,
     buf_rect: RECT,
     gate_rect: RECT,
@@ -1218,6 +1080,32 @@ impl UiState {
         self.anim.theme_from.lerp(self.anim.theme_to, ease_out_cubic(self.anim.theme_t))
     }
 
+    fn device_name(&self) -> &str {
+        self.cfg.effective_name(&self.net_info.hostname)
+    }
+
+    /// Joins the UTF-16 units of successive `WM_CHAR` messages.
+    fn decode_utf16(&mut self, unit: u16) -> Option<char> {
+        let high = core::mem::take(&mut self.high_surrogate);
+        if (0xD800..0xDC00).contains(&unit) {
+            self.high_surrogate = unit;
+            return None;
+        }
+        let pair = [high, unit];
+        let units = if high != 0 { &pair[..] } else { &pair[1..] };
+        char::decode_utf16(units.iter().copied()).next()?.ok()
+    }
+
+    /// Crossfades to the palette of the current mode.
+    fn refresh_palette(&mut self) {
+        let next = self.cfg.theme.colors(self.os_dark);
+        if next != self.anim.theme_to {
+            self.anim.theme_from = self.active_colors();
+            self.anim.theme_to = next;
+            self.anim.theme_t = 0.0;
+        }
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
         self.anim.toast_hold_sec = 2.0;
@@ -1234,6 +1122,7 @@ impl UiState {
             self.anim.theme_t = (self.anim.theme_t + dt * 4.8).min(1.0);
             active = true;
         }
+        active |= self.anim.mode_pill.step(dt);
         active |= self.anim.tab_pill.step(dt);
         if self.anim.tab_enter < 1.0 {
             self.anim.tab_enter = (self.anim.tab_enter + dt * 5.2).min(1.0);
@@ -1352,11 +1241,33 @@ impl UiState {
 
 static UI: OnceLock<Mutex<UiState>> = OnceLock::new();
 
-static mut FONT_TITLE: HFONT = null_mut();
-static mut FONT_H2: HFONT = null_mut();
-static mut FONT_BOLD: HFONT = null_mut();
-static mut FONT_BODY: HFONT = null_mut();
-static mut FONT_SUB: HFONT = null_mut();
+static FONT_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/SoundlinkSans-Regular.ttf");
+static FONT_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/SoundlinkSans-SemiBold.ttf");
+
+#[derive(Clone, Copy)]
+enum Font {
+    Title,
+    H2,
+    Bold,
+    Body,
+    Sub,
+}
+
+/// Per text style: the embedded typeface, then the system one for glyphs it lacks.
+static mut FONTS: [[HFONT; 2]; 5] = [[null_mut(); 2]; 5];
+
+/// Selects the embedded typeface, or the system one when `text` has a glyph it lacks (emoji, rare syllables).
+unsafe fn select_font(hdc: HDC, font: Font, text: &[u16]) {
+    let [embedded, system] = FONTS[font as usize];
+    SelectObject(hdc, embedded as HGDIOBJ);
+    if text.iter().any(|&c| c > 0x7e) {
+        let mut glyphs = vec![0u16; text.len()];
+        GetGlyphIndicesW(hdc, text.as_ptr(), text.len() as i32, glyphs.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+        if glyphs.contains(&0xffff) {
+            SelectObject(hdc, system as HGDIOBJ);
+        }
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -1364,10 +1275,10 @@ fn wide(s: &str) -> Vec<u16> {
     v
 }
 
-unsafe fn draw_str(hdc: HDC, font: HFONT, color: Rgb, mut rc: RECT, text: &str, flags: u32) {
-    SelectObject(hdc, font as HGDIOBJ);
-    SetTextColor(hdc, color.gdi());
+unsafe fn draw_str(hdc: HDC, font: Font, color: Rgb, mut rc: RECT, text: &str, flags: u32) {
     let w: Vec<u16> = text.encode_utf16().collect();
+    select_font(hdc, font, &w);
+    SetTextColor(hdc, color.gdi());
     if !w.is_empty() {
         DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rc, flags | DT_NOPREFIX);
     }
@@ -1450,24 +1361,55 @@ unsafe fn resize_client_to_dpi(hwnd: HWND, dpi: i32) {
     SetWindowPos(hwnd, null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-unsafe fn apply_win10_titlebar_theme(hwnd: HWND, dark_mode: bool) {
-    let dwm = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
-    if !dwm.is_null() {
-        let p = GetProcAddress(dwm, b"DwmSetWindowAttribute\0".as_ptr());
-        if !p.is_null() {
-            type FnDwmSetAttr = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
-            let set_attr: FnDwmSetAttr = core::mem::transmute(p);
-            let dark_val: i32 = if dark_mode { 1 } else { 0 };
-            let _ = set_attr(hwnd, 20, (&dark_val as *const i32).cast(), 4);
-            let round_pref: i32 = 2;
-            let _ = set_attr(hwnd, 33, (&round_pref as *const i32).cast(), 4);
+/// Matches the title bar and the tray menu to the current mode.
+unsafe fn apply_window_theme(hwnd: HWND, th: ThemeColors, dark: bool) {
+    if let Some(set_attr) = dll_export(c"dwmapi.dll", c"DwmSetWindowAttribute".as_ptr().cast()) {
+        type FnDwmSetAttr = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+        let set_attr: FnDwmSetAttr = core::mem::transmute(set_attr);
+        const DARK_MODE: u32 = 20;
+        const CORNER_PREFERENCE: u32 = 33;
+        const CAPTION_COLOR: u32 = 35;
+        const TEXT_COLOR: u32 = 36;
+        // Windows 10 ignores the attributes it does not know.
+        for (attr, value) in [
+            (DARK_MODE, dark as u32),
+            (CORNER_PREFERENCE, 2),
+            (CAPTION_COLOR, th.chrome.gdi()),
+            (TEXT_COLOR, th.text_primary.gdi()),
+        ] {
+            let _ = set_attr(hwnd, attr, (&value as *const u32).cast(), 4);
         }
+    }
+    const SET_PREFERRED_APP_MODE: usize = 135;
+    const FLUSH_MENU_THEMES: usize = 136;
+    let export = |ordinal: usize| dll_export(c"uxtheme.dll", ordinal as *const u8);
+    if let (Some(set_mode), Some(flush)) = (export(SET_PREFERRED_APP_MODE), export(FLUSH_MENU_THEMES)) {
+        let set_mode: unsafe extern "system" fn(i32) -> i32 = core::mem::transmute(set_mode);
+        let flush: unsafe extern "system" fn() = core::mem::transmute(flush);
+        set_mode(if dark { 2 } else { 3 });
+        flush();
     }
 }
 
 unsafe fn load_app_icon(hinst: *mut c_void, size_px: i32) -> HICON {
     let icon = LoadImageW(hinst, APP_ICON_RES_ID, IMAGE_ICON, size_px, size_px, LR_SHARED);
     if !icon.is_null() { icon } else { LoadIconW(null_mut(), IDI_APPLICATION) }
+}
+
+/// Icon size Windows wants for `metric` (large or small icon) at `dpi`.
+unsafe fn icon_px(metric: i32, dpi: i32) -> i32 {
+    let Some(f) = dll_export(c"user32.dll", c"GetSystemMetricsForDpi".as_ptr().cast()) else {
+        return scale_dpi(if metric == SM_CXICON { 32 } else { 16 }, dpi);
+    };
+    let f: unsafe extern "system" fn(i32, u32) -> i32 = core::mem::transmute(f);
+    f(metric, dpi as u32)
+}
+
+unsafe fn set_window_icons(hwnd: HWND, dpi: i32) {
+    let hinst = GetModuleHandleW(null());
+    for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        SendMessageW(hwnd, WM_SETICON, which, load_app_icon(hinst, icon_px(metric, dpi)) as LPARAM);
+    }
 }
 
 unsafe fn sync_timer_rate(hwnd: HWND, ui: &mut UiState, active: bool) {
@@ -1487,692 +1429,613 @@ unsafe fn sync_timer_rate(hwnd: HWND, ui: &mut UiState, active: bool) {
 }
 
 // ============================================================================
-// Visual-First, Theme-Aware Rendering Pipeline
+// Rendering: one Painter, one logical grid for every tab
 // ============================================================================
 
-unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
-    let mut ui = match UI.get().unwrap().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    ui.hit_zones.clear();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Neutral,
+    Selected,
+    Primary,
+    Live,
+    Warn,
+    Danger,
+}
 
-    let live_sources = list_connected_sources();
-    for src in &live_sources {
+struct Painter<'a, 'b> {
+    hdc: HDC,
+    cv: &'a mut DibCanvas<'b>,
+    ui: &'a mut UiState,
+    tr: &'static Strings,
+    th: ThemeColors,
+    dpi: i32,
+    dy: i32,
+    alpha: f32,
+}
+
+impl Painter<'_, '_> {
+    fn s(&self, v: i32) -> i32 {
+        scale_dpi(v, self.dpi)
+    }
+
+    /// Logical rectangle to device pixels, including the tab entrance offset.
+    fn rc(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> RECT {
+        RECT::new(self.s(x0), self.s(y0), self.s(x1), self.s(y1)).offset_y(self.dy)
+    }
+
+    fn fade(&self, color: Rgb) -> Rgb {
+        self.th.surface.lerp(color, self.alpha)
+    }
+
+    fn zone(&mut self, rect: RECT, action: HitAction) {
+        self.ui.hit_zones.push(HitZone { rect, action });
+    }
+
+    unsafe fn text(&mut self, rc: RECT, text: &str, font: Font, color: Rgb, align: u32) {
+        draw_str(self.hdc, font, self.fade(color), rc, text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
+    }
+
+    fn icon(&mut self, rc: RECT, size: i32, icon: Icon, color: Rgb) {
+        let size = self.s(size);
+        let (x, y) = ((rc.left + rc.right - size) / 2, (rc.top + rc.bottom - size) / 2);
+        self.cv.draw_icon(RECT::new(x, y, x + size, y + size), icon, color, self.alpha, 0.0);
+    }
+
+    fn fill(&mut self, rc: RECT, bg: Rgb, border: Rgb, rad: i32) {
+        let rad = self.s(rad) as f32;
+        self.cv.round_rect_alpha(rc, bg, border, rad, self.alpha);
+    }
+
+    /// Card with its title in the 28 px band that header buttons share.
+    unsafe fn card(&mut self, y0: i32, y1: i32, title: &str) {
+        let rc = self.rc(CARD_L, y0, CARD_R, y1);
+        self.fill(rc, self.th.surface, self.th.border, radius::LG);
+        if !title.is_empty() {
+            let rc = self.rc(COL_L, y0 + 12, COL_R, y0 + 40);
+            self.text(rc, title, Font::H2, self.th.text_primary, DT_LEFT);
+        }
+    }
+
+    fn tone_colors(&self, tone: Tone, act: HitAction) -> (Rgb, Rgb, Rgb) {
+        let th = &self.th;
+        let (h, p) = (self.ui.hover_for(act), self.ui.press_for(act));
+        match tone {
+            Tone::Neutral => (
+                th.subtle.lerp(th.subtle_hover, h).lerp(th.subtle_pressed, p),
+                th.border.lerp(th.border_hover, h),
+                th.text_secondary.lerp(th.text_primary, h),
+            ),
+            Tone::Selected => (th.accent_soft, th.accent_border.lerp(th.accent, h), th.accent_text),
+            Tone::Primary => {
+                let bg = th.accent.lerp(th.accent_hover, h).lerp(th.accent_pressed, p);
+                (bg, bg, th.accent_on)
+            }
+            Tone::Live => (th.live_soft, th.live_border.lerp(th.live, h), th.live_text),
+            Tone::Warn => (th.warn_soft, th.warn_border.lerp(th.warn, h), th.warn),
+            Tone::Danger => (th.danger_soft.lerp(th.danger, h * 0.2), th.danger_border.lerp(th.danger, h), th.danger),
+        }
+    }
+
+    unsafe fn text_width(&self, text: &str, font: Font) -> i32 {
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let mut size = POINT { x: 0, y: 0 };
+        select_font(self.hdc, font, &w);
+        GetTextExtentPoint32W(self.hdc, w.as_ptr(), w.len() as i32, &mut size);
+        size.x
+    }
+
+    /// Button whose icon and label are centered together as one group.
+    unsafe fn button(&mut self, rc: RECT, tone: Tone, icon: Option<Icon>, label: &str, act: HitAction) {
+        let (bg, bd, fg) = self.tone_colors(tone, act);
+        self.fill(rc, bg, bd, radius::SM);
+        let font = if tone == Tone::Primary { Font::Bold } else { Font::Sub };
+        let text_w = if label.is_empty() { 0 } else { self.text_width(label, font) };
+        let icon_w = if icon.is_some() { self.s(18) } else { 0 };
+        let gap = if icon.is_some() && text_w > 0 { self.s(6) } else { 0 };
+        let mut x = (rc.left + rc.right - icon_w - gap - text_w) / 2;
+        if let Some(ic) = icon {
+            self.icon(RECT::new(x, rc.top, x + icon_w, rc.bottom), 18, ic, fg);
+            x += icon_w + gap;
+        }
+        if text_w > 0 {
+            let color = if tone == Tone::Selected { self.th.text_primary } else { fg };
+            let slack = self.s(2);
+            self.text(RECT::new(x, rc.top, x + text_w + slack, rc.bottom), label, font, color, DT_LEFT);
+        }
+        self.zone(rc, act);
+    }
+
+    /// Three-way segmented control filling the control column of the row at `y`.
+    unsafe fn segmented(&mut self, y: i32, pill: f32, items: [(&str, bool, HitAction); 3]) {
+        let rc = self.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
+        self.fill(rc, self.th.well, self.th.border, radius::SM);
+        let pad = self.s(3);
+        let item_w = (rc.right - rc.left - pad * 2) / 3;
+        let item = |i: i32, x_off: i32| {
+            let x = rc.left + pad + i * item_w + x_off;
+            RECT::new(x, rc.top + pad, x + item_w, rc.bottom - pad)
+        };
+        let glide = (pill * item_w as f32).round() as i32;
+        self.fill(item(0, glide), self.th.accent_soft, self.th.accent_border, radius::XS);
+        for (i, (label, active, act)) in items.into_iter().enumerate() {
+            let hover = self.ui.hover_for(act);
+            let color = if active { self.th.text_primary } else { self.th.text_secondary.lerp(self.th.text_primary, hover) };
+            self.text(item(i as i32, 0), label, Font::Sub, color, DT_CENTER);
+            self.zone(item(i as i32, 0), act);
+        }
+    }
+
+    /// Row of a settings list: divider, 20 px icon in the first column, label in the second.
+    unsafe fn row(&mut self, y: i32, first: bool, icon: Icon, on: bool, label: &str) {
+        if !first {
+            let line = self.rc(COL_L, y, COL_R, y);
+            self.cv.divider(line.left, line.right, line.top, self.th.divider);
+        }
+        let color = if on { self.th.accent } else { self.th.text_secondary };
+        let rc = self.rc(COL_L, y, COL_L + 20, y + ROW_H);
+        self.icon(rc, 20, icon, color);
+        let rc = self.rc(COL_L + 32, y, COL_R - SEG_W - 8, y + ROW_H);
+        self.text(rc, label, Font::Bold, self.th.text_primary, DT_LEFT);
+    }
+
+    unsafe fn toggle_row(&mut self, y: i32, first: bool, icon: Icon, label: &str, on: bool, pos: f32, act: HitAction) {
+        self.row(y, first, icon, on, label);
+        let sw = self.rc(COL_R - 48, y + 7, COL_R, y + ROW_H - 7);
+        let hover = self.ui.hover_for(act);
+        self.cv.toggle_switch(sw, pos, hover, &self.th, self.alpha);
+        let rc = self.rc(COL_L, y, COL_R, y + ROW_H);
+        self.zone(rc, act);
+    }
+
+    fn slider(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, frac: f32, color: Rgb, which: DragSlider) -> RECT {
+        let travel = self.rc(x0 + SLIDER_KNOB_R, y0, x1 - SLIDER_KNOB_R, y1);
+        let halo = if self.ui.dragging == which { self.ui.anim.drag_halo.value } else { 0.0 };
+        self.cv.slider(travel, frac, color, halo, self.dpi as f32 / 96.0, &self.th, self.alpha);
+        let rc = self.rc(x0, y0, x1, y1);
+        self.zone(rc, HitAction::Drag(which));
+        travel
+    }
+
+    unsafe fn field(&mut self, rc: RECT, which: TextField, value: &str, placeholder: &str) {
+        let focused = self.ui.focus == which;
+        self.fill(rc, self.th.well, if focused { self.th.accent } else { self.th.border }, radius::SM);
+        let inner = RECT::new(rc.left + self.s(12), rc.top, rc.right - self.s(10), rc.bottom);
+        if focused {
+            let shown = format!("{value}{}", self.ui.composition);
+            self.text(inner, &shown, Font::Body, self.th.text_primary, DT_LEFT);
+            let caret_x = (inner.left + self.text_width(&shown, Font::Body) + self.s(1)).min(inner.right);
+            if self.ui.anim.caret_phase < 0.55 {
+                let (mid, half) = ((rc.top + rc.bottom) / 2, self.s(8));
+                let caret = RECT::new(caret_x, mid - half, caret_x + self.s(1).max(1), mid + half);
+                self.cv.fill_rect_solid(caret, self.th.accent);
+            }
+            self.ui.caret_pos = POINT { x: caret_x, y: rc.top };
+        } else if value.is_empty() {
+            self.text(inner, placeholder, Font::Body, self.th.text_tertiary, DT_LEFT);
+        } else {
+            self.text(inner, value, Font::Body, self.th.text_primary, DT_LEFT);
+        }
+        self.zone(rc, HitAction::FocusField(which));
+    }
+}
+
+fn peer_title(name: &str, ip: Ipv4Addr) -> String {
+    if name.is_empty() { ip.to_string() } else { format!("{name} | {ip}") }
+}
+
+unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
+    let mut guard = UI.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+    let ui = &mut *guard;
+    ui.hit_zones.clear();
+    ui.connected_cache = list_connected_sources();
+    for src in &ui.connected_cache {
         let ip_u32 = u32::from(src.ip);
         if !ui.last_recorded_clients.contains(&ip_u32) {
             ui.last_recorded_clients.push(ip_u32);
-            let s_ip = src.ip.to_string();
-            ui.cfg.remember_peer_ip(&s_ip);
+            ui.cfg.remember_peer(src.ip, &src.name);
             seed_saved_peers(&ui.cfg.saved_peers);
         }
     }
-    ui.connected_cache = live_sources;
 
     let th = ui.active_colors();
-    let w = cv.w;
-    let h = cv.h;
-    let dpi = ui.dpi;
-    let tr = ui.tr();
-    let s = move |v: i32| scale_dpi(v, dpi);
+    let (dpi, tab) = (ui.dpi, ui.tab);
     cv.clear(th.canvas);
     SetBkMode(hdc, TRANSPARENT);
 
-    // Top Chrome Bar (clean: Logo + Soundlink + Gliding Tabs + Tray Dock Icon Button)
-    let nav_h = s(60);
-    cv.fill_rect_solid(RECT::new(0, 0, w, nav_h), th.chrome);
-    cv.fill_rect_solid(RECT::new(0, nav_h - 1, w, nav_h), th.border);
+    let mut p = Painter { hdc, cv, tr: ui.tr(), ui, th, dpi, dy: 0, alpha: 1.0 };
+    p.header();
 
-    let logo_rc = RECT::new(s(20), s(13), s(54), s(47));
-    cv.round_rect(logo_rc, th.canvas, th.border_hover, s(radius::MD) as f32);
-    cv.draw_brand_logo(logo_rc.inset(s(1)), th.accent);
-    draw_str(hdc, FONT_TITLE, th.text_primary, RECT::new(s(64), s(13), s(210), s(47)), "Soundlink", DT_SINGLELINE | DT_LEFT | DT_VCENTER);
-
-    let tabs = [
-        (Tab::Player, tr.tab_player),
-        (Tab::Audio, tr.tab_audio),
-        (Tab::Settings, tr.tab_settings),
-    ];
-    let tab_w = s(76);
-    let tray_btn_w = s(36);
-    let seg_pad = s(3);
-    let seg_w = tab_w * 3 + seg_pad * 2;
-    let seg_x = w - s(20) - tray_btn_w - s(10) - seg_w;
-    let seg_rc = RECT::new(seg_x, s(13), seg_x + seg_w, s(47));
-    cv.round_rect(seg_rc, th.well, th.border, s(radius::MD) as f32);
-
-    let pill_x = seg_x + seg_pad + (ui.anim.tab_pill.value * (tab_w as f32)).round() as i32;
-    let pill_rc = RECT::new(pill_x, seg_rc.top + seg_pad, pill_x + tab_w, seg_rc.bottom - seg_pad);
-    cv.round_rect(pill_rc, th.accent_soft, th.accent_border, s(radius::SM) as f32);
-
-    for (idx, (t, lbl)) in tabs.iter().enumerate() {
-        let tx = seg_x + seg_pad + (idx as i32) * tab_w;
-        let trc = RECT::new(tx, seg_rc.top + seg_pad, tx + tab_w, seg_rc.bottom - seg_pad);
-        let active = ui.tab == *t;
-        let hov = ui.hover_for(HitAction::SwitchTab(*t));
-        let txt_col = if active { th.text_primary } else { th.text_secondary.lerp(th.text_primary, hov) };
-        draw_str(hdc, FONT_BOLD, txt_col, trc, lbl, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        ui.hit_zones.push(HitZone { rect: trc, action: HitAction::SwitchTab(*t) });
+    let enter = ease_out_cubic(p.ui.anim.tab_enter);
+    p.dy = ((1.0 - enter) * p.ui.anim.tab_shift * p.s(9) as f32).round() as i32;
+    p.alpha = 0.25 + 0.75 * enter;
+    match tab {
+        Tab::Player => p.player_tab(),
+        Tab::Audio => p.audio_tab(),
+        Tab::Settings => p.settings_tab(),
     }
-
-    // Visual Tray-Dock Icon Button (replaces text "Tray")
-    let tray_rc = RECT::new(w - s(20) - tray_btn_w, s(13), w - s(20), s(47));
-    let tray_h = ui.hover_for(HitAction::HideToTray);
-    let tray_p = ui.press_for(HitAction::HideToTray);
-    cv.round_rect(
-        tray_rc,
-        th.subtle.lerp(th.subtle_hover, tray_h).lerp(th.subtle_pressed, tray_p),
-        th.border.lerp(th.border_hover, tray_h),
-        s(radius::MD) as f32,
-    );
-    cv.draw_icon(tray_rc.inset(s(7)), PcIcon::TrayDock, th.text_secondary.lerp(th.text_primary, tray_h), 1.0, 0.0);
-    ui.hit_zones.push(HitZone { rect: tray_rc, action: HitAction::HideToTray });
-
-    let enter_eased = ease_out_cubic(ui.anim.tab_enter);
-    let dy = ((1.0 - enter_eased) * (s(9) as f32)).round() as i32;
-    let alpha = 0.25 + 0.75 * enter_eased;
-
-    match ui.tab {
-        Tab::Player => render_player_tab(hdc, cv, &mut ui, &th, w, dy, alpha),
-        Tab::Audio => render_audio_tab(hdc, cv, &mut ui, &th, w, dy, alpha),
-        Tab::Settings => render_settings_tab(hdc, cv, &mut ui, &th, w, dy, alpha),
-    }
-
-    // Minimal Version Footer
-    draw_str(
-        hdc,
-        FONT_SUB,
-        th.text_tertiary,
-        RECT::new(s(20), h - s(28), w - s(20), h - s(8)),
-        concat!("Soundlink v", env!("CARGO_PKG_VERSION")),
-        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-    );
-
-    // Smooth Sliding Toast Banner
-    let toast_t = ui.anim.toast_anim.value.clamp(0.0, 1.0);
-    if toast_t > 0.02 && !ui.toast_msg.is_empty() {
-        let slide = ((1.0 - toast_t) * (s(20) as f32)).round() as i32;
-        let trc = RECT::new(s(24), h - s(44) + slide, w - s(24), h - s(12) + slide);
-        cv.round_rect_alpha(trc, th.accent_soft, th.accent_border, s(radius::MD) as f32, toast_t);
-        if toast_t > 0.35 {
-            draw_str(hdc, FONT_SUB, th.text_primary, trc, &ui.toast_msg, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        }
-    }
+    (p.dy, p.alpha) = (0, 1.0);
+    p.footer();
 }
 
-unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, th: &ThemeColors, w: i32, dy: i32, alpha: f32) {
-    let dpi = ui.dpi;
-    let tr = ui.tr();
-    let s = move |v: i32| scale_dpi(v, dpi);
-    let pad = s(20);
-    let txt_pri = th.canvas.lerp(th.text_primary, alpha);
-    let txt_sec = th.canvas.lerp(th.text_secondary, alpha);
+impl Painter<'_, '_> {
+    unsafe fn header(&mut self) {
+        let th = self.th;
+        let bar = self.rc(0, 0, BASE_W, 60);
+        self.cv.fill_rect_solid(bar, th.chrome);
+        self.cv.divider(0, bar.right, bar.bottom - 1, th.border);
+        let badge = self.rc(CARD_L, 13, CARD_L + 34, 47);
+        self.cv.draw_brand_badge(badge);
+        let rc = self.rc(CARD_L + 44, 13, 220, 47);
+        self.text(rc, "Soundlink", Font::Title, th.text_primary, DT_LEFT);
 
-    // Card 1: Audio Output (icon-first: Virtual Mic icon, Speaker icon, System Mixer sliders icon)
-    let c1 = RECT::new(pad, s(74), w - pad, s(184)).offset_y(dy);
-    cv.round_rect_alpha(c1, th.surface, th.border, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(86), s(210), s(110)).offset_y(dy), tr.pc_audio_output, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+        let tray = self.rc(CARD_R - 34, 13, CARD_R, 47);
+        self.button(tray, Tone::Neutral, Some(Icon::TrayDock), "", HitAction::HideToTray);
 
-    let sel_idx = STATE.selected_device_idx.load(Ordering::Relaxed).min(ui.devices.len().saturating_sub(1));
-    let cur_dev = ui.devices.get(sel_idx).cloned();
-    let is_vmic = cur_dev.as_ref().map(|d| d.is_virtual).unwrap_or(false);
-
-    let b_cpl = RECT::new(w - pad - s(48), s(84), w - pad - s(16), s(112)).offset_y(dy);
-    let b_spk = RECT::new(b_cpl.left - s(92), s(84), b_cpl.left - s(8), s(112)).offset_y(dy);
-    let b_vmic = RECT::new(b_spk.left - s(108), s(84), b_spk.left - s(8), s(112)).offset_y(dy);
-
-    let vh = ui.hover_for(HitAction::SelectVirtualMicMode);
-    let sh = ui.hover_for(HitAction::SelectSpeakerMode);
-    let ch = ui.hover_for(HitAction::OpenSoundCpl);
-
-    cv.round_rect_alpha(
-        b_vmic,
-        if is_vmic { th.accent_soft } else { th.subtle.lerp(th.subtle_hover, vh) },
-        if is_vmic { th.accent_border } else { th.border.lerp(th.border_hover, vh) },
-        s(radius::SM) as f32,
-        alpha,
-    );
-    cv.draw_icon(RECT::new(b_vmic.left + s(7), b_vmic.top + s(5), b_vmic.left + s(25), b_vmic.bottom - s(5)), PcIcon::Mic, if is_vmic { th.accent_text } else { txt_sec }, alpha, 0.0);
-    draw_str(hdc, FONT_SUB, if is_vmic { txt_pri } else { txt_sec.lerp(txt_pri, vh) }, RECT::new(b_vmic.left + s(24), b_vmic.top, b_vmic.right - s(6), b_vmic.bottom), tr.pc_virtual_mic, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-
-    cv.round_rect_alpha(
-        b_spk,
-        if !is_vmic { th.live_soft } else { th.subtle.lerp(th.subtle_hover, sh) },
-        if !is_vmic { th.live_border } else { th.border.lerp(th.border_hover, sh) },
-        s(radius::SM) as f32,
-        alpha,
-    );
-    cv.draw_icon(RECT::new(b_spk.left + s(7), b_spk.top + s(5), b_spk.left + s(25), b_spk.bottom - s(5)), PcIcon::Speaker, if !is_vmic { th.live_text } else { txt_sec }, alpha, 0.0);
-    draw_str(hdc, FONT_SUB, if !is_vmic { txt_pri } else { txt_sec.lerp(txt_pri, sh) }, RECT::new(b_spk.left + s(24), b_spk.top, b_spk.right - s(6), b_spk.bottom), tr.pc_speakers, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-
-    cv.round_rect_alpha(b_cpl, th.subtle.lerp(th.subtle_hover, ch), th.border.lerp(th.border_hover, ch), s(radius::SM) as f32, alpha);
-    cv.draw_icon(b_cpl.inset(s(5)), PcIcon::Sliders, txt_sec.lerp(txt_pri, ch), alpha, 0.0);
-
-    ui.hit_zones.push(HitZone { rect: b_vmic, action: HitAction::SelectVirtualMicMode });
-    ui.hit_zones.push(HitZone { rect: b_spk, action: HitAction::SelectSpeakerMode });
-    ui.hit_zones.push(HitZone { rect: b_cpl, action: HitAction::OpenSoundCpl });
-
-    let prev_rc = RECT::new(pad + s(16), s(120), pad + s(48), s(150)).offset_y(dy);
-    let dev_box = RECT::new(pad + s(54), s(120), w - pad - s(54), s(150)).offset_y(dy);
-    let next_rc = RECT::new(w - pad - s(48), s(120), w - pad - s(16), s(150)).offset_y(dy);
-    let ph = ui.hover_for(HitAction::CycleDevice(-1));
-    let nh = ui.hover_for(HitAction::CycleDevice(1));
-
-    cv.round_rect_alpha(prev_rc, th.subtle.lerp(th.subtle_hover, ph), th.border.lerp(th.border_hover, ph), s(radius::SM) as f32, alpha);
-    cv.draw_chevron(prev_rc, false, th.text_primary, alpha);
-    cv.round_rect_alpha(dev_box, th.well, th.border, s(radius::SM) as f32, alpha);
-    let dev_name = cur_dev.as_ref().map(|d| d.name.as_str()).unwrap_or(tr.pc_no_device);
-    draw_str(hdc, FONT_BODY, txt_pri, RECT::new(dev_box.left + s(12), dev_box.top, dev_box.right - s(12), dev_box.bottom), dev_name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    cv.round_rect_alpha(next_rc, th.subtle.lerp(th.subtle_hover, nh), th.border.lerp(th.border_hover, nh), s(radius::SM) as f32, alpha);
-    cv.draw_chevron(next_rc, true, th.text_primary, alpha);
-
-    ui.hit_zones.push(HitZone { rect: prev_rc, action: HitAction::CycleDevice(-1) });
-    ui.hit_zones.push(HitZone { rect: next_rc, action: HitAction::CycleDevice(1) });
-
-    let mic_sub = match cur_dev.and_then(|d| d.paired_mic_name) {
-        Some(m) => format!("{} {m}", tr.pc_active_mic_prefix),
-        None => tr.pc_monitor_hint.to_string(),
-    };
-    cv.circle_alpha((pad + s(21)) as f32, (s(166) + dy) as f32, s(3) as f32, if is_vmic { th.live } else { th.warn }, alpha);
-    draw_str(hdc, FONT_SUB, if is_vmic { th.live_text } else { th.warn }, RECT::new(pad + s(30), s(156), w - pad - s(16), s(176)).offset_y(dy), &mic_sub, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-
-    // Card 2: Live Mixer + Symmetrical VU + Visual Mute Icon & Gain Slider
-    let c2 = RECT::new(pad, s(196), w - pad, s(336)).offset_y(dy);
-    cv.round_rect_alpha(c2, th.surface, th.border, s(radius::LG) as f32, alpha);
-
-    let connected = ui.connected_cache.clone();
-    let is_live = !connected.is_empty();
-    let muted = STATE.master_muted.load(Ordering::Relaxed);
-    let pulse = if is_live { 0.5 + 0.5 * ui.anim.pulse_phase.sin() } else { 0.0 };
-    let (halo_col, dot_col) = if is_live {
-        if muted { (th.warn_soft, th.warn) } else { (th.live_soft, th.live) }
-    } else {
-        (th.accent_soft, th.accent)
-    };
-    let dot_cx = (pad + s(24)) as f32;
-    let dot_cy = (s(220) + dy) as f32;
-    cv.circle_alpha(dot_cx, dot_cy, (s(8) as f32) + pulse * (s(3) as f32), halo_col, alpha);
-    cv.circle_alpha(dot_cx, dot_cy, s(4) as f32, dot_col, alpha);
-
-    if is_live {
-        let line = if connected.len() == 1 {
-            let c = &connected[0];
-            let khz = c.sample_rate / 1000;
-            let ip_s = c.ip.to_string();
-            let tag = if c.name.contains(&ip_s) { c.name.clone() } else { format!("{} | {}", c.name, ip_s) };
-            if c.rtt_ms > 0.0 { format!("{tag} | {khz} kHz | {:.1} ms", c.rtt_ms) } else { format!("{tag} | {khz} kHz") }
-        } else {
-            let names: Vec<&str> = connected.iter().map(|c| c.name.as_str()).collect();
-            format!("{} ({}) | {}", tr.pc_connected_count, connected.len(), names.join(" + "))
+        let seg = self.rc(CARD_R - 42 - 234, 13, CARD_R - 42, 47);
+        self.fill(seg, th.well, th.border, radius::SM);
+        let (pad, item_w) = (self.s(3), self.s(76));
+        let item = |x_off: i32| {
+            let x = seg.left + pad + x_off;
+            RECT::new(x, seg.top + pad, x + item_w, seg.bottom - pad)
         };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(40), s(208), w - pad - s(58), s(232)).offset_y(dy), &line, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        let stop_rc = RECT::new(w - pad - s(48), s(206), w - pad - s(16), s(234)).offset_y(dy);
-        let sth = ui.hover_for(HitAction::DisconnectAll);
-        cv.round_rect_alpha(stop_rc, th.danger_soft.lerp(th.danger, sth * 0.25), th.danger_border.lerp(th.danger, sth), s(radius::SM) as f32, alpha);
-        cv.draw_icon(stop_rc.inset(s(6)), PcIcon::StopSquare, th.danger, alpha, 0.0);
-        ui.hit_zones.push(HitZone { rect: stop_rc, action: HitAction::DisconnectAll });
-    } else {
-        let primary_ip = ui.net_info.interfaces.first().map(|i| i.ip.to_string()).unwrap_or_else(|| String::from("0.0.0.0"));
+        let glide = (self.ui.anim.tab_pill.value * item_w as f32).round() as i32;
+        self.fill(item(glide), th.accent_soft, th.accent_border, radius::XS);
+        let tabs = [(Tab::Player, self.tr.tab_connect), (Tab::Audio, self.tr.tab_audio), (Tab::Settings, self.tr.tab_settings)];
+        for (i, (tab, label)) in tabs.into_iter().enumerate() {
+            let act = HitAction::SwitchTab(tab);
+            let hover = self.ui.hover_for(act);
+            let color = if self.ui.tab == tab { th.text_primary } else { th.text_secondary.lerp(th.text_primary, hover) };
+            let rc = item(i as i32 * item_w);
+            self.text(rc, label, Font::Bold, color, DT_CENTER);
+            self.zone(rc, act);
+        }
+    }
+
+    unsafe fn footer(&mut self) {
+        let rc = self.rc(CARD_L, BASE_H - 30, CARD_R, BASE_H - 8);
+        self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), Font::Sub, self.th.text_tertiary, DT_CENTER);
+
+        let t = self.ui.anim.toast_anim.value.clamp(0.0, 1.0);
+        if t > 0.02 && !self.ui.toast_msg.is_empty() {
+            self.dy = ((1.0 - t) * self.s(20) as f32).round() as i32;
+            self.alpha = t;
+            let rc = self.rc(CARD_L, BASE_H - 46, CARD_R, BASE_H - 12);
+            self.fill(rc, self.th.accent_soft, self.th.accent_border, radius::SM);
+            if t > 0.35 {
+                let msg = self.ui.toast_msg.clone();
+                self.text(rc, &msg, Font::Sub, self.th.text_primary, DT_CENTER);
+            }
+        }
+    }
+
+    unsafe fn player_tab(&mut self) {
+        let (tr, th) = (self.tr, self.th);
+
+        // Output device
+        self.card(74, 188, tr.pc_audio_output);
+        let sel = STATE.selected_device_idx.load(Ordering::Relaxed).min(self.ui.devices.len().saturating_sub(1));
+        let device = self.ui.devices.get(sel).cloned();
+        let is_vmic = device.as_ref().is_some_and(|d| d.is_virtual);
+        let pick = |on: bool| if on { Tone::Selected } else { Tone::Neutral };
+        let rc = self.rc(COL_R - 240, 86, COL_R - 136, 114);
+        self.button(rc, pick(is_vmic), Some(Icon::Mic), tr.pc_virtual_mic, HitAction::SelectVirtualMicMode);
+        let rc = self.rc(COL_R - 128, 86, COL_R - 40, 114);
+        self.button(rc, pick(!is_vmic), Some(Icon::Speaker), tr.pc_speakers, HitAction::SelectSpeakerMode);
+        let rc = self.rc(COL_R - 32, 86, COL_R, 114);
+        self.button(rc, Tone::Neutral, Some(Icon::Sliders), "", HitAction::OpenSoundCpl);
+
+        for (x, delta) in [(COL_L, -1), (COL_R - 32, 1)] {
+            let rc = self.rc(x, 124, x + 32, 156);
+            let act = HitAction::CycleDevice(delta);
+            let (bg, bd, fg) = self.tone_colors(Tone::Neutral, act);
+            self.fill(rc, bg, bd, radius::SM);
+            self.cv.draw_chevron(rc, delta > 0, fg, self.alpha);
+            self.zone(rc, act);
+        }
+        let rc = self.rc(COL_2, 124, COL_R - 40, 156);
+        self.fill(rc, th.well, th.border, radius::SM);
+        let name = device.as_ref().map_or(tr.pc_no_device, |d| d.name.as_str());
+        let rc = RECT::new(rc.left + self.s(12), rc.top, rc.right - self.s(12), rc.bottom);
+        self.text(rc, name, Font::Body, th.text_primary, DT_LEFT);
+
+        let status = match device.and_then(|d| d.paired_mic_name) {
+            Some(mic) => format!("{} {mic}", tr.pc_active_mic_prefix),
+            None => tr.pc_monitor_hint.to_string(),
+        };
+        let (dot, color) = if is_vmic { (th.live, th.live_text) } else { (th.warn, th.warn) };
+        let rc = self.rc(COL_L, 162, COL_L + 32, 180);
+        self.dot(rc, 3.0, dot);
+        let rc = self.rc(COL_2, 162, COL_R, 180);
+        self.text(rc, &status, Font::Sub, color, DT_LEFT);
+
+        // Live mixer
+        self.card(200, 336, "");
+        let connected = self.ui.connected_cache.clone();
+        let is_live = !connected.is_empty();
+        let muted = STATE.master_muted.load(Ordering::Relaxed);
+        let (halo, dot) = match (is_live, muted) {
+            (true, true) => (th.warn_soft, th.warn),
+            (true, false) => (th.live_soft, th.live),
+            _ => (th.accent_soft, th.accent),
+        };
+        let pulse = if is_live { 0.5 + 0.5 * self.ui.anim.pulse_phase.sin() } else { 0.0 };
+        let rc = self.rc(COL_L, 212, COL_L + 32, 240);
+        self.dot(rc, 8.0 + pulse * 3.0, halo);
+        self.dot(rc, 4.0, dot);
+        let line = match connected.as_slice() {
+            [] => {
+                let ip = self.ui.net_info.interfaces.first().map_or(Ipv4Addr::UNSPECIFIED, |i| i.ip);
+                format!("{} | {ip}:{}", self.ui.device_name(), STATE.port.load(Ordering::Relaxed))
+            }
+            [c] => format!("{} | {}", peer_title(&c.name, c.ip), link_stats(c)),
+            many => {
+                let names: Vec<String> =
+                    many.iter().map(|c| if c.name.is_empty() { c.ip.to_string() } else { c.name.clone() }).collect();
+                format!("{} ({}) | {}", tr.pc_connected_count, many.len(), names.join(" + "))
+            }
+        };
+        let rc = self.rc(COL_2, 212, COL_R - if is_live { 40 } else { 0 }, 240);
+        self.text(rc, &line, Font::Bold, th.text_primary, DT_LEFT);
+        if is_live {
+            let rc = self.rc(COL_R - 32, 212, COL_R, 240);
+            self.button(rc, Tone::Danger, Some(Icon::Stop), "", HitAction::DisconnectAll);
+        }
+
+        self.level_meter(250, 276);
+
+        let rc = self.rc(COL_L, 288, COL_L + 32, 320);
+        let (tone, icon) = if muted { (Tone::Warn, Icon::MicMuted) } else { (Tone::Neutral, Icon::Mic) };
+        self.button(rc, tone, Some(icon), "", HitAction::ToggleMute);
+        let frac = self.ui.anim.vol_anim.value;
+        self.ui.vol_rect = self.slider(COL_2, 288, COL_R - 132, 320, frac, th.accent, DragSlider::Volume);
+        let gain = STATE.gain_pct.load(Ordering::Relaxed);
+        let rc = self.rc(COL_R - 124, 288, COL_R - 80, 320);
+        self.text(rc, &format!("{gain}%"), Font::Bold, th.text_primary, DT_RIGHT);
+        let lost = total_dropped_packets();
+        let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
+        let badge = if is_live && lost > 0 { format!("{target_ms} ms | -{lost}") } else { format!("{target_ms} ms") };
+        let rc = self.rc(COL_R - 72, 292, COL_R, 316);
+        self.fill(rc, th.well, th.border, radius::XS);
+        self.text(rc, &badge, Font::Sub, th.text_secondary, DT_CENTER);
+
+        // Devices
+        self.card(348, 628, tr.pc_connect_phone);
+        let rc = self.rc(COL_R - 32, 360, COL_R, 388);
+        let (bg, bd, fg) = self.tone_colors(Tone::Neutral, HitAction::RefreshDevices);
+        self.fill(rc, bg, bd, radius::SM);
+        let (half, spin) = (self.s(9), self.ui.anim.refresh_spin);
+        let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+        self.cv.draw_icon(RECT::new(cx - half, cy - half, cx + half, cy + half), Icon::Refresh, fg, self.alpha, spin);
+        self.zone(rc, HitAction::RefreshDevices);
+
+        let ip_input = self.ui.ip_input.clone();
+        let rc = self.rc(COL_L, 398, COL_R - 96, 432);
+        self.field(rc, TextField::ConnectIp, &ip_input, tr.pc_ip_placeholder);
+        let rc = self.rc(COL_R - 88, 398, COL_R, 432);
+        self.button(rc, Tone::Primary, None, tr.btn_connect, HitAction::ConnectManualIp);
+
+        let mut y = 444;
+        for c in connected.iter().take(3) {
+            let (icon_color, border) = if c.muted { (th.warn, th.warn_border) } else { (th.live, th.live_border) };
+            let sub_color = if c.muted { th.warn } else { th.live_text };
+            self.device_row(y, icon_color, border, &peer_title(&c.name, c.ip), c.transport, &link_stats(c), sub_color);
+            let rc = self.rc(COL_R - 80, y + 8, COL_R - 48, y + 40);
+            let (tone, icon) = if c.muted { (Tone::Warn, Icon::MicMuted) } else { (Tone::Neutral, Icon::Mic) };
+            self.button(rc, tone, Some(icon), "", HitAction::ToggleSourceMute(c.ip));
+            let rc = self.rc(COL_R - 40, y + 8, COL_R - 8, y + 40);
+            self.button(rc, Tone::Danger, Some(Icon::Stop), "", HitAction::DisconnectSource(c.ip));
+            y += 60;
+        }
+        for p in self.ui.phones_cache.clone() {
+            if y > 564 {
+                break;
+            }
+            if connected.iter().any(|c| c.ip == p.ip) {
+                continue;
+            }
+            let (icon_color, sub_color, badge) = match (p.app_ready, p.saved) {
+                (true, _) => (th.live, th.live_text, tr.pc_badge_ready),
+                (_, true) => (th.text_tertiary, th.text_secondary, tr.pc_badge_saved),
+                _ => (th.text_tertiary, th.text_secondary, tr.pc_badge_recent),
+            };
+            self.device_row(y, icon_color, th.border, &peer_title(&p.name, p.ip), p.transport, badge, sub_color);
+            let rc = self.rc(COL_R - 88, y + 8, COL_R - 8, y + 40);
+            self.button(rc, Tone::Primary, None, tr.btn_connect, HitAction::ConnectPeer(p.ip));
+            y += 60;
+        }
+        if y == 444 {
+            let rc = self.rc(COL_L, 496, COL_R, 520);
+            self.text(rc, tr.pc_listening_lan, Font::Body, th.text_secondary, DT_CENTER);
+            let rc = self.rc(COL_L, 520, COL_R, 542);
+            self.text(rc, tr.pc_add_device_hint, Font::Sub, th.text_tertiary, DT_CENTER);
+        }
+    }
+
+    fn dot(&mut self, rc: RECT, r: f32, color: Rgb) {
+        let (cx, cy) = ((rc.left + rc.right) as f32 * 0.5, (rc.top + rc.bottom) as f32 * 0.5);
+        self.cv.circle_alpha(cx, cy, r * self.dpi as f32 / 96.0, color, self.alpha);
+    }
+
+    /// List entry shared by devices and network adapters: 22 px icon, title, transport and state.
+    unsafe fn device_row(&mut self, y: i32, icon: Rgb, border: Rgb, title: &str, transport: &str, sub: &str, sub_color: Rgb) {
+        let rc = self.rc(COL_L, y, COL_R, y + 48);
+        self.fill(rc, self.th.well, border, radius::SM);
+        let rc = self.rc(COL_L + 5, y, COL_L + 35, y + 48);
+        self.icon(rc, 22, Icon::Phone, icon);
+        let rc = self.rc(COL_2, y + 5, COL_R - 96, y + 25);
+        self.text(rc, title, Font::Bold, self.th.text_primary, DT_LEFT);
+        let rc = self.rc(COL_2, y + 25, COL_2 + 14, y + 43);
+        self.icon(rc, 14, transport_icon(transport), sub_color);
+        let rc = self.rc(COL_2 + 20, y + 25, COL_R - 96, y + 43);
+        self.text(rc, sub, Font::Sub, sub_color, DT_LEFT);
+    }
+
+    fn level_meter(&mut self, y0: i32, y1: i32) {
+        let th = self.th;
+        let rc = self.rc(COL_L, y0, COL_R, y1);
+        self.fill(rc, th.well, th.border, radius::SM);
+        const SEGS: i32 = 36;
+        let gap = self.s(3).max(2);
+        let seg_w = ((rc.right - rc.left - self.s(12) - (SEGS - 1) * gap) / SEGS).max(3);
+        let start = (rc.left + rc.right - SEGS * seg_w - (SEGS - 1) * gap) / 2;
+        let lit = (self.ui.anim.vu_level * SEGS as f32).round() as i32;
+        let peak = if self.ui.anim.vu_peak > 0.03 {
+            ((self.ui.anim.vu_peak * SEGS as f32).round() as i32 - 1).clamp(0, SEGS - 1)
+        } else {
+            -1
+        };
+        for i in 0..SEGS {
+            let x = start + i * (seg_w + gap);
+            let color = match i {
+                _ if i >= lit && i != peak => th.subtle,
+                31.. => th.danger,
+                24.. => th.warn,
+                _ => th.live,
+            };
+            let seg = RECT::new(x, rc.top + self.s(5), x + seg_w, rc.bottom - self.s(5));
+            self.cv.round_rect_alpha(seg, color, color, 2.0, self.alpha);
+        }
+    }
+
+    unsafe fn audio_tab(&mut self) {
+        let (tr, th) = (self.tr, self.th);
+
+        // Buffer
+        self.card(74, 218, tr.pc_latency_title);
+        let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
+        let rc = self.rc(COL_L, 86, COL_R, 114);
+        self.text(rc, &format!("{target_ms} ms"), Font::Bold, th.accent_text, DT_RIGHT);
+        let step = (COL_R - COL_L + 8) / 3;
+        for (i, (ms, label)) in [(10, tr.pc_preset_low), (25, tr.pc_preset_balanced), (60, tr.pc_preset_safe)].into_iter().enumerate() {
+            let x = COL_L + i as i32 * step;
+            let x1 = if i == 2 { COL_R } else { x + step - 8 };
+            let rc = self.rc(x, 124, x1, 156);
+            let tone = if target_ms == ms { Tone::Selected } else { Tone::Neutral };
+            self.button(rc, tone, None, label, HitAction::SetBufferPreset(ms));
+        }
+        let frac = self.ui.anim.buf_anim.value;
+        self.ui.buf_rect = self.slider(COL_L, 162, COL_R, 186, frac, th.accent, DragSlider::BufferMs);
+        let rc = self.rc(COL_L, 186, COL_R, 204);
+        self.text(rc, "5 ms", Font::Sub, th.text_tertiary, DT_LEFT);
+        self.text(rc, "150 ms", Font::Sub, th.text_tertiary, DT_RIGHT);
+
+        // Processing
+        self.card(230, 510, tr.pc_audio_proc);
+        let level = STATE.denoise_level.load(Ordering::Relaxed);
+        self.row(274, true, Icon::WaveFilter, level > 0, tr.pc_env_denoise);
+        let pill = self.ui.anim.denoise_pill.value;
+        self.segmented(274, pill, [
+            (tr.label_off, level == 0, HitAction::SetDenoiseLevel(0)),
+            (tr.pc_denoise_bal, level == 1, HitAction::SetDenoiseLevel(1)),
+            (tr.pc_denoise_strong, level == 2, HitAction::SetDenoiseLevel(2)),
+        ]);
+        let (on, pos) = (self.ui.cfg.keyboard_suppress, self.ui.anim.sw_kb_suppress.value);
+        self.toggle_row(314, false, Icon::Keyboard, tr.pc_kb_suppress, on, pos, HitAction::ToggleKeyboardSuppress);
+
+        let gate = STATE.noise_gate_permille.load(Ordering::Relaxed);
+        self.row(354, false, Icon::Gate, gate > 0, tr.pc_noise_gate);
+        let value = if gate == 0 { tr.label_off.to_string() } else { format!("{:.1}%", gate as f32 * 0.1) };
+        let rc = self.rc(COL_R - SEG_W, 354, COL_R, 394);
+        self.text(rc, &value, Font::Bold, if gate > 0 { th.accent_text } else { th.text_tertiary }, DT_RIGHT);
+        let frac = self.ui.anim.gate_anim.value;
+        self.ui.gate_rect = self.slider(COL_L, 388, COL_R, 412, frac, th.accent, DragSlider::NoiseGate);
+
+        let (on, pos) = (self.ui.cfg.soft_limiter, self.ui.anim.sw_limiter.value);
+        self.toggle_row(422, false, Icon::Limiter, tr.pc_peak_protect, on, pos, HitAction::ToggleSoftLimiter);
+        let (on, pos) = (self.ui.cfg.use_iaudioclient3, self.ui.anim.sw_ac3.value);
+        self.toggle_row(462, false, Icon::Bolt, tr.pc_low_lat_mode, on, pos, HitAction::ToggleIAudioClient3);
+
+        // Loopback test
+        self.card(522, 628, tr.pc_mic_test);
+        let rc = self.rc(COL_L, 578, COL_L + 148, 612);
+        self.button(rc, Tone::Primary, Some(Icon::Play), tr.pc_run_test, HitAction::RunLoopbackProbe);
+        let rc = self.rc(COL_L + 156, 578, COL_L + 190, 612);
+        self.button(rc, Tone::Neutral, Some(Icon::Sliders), "", HitAction::OpenSoundCpl);
+        let (msg, color) = if self.ui.probe_status.is_empty() {
+            (tr.pc_test_hint.to_string(), th.text_tertiary)
+        } else {
+            (self.ui.probe_status.clone(), if self.ui.probe_ok { th.live_text } else { th.warn })
+        };
+        let rc = self.rc(COL_L + 202, 578, COL_R, 612);
+        self.text(rc, &msg, Font::Sub, color, DT_LEFT);
+    }
+
+    unsafe fn settings_tab(&mut self) {
+        let (tr, th) = (self.tr, self.th);
+
+        // General
+        self.card(74, 406, tr.pc_general);
+        let rc = self.rc(COL_R - 32, 86, COL_R, 114);
+        self.button(rc, Tone::Danger, Some(Icon::Power), "", HitAction::QuitApp);
+
+        self.row(118, true, Icon::Monitor, true, tr.pc_device_name);
+        let (name, host) = (self.ui.name_input.clone(), self.ui.net_info.hostname.clone());
+        let rc = self.rc(COL_R - SEG_W, 122, COL_R, 154);
+        self.field(rc, TextField::DeviceName, &name, &host);
+
+        let a = &self.ui.anim;
+        let c = &self.ui.cfg;
+        let toggles = [
+            (Icon::AutoStart, tr.pc_startup, c.start_on_boot, a.sw_boot.value, HitAction::ToggleStartOnBoot),
+            (Icon::TrayDock, tr.pc_start_min, c.start_minimized, a.sw_min.value, HitAction::ToggleStartMinimized),
+            (Icon::WindowClose, tr.pc_tray_close, c.minimize_to_tray_on_close, a.sw_tray_close.value, HitAction::ToggleTrayOnClose),
+            (Icon::Reconnect, tr.pc_auto_reconn, c.auto_reconnect, a.sw_reconnect.value, HitAction::ToggleAutoReconnect),
+        ];
+        for (i, (icon, label, on, pos, act)) in toggles.into_iter().enumerate() {
+            self.toggle_row(158 + i as i32 * ROW_H, false, icon, label, on, pos, act);
+        }
+
+        self.row(318, false, Icon::Theme, true, tr.theme_section);
+        let (mode, pill) = (self.ui.cfg.theme, self.ui.anim.mode_pill.value);
+        self.segmented(318, pill, [
+            (tr.lang_auto, mode == ThemeMode::Auto, HitAction::SetTheme(ThemeMode::Auto)),
+            (tr.theme_light, mode == ThemeMode::Light, HitAction::SetTheme(ThemeMode::Light)),
+            (tr.theme_dark, mode == ThemeMode::Dark, HitAction::SetTheme(ThemeMode::Dark)),
+        ]);
+        self.row(358, false, Icon::Globe, true, tr.lang_section);
+        let (lang, pill) = (self.ui.cfg.lang, self.ui.anim.lang_pill.value);
+        self.segmented(358, pill, [
+            (tr.lang_auto, lang == LangPref::Auto, HitAction::SetLangPref(LangPref::Auto)),
+            (tr.lang_ko, lang == LangPref::Ko, HitAction::SetLangPref(LangPref::Ko)),
+            (tr.lang_en, lang == LangPref::En, HitAction::SetLangPref(LangPref::En)),
+        ]);
+
+        // Network
+        self.card(418, 628, tr.pc_net_sec);
+        for (x, x1, label) in [(COL_L, COL_L + 250, tr.pc_port), (COL_L + 258, COL_R - 40, tr.pc_pin_opt)] {
+            let rc = self.rc(x, 460, x1, 478);
+            self.text(rc, label, Font::Sub, th.text_secondary, DT_LEFT);
+        }
+        let (port, pin) = (self.ui.port_input.clone(), self.ui.pin_input.clone());
+        let rc = self.rc(COL_L, 480, COL_L + 250, 512);
+        self.field(rc, TextField::UdpPort, &port, "48765");
+        let rc = self.rc(COL_L + 258, 480, COL_R - 40, 512);
+        self.field(rc, TextField::SecurityPin, &pin, tr.label_off);
+        let rc = self.rc(COL_R - 32, 480, COL_R, 512);
+        self.button(rc, Tone::Selected, Some(Icon::Check), "", HitAction::ApplyNetworkSettings);
+
         let port = STATE.port.load(Ordering::Relaxed);
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(40), s(208), w - pad - s(16), s(232)).offset_y(dy), &format!("{primary_ip}:{port}"), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
-
-    // Symmetrical Animated VU Meter
-    let vu_rc = RECT::new(pad + s(16), s(246), w - pad - s(16), s(272)).offset_y(dy);
-    cv.round_rect_alpha(vu_rc, th.well, th.border, s(radius::SM) as f32, alpha);
-    let segs = 36;
-    let inner_w = vu_rc.right - vu_rc.left - s(12);
-    let seg_gap = s(3).max(2);
-    let seg_w = ((inner_w - (segs - 1) * seg_gap) / segs).max(3);
-    let total_segs_w = segs * seg_w + (segs - 1) * seg_gap;
-    let vu_start_x = vu_rc.left + ((vu_rc.right - vu_rc.left) - total_segs_w) / 2;
-    let lit = (ui.anim.vu_level * (segs as f32)).round() as i32;
-    let peak_idx = if ui.anim.vu_peak > 0.03 { ((ui.anim.vu_peak * (segs as f32)).round() as i32 - 1).clamp(0, segs - 1) } else { -1 };
-    for i in 0..segs {
-        let sx = vu_start_x + i * (seg_w + seg_gap);
-        let sr = RECT::new(sx, vu_rc.top + s(5), sx + seg_w, vu_rc.bottom - s(5));
-        let col = if i < lit || i == peak_idx {
-            if i > 30 { th.danger } else if i > 23 { th.warn } else { th.live }
-        } else {
-            th.subtle
-        };
-        cv.round_rect_alpha(sr, col, col, 2.0, alpha);
-    }
-
-    // Visual Mic / Mic-Slash Mute Icon Button + Gain Slider + Compact Telemetry
-    let mute_rc = RECT::new(pad + s(16), s(284), pad + s(52), s(316)).offset_y(dy);
-    let mh = ui.hover_for(HitAction::ToggleMute);
-    let mp = ui.press_for(HitAction::ToggleMute);
-    cv.round_rect_alpha(
-        mute_rc,
-        if muted { th.warn_soft } else { th.subtle.lerp(th.subtle_hover, mh).lerp(th.subtle_pressed, mp) },
-        if muted { th.warn_border } else { th.border.lerp(th.border_hover, mh) },
-        s(radius::SM) as f32,
-        alpha,
-    );
-    cv.draw_icon(mute_rc.inset(s(6)), if muted { PcIcon::MicMuted } else { PcIcon::Mic }, if muted { th.warn } else { txt_pri }, alpha, 0.0);
-    ui.hit_zones.push(HitZone { rect: mute_rc, action: HitAction::ToggleMute });
-
-    let gain = STATE.gain_pct.load(Ordering::Relaxed);
-    let vol_rc = RECT::new(pad + s(64), s(284), w - pad - s(134), s(316)).offset_y(dy);
-    ui.vol_rect = vol_rc;
-    let vol_halo = if ui.dragging == DragSlider::Volume { ui.anim.drag_halo.value } else { 0.0 };
-    cv.slider(vol_rc, ui.anim.vol_anim.value, th.accent, vol_halo, th, alpha);
-    ui.hit_zones.push(HitZone { rect: vol_rc, action: HitAction::Drag(DragSlider::Volume) });
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(w - pad - s(126), s(286), w - pad - s(76), s(314)).offset_y(dy), &format!("{gain}%"), DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
-
-    let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
-    let lost = total_dropped_packets();
-    let badge_txt = if is_live && lost > 0 { format!("{target_ms}ms | -{lost}") } else { format!("{target_ms} ms") };
-    let buf_badge = RECT::new(w - pad - s(68), s(288), w - pad - s(16), s(312)).offset_y(dy);
-    cv.round_rect_alpha(buf_badge, th.well, th.border, s(6) as f32, alpha);
-    draw_str(hdc, FONT_SUB, th.text_tertiary, buf_badge, &badge_txt, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-
-    // Card 3: Multi-Device Connection & Live Sources
-    let c3 = RECT::new(pad, s(348), w - pad, s(628)).offset_y(dy);
-    cv.round_rect_alpha(c3, th.surface, th.border, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(360), s(280), s(384)).offset_y(dy), tr.pc_connect_phone, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
-
-    // Spinning Refresh Icon Button
-    let ref_rc = RECT::new(w - pad - s(48), s(358), w - pad - s(16), s(386)).offset_y(dy);
-    let rh = ui.hover_for(HitAction::RefreshDevices);
-    let rp = ui.press_for(HitAction::RefreshDevices);
-    cv.round_rect_alpha(ref_rc, th.subtle.lerp(th.subtle_hover, rh).lerp(th.subtle_pressed, rp), th.border.lerp(th.border_hover, rh), s(radius::SM) as f32, alpha);
-    cv.draw_icon(ref_rc.inset(s(5)), PcIcon::Refresh, txt_sec.lerp(txt_pri, rh), alpha, ui.anim.refresh_spin);
-    ui.hit_zones.push(HitZone { rect: ref_rc, action: HitAction::RefreshDevices });
-
-    // IP Input + Connect CTA
-    let ip_focused = ui.focus == TextField::ConnectIp;
-    let caret_on = ip_focused && ui.anim.caret_phase < 0.55;
-    let ip_rc = RECT::new(pad + s(16), s(396), w - pad - s(110), s(430)).offset_y(dy);
-    let conn_ip_rc = RECT::new(w - pad - s(102), s(396), w - pad - s(16), s(430)).offset_y(dy);
-    let cih = ui.hover_for(HitAction::ConnectManualIp);
-    let cip = ui.press_for(HitAction::ConnectManualIp);
-    cv.round_rect_alpha(ip_rc, th.well, if ip_focused { th.accent } else { th.border }, s(radius::MD) as f32, alpha);
-    let ip_disp = if ui.ip_input.is_empty() {
-        if caret_on { String::from("|") } else if ip_focused { String::new() } else { tr.pc_ip_placeholder.to_string() }
-    } else if caret_on {
-        format!("{}|", ui.ip_input)
-    } else {
-        ui.ip_input.clone()
-    };
-    draw_str(hdc, FONT_BODY, if ui.ip_input.is_empty() && !ip_focused { th.text_tertiary } else { txt_pri }, RECT::new(ip_rc.left + s(12), ip_rc.top, ip_rc.right - s(10), ip_rc.bottom), &ip_disp, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    let cta_col = th.accent.lerp(th.accent_hover, cih).lerp(th.accent_pressed, cip);
-    cv.round_rect_alpha(conn_ip_rc, cta_col, cta_col, s(radius::MD) as f32, alpha);
-    draw_str(hdc, FONT_BOLD, th.accent_on, conn_ip_rc, tr.btn_connect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    ui.hit_zones.push(HitZone { rect: ip_rc, action: HitAction::FocusField(TextField::ConnectIp) });
-    ui.hit_zones.push(HitZone { rect: conn_ip_rc, action: HitAction::ConnectManualIp });
-
-    // Device Rows with Phone Silhouettes + Icon Controls (Mute + Stop)
-    let mut row_idx = 0i32;
-    for c in connected.iter().take(3) {
-        let ry = s(442) + row_idx * s(56);
-        let row = RECT::new(pad + s(16), ry, w - pad - s(16), ry + s(48)).offset_y(dy);
-        cv.round_rect_alpha(row, th.well, if c.muted { th.warn_border } else { th.live_border }, s(radius::MD) as f32, alpha);
-
-        let phone_ic = RECT::new(row.left + s(10), row.top + s(13), row.left + s(32), row.bottom - s(13));
-        cv.draw_icon(phone_ic, PcIcon::Phone, if c.muted { th.warn } else { th.live }, alpha, 0.0);
-
-        let ip_s = c.ip.to_string();
-        let row_title = if c.name.contains(&ip_s) { c.name.clone() } else { format!("{} | {}", c.name, ip_s) };
-        let khz = c.sample_rate / 1000;
-        let sub = if c.rtt_ms > 0.0 { format!("{khz} kHz | {:.1} ms", c.rtt_ms) } else { format!("{khz} kHz") };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(38), row.top + s(6), row.right - s(104), row.top + s(25)), &row_title, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
-        draw_str(hdc, FONT_SUB, if c.muted { th.warn } else { th.live_text }, RECT::new(row.left + s(38), row.top + s(25), row.right - s(104), row.bottom - s(5)), &sub, DT_SINGLELINE | DT_LEFT);
-
-        // Per-device Mic Mute Icon Button
-        let mbtn = RECT::new(row.right - s(84), row.top + s(8), row.right - s(50), row.bottom - s(8));
-        let mbh = ui.hover_for(HitAction::ToggleSourceMute(c.ip));
-        cv.round_rect_alpha(
-            mbtn,
-            if c.muted { th.warn_soft } else { th.subtle.lerp(th.subtle_hover, mbh) },
-            if c.muted { th.warn_border } else { th.border.lerp(th.border_hover, mbh) },
-            s(radius::SM) as f32,
-            alpha,
-        );
-        cv.draw_icon(mbtn.inset(s(6)), if c.muted { PcIcon::MicMuted } else { PcIcon::Mic }, if c.muted { th.warn } else { txt_pri }, alpha, 0.0);
-        ui.hit_zones.push(HitZone { rect: mbtn, action: HitAction::ToggleSourceMute(c.ip) });
-
-        // Per-device Stop Icon Button
-        let sbtn = RECT::new(row.right - s(42), row.top + s(8), row.right - s(8), row.bottom - s(8));
-        let sbh = ui.hover_for(HitAction::DisconnectSource(c.ip));
-        cv.round_rect_alpha(sbtn, th.danger_soft.lerp(th.danger, sbh * 0.22), th.danger_border.lerp(th.danger, sbh), s(radius::SM) as f32, alpha);
-        cv.draw_icon(sbtn.inset(s(7)), PcIcon::StopSquare, th.danger, alpha, 0.0);
-        ui.hit_zones.push(HitZone { rect: sbtn, action: HitAction::DisconnectSource(c.ip) });
-
-        row_idx += 1;
-    }
-
-    let phones = ui.phones_cache.clone();
-    for p in &phones {
-        if row_idx >= 3 { break; }
-        if connected.iter().any(|c| c.ip == p.ip) { continue; }
-        let ry = s(442) + row_idx * s(56);
-        let row = RECT::new(pad + s(16), ry, w - pad - s(16), ry + s(48)).offset_y(dy);
-        cv.round_rect_alpha(row, th.well, th.border, s(radius::MD) as f32, alpha);
-
-        let phone_ic = RECT::new(row.left + s(10), row.top + s(13), row.left + s(32), row.bottom - s(13));
-        cv.draw_icon(phone_ic, PcIcon::Phone, if p.app_ready { th.live } else { th.text_tertiary }, alpha, 0.0);
-
-        let ip_s = p.ip.to_string();
-        let peer_title = if p.name.contains(&ip_s) { p.name.clone() } else { format!("{} | {}", p.name, ip_s) };
-        let badge = if p.app_ready { tr.pc_badge_ready } else if p.saved { tr.pc_badge_saved } else { tr.pc_badge_recent };
-        let t_icon = match p.transport {
-            "USB" => PcIcon::Usb,
-            "VPN" => PcIcon::Vpn,
-            _ => PcIcon::Wifi,
-        };
-        let sub_col = if p.app_ready { th.live_text } else { txt_sec };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(38), row.top + s(6), row.right - s(100), row.top + s(25)), &peer_title, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
-        cv.draw_icon(RECT::new(row.left + s(38), row.top + s(27), row.left + s(52), row.top + s(41)), t_icon, sub_col, alpha, 0.0);
-        draw_str(hdc, FONT_SUB, sub_col, RECT::new(row.left + s(56), row.top + s(25), row.right - s(100), row.bottom - s(5)), badge, DT_SINGLELINE | DT_LEFT);
-
-        let cbtn = RECT::new(row.right - s(88), row.top + s(8), row.right - s(8), row.bottom - s(8));
-        let cbh = ui.hover_for(HitAction::ConnectPeer(p.ip));
-        let cbp = ui.press_for(HitAction::ConnectPeer(p.ip));
-        let btn_bg = th.accent.lerp(th.accent_hover, cbh).lerp(th.accent_pressed, cbp);
-        cv.round_rect_alpha(cbtn, btn_bg, btn_bg, s(radius::SM) as f32, alpha);
-        draw_str(hdc, FONT_BOLD, th.accent_on, cbtn, tr.btn_connect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        ui.hit_zones.push(HitZone { rect: cbtn, action: HitAction::ConnectPeer(p.ip) });
-
-        row_idx += 1;
-    }
-
-    if row_idx == 0 {
-        draw_str(hdc, FONT_BODY, txt_sec, RECT::new(pad + s(16), s(464), w - pad - s(16), s(488)).offset_y(dy), tr.pc_listening_lan, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
-        draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(pad + s(16), s(492), w - pad - s(16), s(514)).offset_y(dy), tr.pc_add_device_hint, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
-    }
-}
-
-unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, th: &ThemeColors, w: i32, dy: i32, alpha: f32) {
-    let dpi = ui.dpi;
-    let tr = ui.tr();
-    let s = move |v: i32| scale_dpi(v, dpi);
-    let pad = s(20);
-    let txt_pri = th.canvas.lerp(th.text_primary, alpha);
-    let txt_sec = th.canvas.lerp(th.text_secondary, alpha);
-
-    // Card 1: Buffer & Latency
-    let c1 = RECT::new(pad, s(74), w - pad, s(212)).offset_y(dy);
-    cv.round_rect_alpha(c1, th.surface, th.border, s(radius::LG) as f32, alpha);
-    let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(86), s(360), s(108)).offset_y(dy), &format!("{} ({target_ms} ms)", tr.pc_latency_title), DT_SINGLELINE | DT_LEFT);
-
-    let presets = [(10u32, tr.pc_preset_low), (25, tr.pc_preset_balanced), (60, tr.pc_preset_safe)];
-    let pw = (w - pad * 2 - s(52)) / 3;
-    for (i, (ms, lbl)) in presets.iter().enumerate() {
-        let bx = pad + s(16) + (i as i32) * (pw + s(10));
-        let rc = RECT::new(bx, s(116), bx + pw, s(146)).offset_y(dy);
-        let active = target_ms == *ms;
-        let hv = ui.hover_for(HitAction::SetBufferPreset(*ms));
-        cv.round_rect_alpha(
-            rc,
-            if active { th.accent_soft } else { th.subtle.lerp(th.subtle_hover, hv) },
-            if active { th.accent_border } else { th.border.lerp(th.border_hover, hv) },
-            s(radius::MD) as f32,
-            alpha,
-        );
-        draw_str(hdc, FONT_BOLD, if active { txt_pri } else { txt_sec.lerp(txt_pri, hv) }, rc, lbl, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        ui.hit_zones.push(HitZone { rect: rc, action: HitAction::SetBufferPreset(*ms) });
-    }
-
-    let buf_rc = RECT::new(pad + s(16), s(158), w - pad - s(16), s(184)).offset_y(dy);
-    ui.buf_rect = buf_rc;
-    let buf_halo = if ui.dragging == DragSlider::BufferMs { ui.anim.drag_halo.value } else { 0.0 };
-    cv.slider(buf_rc, ui.anim.buf_anim.value, th.accent, buf_halo, th, alpha);
-    ui.hit_zones.push(HitZone { rect: buf_rc, action: HitAction::Drag(DragSlider::BufferMs) });
-    draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(pad + s(16), s(186), pad + s(72), s(202)).offset_y(dy), "5 ms", DT_SINGLELINE | DT_LEFT);
-    draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(w - pad - s(72), s(186), w - pad - s(16), s(202)).offset_y(dy), "150 ms", DT_SINGLELINE | DT_RIGHT);
-
-    // Card 2: Visual-First Single-Line Processing Rows (Icon + Crisp Title + Control)
-    let c2 = RECT::new(pad, s(224), w - pad, s(520)).offset_y(dy);
-    cv.round_rect_alpha(c2, th.surface, th.border, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(236), s(360), s(258)).offset_y(dy), tr.pc_audio_proc, DT_SINGLELINE | DT_LEFT);
-
-    // Row 1: Ambient Noise Removal
-    let dn_y = s(266) + dy;
-    let cur_dn = STATE.denoise_level.load(Ordering::Relaxed);
-    cv.draw_icon(RECT::new(pad + s(16), dn_y + s(6), pad + s(38), dn_y + s(28)), PcIcon::WaveFilter, if cur_dn > 0 { th.accent } else { txt_sec }, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(46), dn_y, s(300), dn_y + s(34)), tr.pc_env_denoise, DT_SINGLELINE | DT_VCENTER);
-    let d_item_w = s(74);
-    let d_pad = s(3);
-    let d_seg_w = d_item_w * 3 + d_pad * 2;
-    let d_seg = RECT::new(w - pad - s(16) - d_seg_w, dn_y + s(1), w - pad - s(16), dn_y + s(33));
-    cv.round_rect_alpha(d_seg, th.well, th.border, s(radius::SM) as f32, alpha);
-    let d_px = d_seg.left + d_pad + (ui.anim.denoise_pill.value * (d_item_w as f32)).round() as i32;
-    cv.round_rect_alpha(RECT::new(d_px, d_seg.top + d_pad, d_px + d_item_w, d_seg.bottom - d_pad), th.accent_soft, th.accent_border, s(6) as f32, alpha);
-    for (i, (lvl, lbl)) in [(0u8, tr.label_off), (1, tr.pc_denoise_bal), (2, tr.pc_denoise_strong)].iter().enumerate() {
-        let bx = d_seg.left + d_pad + (i as i32) * d_item_w;
-        let rc = RECT::new(bx, d_seg.top + d_pad, bx + d_item_w, d_seg.bottom - d_pad);
-        let active = cur_dn == *lvl;
-        let hv = ui.hover_for(HitAction::SetDenoiseLevel(*lvl));
-        draw_str(hdc, FONT_SUB, if active { txt_pri } else { txt_sec.lerp(txt_pri, hv) }, rc, lbl, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        ui.hit_zones.push(HitZone { rect: rc, action: HitAction::SetDenoiseLevel(*lvl) });
-    }
-
-    cv.divider(pad + s(16), w - pad - s(16), s(308) + dy, th.divider);
-
-    // Row 2: Keyboard Filter
-    let kb_y = s(316) + dy;
-    let kb_on = ui.cfg.keyboard_suppress;
-    cv.draw_icon(RECT::new(pad + s(16), kb_y + s(6), pad + s(38), kb_y + s(28)), PcIcon::Keyboard, if kb_on { th.accent } else { txt_sec }, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(46), kb_y, w - pad - s(80), kb_y + s(34)), tr.pc_kb_suppress, DT_SINGLELINE | DT_VCENTER);
-    cv.toggle_switch(RECT::new(w - pad - s(64), kb_y + s(4), w - pad - s(16), kb_y + s(30)), ui.anim.sw_kb_suppress.value, ui.hover_for(HitAction::ToggleKeyboardSuppress), th, alpha);
-    ui.hit_zones.push(HitZone { rect: RECT::new(pad + s(16), kb_y, w - pad - s(16), kb_y + s(34)), action: HitAction::ToggleKeyboardSuppress });
-
-    cv.divider(pad + s(16), w - pad - s(16), s(358) + dy, th.divider);
-
-    // Row 3: Noise Gate Slider
-    let ng_y = s(366) + dy;
-    let gate_pm = STATE.noise_gate_permille.load(Ordering::Relaxed);
-    cv.draw_icon(RECT::new(pad + s(16), ng_y + s(1), pad + s(38), ng_y + s(23)), PcIcon::Gate, if gate_pm > 0 { th.live } else { txt_sec }, alpha, 0.0);
-    let gate_lbl = if gate_pm == 0 { format!("{}: {}", tr.pc_noise_gate, tr.label_off) } else { format!("{}: {:.1}%", tr.pc_noise_gate, (gate_pm as f32) * 0.1) };
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(46), ng_y, w - pad - s(16), ng_y + s(24)), &gate_lbl, DT_SINGLELINE | DT_VCENTER);
-    let gate_rc = RECT::new(pad + s(16), ng_y + s(26), w - pad - s(16), ng_y + s(50));
-    ui.gate_rect = gate_rc;
-    let gate_halo = if ui.dragging == DragSlider::NoiseGate { ui.anim.drag_halo.value } else { 0.0 };
-    cv.slider(gate_rc, ui.anim.gate_anim.value, th.live, gate_halo, th, alpha);
-    ui.hit_zones.push(HitZone { rect: gate_rc, action: HitAction::Drag(DragSlider::NoiseGate) });
-
-    cv.divider(pad + s(16), w - pad - s(16), s(424) + dy, th.divider);
-
-    // Row 4: Peak Guard
-    let pk_y = s(432) + dy;
-    cv.draw_icon(RECT::new(pad + s(16), pk_y + s(6), pad + s(38), pk_y + s(28)), PcIcon::Shield, if ui.cfg.soft_limiter { th.accent } else { txt_sec }, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(46), pk_y, w - pad - s(80), pk_y + s(34)), tr.pc_peak_protect, DT_SINGLELINE | DT_VCENTER);
-    cv.toggle_switch(RECT::new(w - pad - s(64), pk_y + s(4), w - pad - s(16), pk_y + s(30)), ui.anim.sw_limiter.value, ui.hover_for(HitAction::ToggleSoftLimiter), th, alpha);
-    ui.hit_zones.push(HitZone { rect: RECT::new(pad + s(16), pk_y, w - pad - s(16), pk_y + s(34)), action: HitAction::ToggleSoftLimiter });
-
-    cv.divider(pad + s(16), w - pad - s(16), s(472) + dy, th.divider);
-
-    // Row 5: Low Latency
-    let ll_y = s(478) + dy;
-    cv.draw_icon(RECT::new(pad + s(16), ll_y + s(6), pad + s(38), ll_y + s(28)), PcIcon::Bolt, if ui.cfg.use_iaudioclient3 { th.accent } else { txt_sec }, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(46), ll_y, w - pad - s(80), ll_y + s(34)), tr.pc_low_lat_mode, DT_SINGLELINE | DT_VCENTER);
-    cv.toggle_switch(RECT::new(w - pad - s(64), ll_y + s(4), w - pad - s(16), ll_y + s(30)), ui.anim.sw_ac3.value, ui.hover_for(HitAction::ToggleIAudioClient3), th, alpha);
-    ui.hit_zones.push(HitZone { rect: RECT::new(pad + s(16), ll_y, w - pad - s(16), ll_y + s(34)), action: HitAction::ToggleIAudioClient3 });
-
-    // Card 3: Loopback Test
-    let c3 = RECT::new(pad, s(532), w - pad, s(628)).offset_y(dy);
-    cv.round_rect_alpha(c3, th.surface, th.border, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(544), s(260), s(566)).offset_y(dy), tr.pc_mic_test, DT_SINGLELINE | DT_LEFT);
-
-    let probe_rc = RECT::new(pad + s(16), s(574), pad + s(162), s(608)).offset_y(dy);
-    let cpl_rc = RECT::new(pad + s(172), s(574), pad + s(208), s(608)).offset_y(dy);
-    let prh = ui.hover_for(HitAction::RunLoopbackProbe);
-    let prp = ui.press_for(HitAction::RunLoopbackProbe);
-    let cph = ui.hover_for(HitAction::OpenSoundCpl);
-    let pr_bg = th.accent.lerp(th.accent_hover, prh).lerp(th.accent_pressed, prp);
-    cv.round_rect_alpha(probe_rc, pr_bg, pr_bg, s(radius::MD) as f32, alpha);
-    cv.draw_icon(RECT::new(probe_rc.left + s(10), probe_rc.top + s(7), probe_rc.left + s(30), probe_rc.bottom - s(7)), PcIcon::Play, th.accent_on, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, th.accent_on, RECT::new(probe_rc.left + s(28), probe_rc.top, probe_rc.right - s(8), probe_rc.bottom), tr.pc_run_test, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-
-    cv.round_rect_alpha(cpl_rc, th.subtle.lerp(th.subtle_hover, cph), th.border.lerp(th.border_hover, cph), s(radius::MD) as f32, alpha);
-    cv.draw_icon(cpl_rc.inset(s(7)), PcIcon::Sliders, txt_pri, alpha, 0.0);
-    ui.hit_zones.push(HitZone { rect: probe_rc, action: HitAction::RunLoopbackProbe });
-    ui.hit_zones.push(HitZone { rect: cpl_rc, action: HitAction::OpenSoundCpl });
-
-    let pmsg = if ui.probe_status.is_empty() { tr.pc_test_hint } else { ui.probe_status.as_str() };
-    draw_str(hdc, FONT_SUB, if ui.probe_ok { th.live_text } else { th.text_tertiary }, RECT::new(pad + s(222), s(574), w - pad - s(16), s(608)).offset_y(dy), pmsg, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-}
-
-unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, th: &ThemeColors, w: i32, dy: i32, alpha: f32) {
-    let dpi = ui.dpi;
-    let tr = ui.tr();
-    let s = move |v: i32| scale_dpi(v, dpi);
-    let pad = s(20);
-    let txt_pri = th.canvas.lerp(th.text_primary, alpha);
-    let txt_sec = th.canvas.lerp(th.text_secondary, alpha);
-
-    // Card 1: Clean Single-Line Preferences + Visual 4-Theme Swatch Picker + Language Switcher
-    let c1 = RECT::new(pad, s(74), w - pad, s(362)).offset_y(dy);
-    cv.round_rect_alpha(c1, th.surface, th.border, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(86), s(260), s(108)).offset_y(dy), tr.pc_general, DT_SINGLELINE | DT_LEFT);
-
-    let toggles = [
-        (PcIcon::AutoStart, tr.pc_startup, ui.anim.sw_boot.value, ui.cfg.start_on_boot, HitAction::ToggleStartOnBoot),
-        (PcIcon::TrayDock, tr.pc_start_min, ui.anim.sw_min.value, ui.cfg.start_minimized, HitAction::ToggleStartMinimized),
-        (PcIcon::TrayDock, tr.pc_tray_close, ui.anim.sw_tray_close.value, ui.cfg.minimize_to_tray_on_close, HitAction::ToggleTrayOnClose),
-        (PcIcon::Reconnect, tr.pc_auto_reconn, ui.anim.sw_reconnect.value, ui.cfg.auto_reconnect, HitAction::ToggleAutoReconnect),
-    ];
-
-    for (idx, (ic, title, anim_v, on, act)) in toggles.iter().enumerate() {
-        let ry = s(114) + (idx as i32) * s(38) + dy;
-        if idx > 0 { cv.divider(pad + s(16), w - pad - s(16), ry - s(3), th.divider); }
-        cv.draw_icon(RECT::new(pad + s(16), ry + s(6), pad + s(36), ry + s(26)), *ic, if *on { th.accent } else { txt_sec }, alpha, 0.0);
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(44), ry, w - pad - s(80), ry + s(32)), title, DT_SINGLELINE | DT_VCENTER);
-        cv.toggle_switch(RECT::new(w - pad - s(64), ry + s(3), w - pad - s(16), ry + s(29)), *anim_v, ui.hover_for(*act), th, alpha);
-        ui.hit_zones.push(HitZone { rect: RECT::new(pad + s(16), ry, w - pad - s(16), ry + s(32)), action: *act });
-    }
-
-    // Visual 4-Theme Swatch Selector (zero theme-name text needed!)
-    let th_y = s(268) + dy;
-    cv.divider(pad + s(16), w - pad - s(16), th_y - s(4), th.divider);
-    cv.draw_icon(RECT::new(pad + s(16), th_y + s(7), pad + s(36), th_y + s(27)), PcIcon::ThemePalette, th.accent, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(44), th_y, s(220), th_y + s(34)), tr.theme_section, DT_SINGLELINE | DT_VCENTER);
-
-    let sw_size = s(26);
-    let sw_gap = s(12);
-    let total_sw_w = sw_size * 4 + sw_gap * 3;
-    let sw_start_x = w - pad - s(16) - total_sw_w;
-    for (idx, tid) in ThemeId::ALL.iter().enumerate() {
-        let tc = tid.colors();
-        let sx = sw_start_x + (idx as i32) * (sw_size + sw_gap);
-        let rc = RECT::new(sx, th_y + s(4), sx + sw_size, th_y + s(4) + sw_size);
-        let cx = (rc.left + rc.right) as f32 * 0.5;
-        let cy = (rc.top + rc.bottom) as f32 * 0.5;
-        let active = ui.cfg.theme == *tid;
-        let hv = ui.hover_for(HitAction::SetTheme(*tid));
-        let r_out = (sw_size as f32) * 0.5;
-        if active {
-            cv.circle_ring(cx, cy, r_out + 2.5, 2.0, th.accent, alpha);
-        } else if hv > 0.05 {
-            cv.circle_ring(cx, cy, r_out + 2.0, 1.5, th.border_hover, hv * alpha);
+        for (i, iface) in self.ui.net_info.interfaces.clone().iter().take(2).enumerate() {
+            let y = 524 + i as i32 * 48;
+            let rc = self.rc(COL_L, y, COL_R, y + ROW_H);
+            self.fill(rc, th.well, th.border, radius::SM);
+            let rc = self.rc(COL_L + 5, y, COL_L + 35, y + ROW_H);
+            self.icon(rc, 20, transport_icon(iface.kind), th.accent);
+            let rc = self.rc(COL_2, y, COL_L + 250, y + ROW_H);
+            self.text(rc, &format!("{}:{port}", iface.ip), Font::Bold, th.text_primary, DT_LEFT);
+            let rc = self.rc(COL_L + 258, y, COL_R - 48, y + ROW_H);
+            self.text(rc, &iface.adapter_name, Font::Sub, th.text_secondary, DT_LEFT);
+            let copied = self.ui.anim.copied_ip == Some(iface.ip);
+            let (tone, icon) = if copied { (Tone::Live, Icon::Check) } else { (Tone::Neutral, Icon::Copy) };
+            let rc = self.rc(COL_R - 40, y + 5, COL_R - 8, y + ROW_H - 5);
+            self.button(rc, tone, Some(icon), "", HitAction::CopyAdapterIp(iface.ip));
         }
-        cv.circle_alpha(cx, cy, r_out - 0.5, tc.canvas, alpha);
-        cv.circle_ring(cx, cy, r_out - 0.5, 1.2, tc.border_hover, alpha);
-        cv.circle_alpha(cx, cy, r_out * 0.46, tc.accent, alpha);
-        ui.hit_zones.push(HitZone { rect: rc.inset(-s(3)), action: HitAction::SetTheme(*tid) });
     }
+}
 
-    // Language Row
-    let lang_y = s(314) + dy;
-    cv.divider(pad + s(16), w - pad - s(16), lang_y - s(4), th.divider);
-    cv.draw_icon(RECT::new(pad + s(16), lang_y + s(7), pad + s(36), lang_y + s(27)), PcIcon::Globe, txt_sec, alpha, 0.0);
-    draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(pad + s(44), lang_y, s(220), lang_y + s(34)), tr.lang_section, DT_SINGLELINE | DT_VCENTER);
-
-    let l_item_w = s(74);
-    let l_pad = s(3);
-    let l_seg_w = l_item_w * 3 + l_pad * 2;
-    let l_seg = RECT::new(w - pad - s(16) - l_seg_w, lang_y + s(1), w - pad - s(16), lang_y + s(33));
-    cv.round_rect_alpha(l_seg, th.well, th.border, s(radius::SM) as f32, alpha);
-    let l_px = l_seg.left + l_pad + (ui.anim.lang_pill.value * (l_item_w as f32)).round() as i32;
-    cv.round_rect_alpha(RECT::new(l_px, l_seg.top + l_pad, l_px + l_item_w, l_seg.bottom - l_pad), th.accent_soft, th.accent_border, s(6) as f32, alpha);
-    for (i, (pref, lbl)) in [(LangPref::Auto, tr.lang_auto), (LangPref::Ko, tr.lang_ko), (LangPref::En, tr.lang_en)].iter().enumerate() {
-        let bx = l_seg.left + l_pad + (i as i32) * l_item_w;
-        let rc = RECT::new(bx, l_seg.top + l_pad, bx + l_item_w, l_seg.bottom - l_pad);
-        let active = ui.cfg.lang == *pref;
-        let hv = ui.hover_for(HitAction::SetLangPref(*pref));
-        draw_str(hdc, FONT_SUB, if active { txt_pri } else { txt_sec.lerp(txt_pri, hv) }, rc, lbl, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        ui.hit_zones.push(HitZone { rect: rc, action: HitAction::SetLangPref(*pref) });
-    }
-
-    // Card 2: Network & Host IPs (with Icon-Based Copy -> Checkmark Morph & Power-Off Icon)
-    let c2 = RECT::new(pad, s(374), w - pad, s(628)).offset_y(dy);
-    cv.round_rect_alpha(c2, th.surface, th.border, s(radius::LG) as f32, alpha);
-    draw_str(hdc, FONT_H2, txt_pri, RECT::new(pad + s(16), s(386), s(320), s(410)).offset_y(dy), tr.pc_net_sec, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
-
-    let quit_rc = RECT::new(w - pad - s(48), s(384), w - pad - s(16), s(412)).offset_y(dy);
-    let qh = ui.hover_for(HitAction::QuitApp);
-    cv.round_rect_alpha(quit_rc, th.danger_soft.lerp(th.danger, qh * 0.25), th.danger_border.lerp(th.danger, qh), s(radius::SM) as f32, alpha);
-    cv.draw_icon(quit_rc.inset(s(5)), PcIcon::Power, th.danger, alpha, 0.0);
-    ui.hit_zones.push(HitZone { rect: quit_rc, action: HitAction::QuitApp });
-
-    let port_f = ui.focus == TextField::UdpPort;
-    let pin_f = ui.focus == TextField::SecurityPin;
-    let caret_on = ui.anim.caret_phase < 0.55;
-    draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(pad + s(16), s(418), pad + s(150), s(434)).offset_y(dy), tr.pc_port, DT_SINGLELINE | DT_LEFT);
-    draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(pad + s(176), s(418), pad + s(340), s(434)).offset_y(dy), tr.pc_pin_opt, DT_SINGLELINE | DT_LEFT);
-
-    let port_rc = RECT::new(pad + s(16), s(436), pad + s(164), s(468)).offset_y(dy);
-    let pin_rc = RECT::new(pad + s(176), s(436), w - pad - s(60), s(468)).offset_y(dy);
-    let apply_rc = RECT::new(w - pad - s(52), s(436), w - pad - s(16), s(468)).offset_y(dy);
-    let aph = ui.hover_for(HitAction::ApplyNetworkSettings);
-    cv.round_rect_alpha(port_rc, th.well, if port_f { th.accent } else { th.border }, s(radius::SM) as f32, alpha);
-    cv.round_rect_alpha(pin_rc, th.well, if pin_f { th.accent } else { th.border }, s(radius::SM) as f32, alpha);
-    cv.round_rect_alpha(apply_rc, th.accent_soft.lerp(th.accent, aph * 0.2), th.accent_border, s(radius::SM) as f32, alpha);
-    cv.draw_icon(apply_rc.inset(s(6)), PcIcon::Check, th.accent_text, alpha, 0.0);
-
-    let p_disp = if port_f && caret_on { format!("{}|", ui.port_input) } else { ui.port_input.clone() };
-    let pin_disp = if pin_f {
-        if caret_on { format!("{}|", ui.pin_input) } else { ui.pin_input.clone() }
-    } else if ui.pin_input.is_empty() || ui.pin_input == "0" {
-        tr.label_off.to_string()
-    } else {
-        ui.pin_input.clone()
-    };
-    draw_str(hdc, FONT_BODY, txt_pri, RECT::new(port_rc.left + s(10), port_rc.top, port_rc.right - s(8), port_rc.bottom), &p_disp, DT_SINGLELINE | DT_VCENTER);
-    draw_str(hdc, FONT_BODY, if pin_disp == tr.label_off { th.text_tertiary } else { txt_pri }, RECT::new(pin_rc.left + s(10), pin_rc.top, pin_rc.right - s(8), pin_rc.bottom), &pin_disp, DT_SINGLELINE | DT_VCENTER);
-    ui.hit_zones.push(HitZone { rect: port_rc, action: HitAction::FocusField(TextField::UdpPort) });
-    ui.hit_zones.push(HitZone { rect: pin_rc, action: HitAction::FocusField(TextField::SecurityPin) });
-    ui.hit_zones.push(HitZone { rect: apply_rc, action: HitAction::ApplyNetworkSettings });
-
-    // Host IP Adapters with Transport Icon & Copy->Check Morphing Button
-    draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(pad + s(16), s(480), w - pad - s(16), s(496)).offset_y(dy), tr.pc_this_ip, DT_SINGLELINE | DT_LEFT);
-    let ifaces = ui.net_info.interfaces.clone();
-    let port_cur = STATE.port.load(Ordering::Relaxed);
-    for (idx, iface) in ifaces.iter().take(2).enumerate() {
-        let iy = s(502) + (idx as i32) * s(48) + dy;
-        let row = RECT::new(pad + s(16), iy, w - pad - s(16), iy + s(40));
-        cv.round_rect_alpha(row, th.well, th.border, s(radius::SM) as f32, alpha);
-
-        let kind_rc = RECT::new(row.left + s(8), row.top + s(7), row.left + s(34), row.bottom - s(7));
-        let (k_ic, k_bg, k_bd, k_fg) = match iface.kind {
-            "VPN" => (PcIcon::Vpn, th.accent_soft, th.accent_border, th.accent_text),
-            "USB" => (PcIcon::Usb, th.warn_soft, th.warn_border, th.warn),
-            _ => (PcIcon::Wifi, th.live_soft, th.live_border, th.live_text),
-        };
-        cv.round_rect_alpha(kind_rc, k_bg, k_bd, s(6) as f32, alpha);
-        cv.draw_icon(kind_rc.inset(s(4)), k_ic, k_fg, alpha, 0.0);
-
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(44), row.top, row.left + s(230), row.bottom), &format!("{}:{}", iface.ip, port_cur), DT_SINGLELINE | DT_VCENTER);
-        draw_str(hdc, FONT_SUB, txt_sec, RECT::new(row.left + s(236), row.top, row.right - s(48), row.bottom), &iface.adapter_name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-        let cp_rc = RECT::new(row.right - s(40), row.top + s(5), row.right - s(8), row.bottom - s(5));
-        let cph = ui.hover_for(HitAction::CopyAdapterIp(iface.ip));
-        let copied = ui.anim.copied_ip == Some(iface.ip);
-        cv.round_rect_alpha(
-            cp_rc,
-            if copied { th.live_soft } else { th.subtle.lerp(th.subtle_hover, cph) },
-            if copied { th.live_border } else { th.border.lerp(th.border_hover, cph) },
-            s(6) as f32,
-            alpha,
-        );
-        cv.draw_icon(cp_rc.inset(s(6)), if copied { PcIcon::Check } else { PcIcon::Copy }, if copied { th.live_text } else { txt_pri }, alpha, 0.0);
-        ui.hit_zones.push(HitZone { rect: cp_rc, action: HitAction::CopyAdapterIp(iface.ip) });
-    }
-
-    draw_str(hdc, FONT_SUB, th.text_tertiary, RECT::new(pad + s(16), s(602), w - pad - s(16), s(620)).offset_y(dy), tr.pc_vpn_tip_short, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
+fn link_stats(c: &ConnectedSourceInfo) -> String {
+    let khz = c.sample_rate / 1000;
+    if c.rtt_ms > 0.0 { format!("{khz} kHz | {:.1} ms", c.rtt_ms) } else { format!("{khz} kHz") }
 }
 
 fn apply_slider_drag(ui: &mut UiState, which: DragSlider, x: i32) {
@@ -2225,7 +2088,34 @@ fn commit_text_field(ui: &mut UiState) {
             ui.cfg.save();
             ui.show_toast(tr.toast_saved_net);
         }
+        TextField::DeviceName => {
+            let typed = format!("{}{}", ui.name_input, core::mem::take(&mut ui.composition));
+            let name = normalize_device_name(&typed);
+            let name = if name == ui.net_info.hostname { String::new() } else { name };
+            ui.name_input = name.clone();
+            if ui.cfg.device_name != name {
+                ui.cfg.device_name = name;
+                ui.cfg.save();
+                set_local_name(ui.device_name());
+                ui.show_toast(tr.toast_name_saved);
+            }
+        }
         _ => {}
+    }
+}
+
+/// Saves the focused field and leaves it. An IME composition in progress counts as typed text.
+unsafe fn leave_text_field(hwnd: HWND, ui: &mut UiState) {
+    if ui.focus == TextField::None {
+        return;
+    }
+    commit_text_field(ui);
+    ui.focus = TextField::None;
+    ui.composition.clear();
+    // The commit above already took the text, so the result string must not arrive again.
+    ui.drop_ime_result = Imm::with(hwnd, |imm, himc| !imm.composition(himc).is_empty()).unwrap_or(false);
+    if ui.drop_ime_result {
+        PostMessageW(hwnd, WM_FINISH_IME, 0, 0);
     }
 }
 
@@ -2235,8 +2125,7 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
     let prev_focus = ui.focus;
 
     if prev_focus != TextField::None && !matches!(action_opt, Some(HitAction::FocusField(f)) if f == prev_focus) {
-        commit_text_field(&mut ui);
-        ui.focus = TextField::None;
+        leave_text_field(hwnd, &mut ui);
     }
 
     match action_opt {
@@ -2310,7 +2199,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             if ui.tab != t {
                 ui.tab = t;
                 ui.anim.tab_pill.set_target(t.index());
-                ui.anim.tab_enter = 0.0;
+                (ui.anim.tab_enter, ui.anim.tab_shift) = (0.0, 1.0);
             }
         }
         HitAction::SelectVirtualMicMode => {
@@ -2366,21 +2255,20 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             let raw = ui.ip_input.trim().to_string();
             let ip_part = raw.split(':').next().unwrap_or("").trim();
             if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
-                let host = ui.net_info.hostname.clone();
-                ui.cfg.remember_peer_ip(&ip.to_string());
+                ui.cfg.remember_peer(ip, "");
                 seed_saved_peers(&ui.cfg.saved_peers);
                 ui.phones_cache = list_discovered_phones();
-                send_connect_invite(ip, &host);
+                send_connect_invite(ip);
                 ui.show_toast(format!("{} ({ip})", tr.toast_invited));
             } else {
                 ui.show_toast(tr.toast_invalid_ip);
             }
         }
         HitAction::ConnectPeer(ip) => {
-            let host = ui.net_info.hostname.clone();
             ui.ip_input = ip.to_string();
-            ui.cfg.remember_peer_ip(&ip.to_string());
-            send_connect_invite(ip, &host);
+            let name = ui.phones_cache.iter().find(|p| p.ip == ip).map(|p| p.name.clone()).unwrap_or_default();
+            ui.cfg.remember_peer(ip, &name);
+            send_connect_invite(ip);
             ui.show_toast(format!("{} ({ip})", tr.toast_invited));
         }
         HitAction::RefreshDevices => {
@@ -2477,14 +2365,13 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             ui.anim.sw_reconnect.set_target(if next { 1.0 } else { 0.0 });
             ui.cfg.save();
         }
-        HitAction::SetTheme(tid) => {
-            if ui.cfg.theme != tid {
-                ui.anim.theme_from = ui.active_colors();
-                ui.anim.theme_to = tid.colors();
-                ui.anim.theme_t = 0.0;
-                ui.cfg.theme = tid;
+        HitAction::SetTheme(mode) => {
+            if ui.cfg.theme != mode {
+                ui.cfg.theme = mode;
+                ui.anim.mode_pill.set_target(mode as u8 as f32);
+                ui.refresh_palette();
                 ui.cfg.save();
-                apply_win10_titlebar_theme(hwnd, !tid.is_light());
+                apply_window_theme(hwnd, ui.anim.theme_to, mode.is_dark(ui.os_dark));
             }
         }
         HitAction::SetLangPref(pref) => {
@@ -2495,7 +2382,8 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                     LangPref::Ko => 1.0,
                     LangPref::En => 2.0,
                 });
-                ui.anim.tab_enter = 0.25;
+                // Fade the new text in without moving the page.
+                (ui.anim.tab_enter, ui.anim.tab_shift) = (0.25, 0.0);
                 ui.cfg.save();
             }
         }
@@ -2550,7 +2438,7 @@ unsafe fn build_tray_data(hwnd: HWND, tip_text: &str) -> NOTIFYICONDATAW {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = load_app_icon(hinst, 16);
+    nid.hIcon = load_app_icon(hinst, icon_px(SM_CXSMICON, query_window_dpi(hwnd)));
     let tip = wide(tip_text);
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -2558,24 +2446,25 @@ unsafe fn build_tray_data(hwnd: HWND, tip_text: &str) -> NOTIFYICONDATAW {
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) {
-    let nid = build_tray_data(hwnd, "Soundlink | Standby");
+    let nid = build_tray_data(hwnd, "Soundlink");
     Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
 unsafe fn update_tray_tooltip(hwnd: HWND, ui: &mut UiState) {
     let n = ui.connected_cache.len() as u32;
     let muted = STATE.master_muted.load(Ordering::Relaxed);
-    let sig = (n << 1) | (if muted { 1 } else { 0 });
+    let sig = (n << 2) | ((muted as u32) << 1) | (ui.lang() == Lang::Ko) as u32;
     if ui.anim.last_tray_sig == sig {
         return;
     }
     ui.anim.last_tray_sig = sig;
+    let tr = ui.tr();
     let tip = if muted {
-        String::from("Soundlink | Muted")
+        format!("Soundlink | {}", tr.pc_mode_muted)
     } else if n > 0 {
-        format!("Soundlink | Live ({n})")
+        format!("Soundlink | {} ({n})", tr.pc_connected_count)
     } else {
-        String::from("Soundlink | Standby")
+        format!("Soundlink | {}", tr.pc_waiting_for_phone)
     };
     let nid = build_tray_data(hwnd, &tip);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -2593,7 +2482,7 @@ unsafe fn show_from_tray(hwnd: HWND) {
     if let Ok(mut g) = UI.get().unwrap().lock() {
         g.anim.hidden_to_tray = false;
         g.anim.fast_timer = true;
-        g.anim.tab_enter = 0.0;
+        (g.anim.tab_enter, g.anim.tab_shift) = (0.0, 1.0);
         g.anim.last_tick = Instant::now();
     }
     set_hires_timer(true);
@@ -2616,25 +2505,34 @@ unsafe fn hide_to_tray(hwnd: HWND) {
 }
 
 unsafe fn destroy_dpi_fonts() {
-    for f in [FONT_TITLE, FONT_H2, FONT_BOLD, FONT_BODY, FONT_SUB] {
-        if !f.is_null() { DeleteObject(f as HGDIOBJ); }
+    for f in (*core::ptr::addr_of_mut!(FONTS)).iter_mut().flatten() {
+        if !f.is_null() {
+            DeleteObject(*f as HGDIOBJ);
+        }
+        *f = null_mut();
     }
-    FONT_TITLE = null_mut();
-    FONT_H2 = null_mut();
-    FONT_BOLD = null_mut();
-    FONT_BODY = null_mut();
-    FONT_SUB = null_mut();
+}
+
+/// Registers the embedded typeface for this process only.
+unsafe fn load_embedded_fonts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for data in [FONT_REGULAR_TTF, FONT_SEMIBOLD_TTF] {
+            let mut count = 0u32;
+            AddFontMemResourceEx(data.as_ptr().cast(), data.len() as u32, null_mut(), &mut count);
+        }
+    });
 }
 
 unsafe fn create_dpi_fonts(dpi: i32) {
     destroy_dpi_fonts();
-    let sc = |pt: i32| -((pt * dpi + 48) / 96);
-    let face = wide("Segoe UI");
-    FONT_TITLE = CreateFontW(sc(19), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    FONT_H2 = CreateFontW(sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    FONT_BOLD = CreateFontW(sc(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    FONT_BODY = CreateFontW(sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    FONT_SUB = CreateFontW(sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    load_embedded_fonts();
+    let faces = [wide("Soundlink Sans"), wide("Soundlink Sans SemiBold"), wide("Segoe UI")];
+    let specs = [(Font::Title, 20, 600), (Font::H2, 14, 600), (Font::Bold, 13, 600), (Font::Body, 13, 400), (Font::Sub, 12, 400)];
+    for (font, px, weight) in specs {
+        let make = |face: &[u16]| CreateFontW(-((px * dpi + 48) / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        FONTS[font as usize] = [make(&faces[(weight == 600) as usize]), make(&faces[2])];
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2655,9 +2553,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 g.dpi = dpi;
                 g.anim.fast_timer = false;
             }
-            let hinst = GetModuleHandleW(null());
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, load_app_icon(hinst, 32) as LPARAM);
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, load_app_icon(hinst, 16) as LPARAM);
+            set_window_icons(hwnd, dpi);
             create_dpi_fonts(dpi);
             resize_client_to_dpi(hwnd, dpi);
             add_tray_icon(hwnd);
@@ -2668,6 +2564,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let new_dpi = (wparam & 0xFFFF) as i32;
             if (72..=384).contains(&new_dpi) {
                 if let Ok(mut g) = UI.get().unwrap().lock() { g.dpi = new_dpi; }
+                set_window_icons(hwnd, new_dpi);
+                if let Ok(mut g) = UI.get().unwrap().lock() {
+                    g.anim.last_tray_sig = u32::MAX;
+                    update_tray_tooltip(hwnd, &mut g);
+                }
                 create_dpi_fonts(new_dpi);
                 resize_client_to_dpi(hwnd, new_dpi);
                 InvalidateRect(hwnd, null(), 0);
@@ -2691,12 +2592,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if let Ok(mut g) = UI.get().unwrap().lock() {
                     let fresh_conn = list_connected_sources();
                     let conn_changed = fresh_conn.len() != g.connected_cache.len()
-                        || fresh_conn.iter().zip(g.connected_cache.iter()).any(|(a, b)| a.ip != b.ip || a.muted != b.muted || a.mode != b.mode);
+                        || fresh_conn.iter().zip(g.connected_cache.iter()).any(|(a, b)| a.ip != b.ip || a.muted != b.muted || a.mode != b.mode || a.name != b.name);
                     g.connected_cache = fresh_conn;
                     update_tray_tooltip(hwnd, &mut g);
+                    let fresh_phones = list_discovered_phones();
+                    let mut renamed = false;
+                    for p in fresh_phones.iter().filter(|p| p.app_ready) {
+                        renamed |= g.cfg.rename_peer(p.ip, &p.name);
+                    }
+                    if renamed { g.cfg.save(); }
                     if !g.anim.hidden_to_tray {
                         let active = g.step_animations();
-                        let fresh_phones = list_discovered_phones();
                         if fresh_phones.len() != g.phones_cache.len()
                             || fresh_phones.iter().zip(g.phones_cache.iter()).any(|(a, b)| a.ip != b.ip || a.app_ready != b.app_ready || a.name != b.name)
                         {
@@ -2801,7 +2707,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam == 0x56 && (GetKeyState(0x11) < 0) {
                 if let Some(pasted) = paste_from_clipboard(hwnd) {
                     if let Ok(mut g) = UI.get().unwrap().lock() {
-                        if g.focus == TextField::ConnectIp {
+                        if g.focus == TextField::DeviceName {
+                            let joined = format!("{}{pasted}", g.name_input);
+                            g.name_input = normalize_device_name(&joined);
+                        } else if g.focus == TextField::ConnectIp {
                             g.ip_input = pasted.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ':').take(21).collect();
                         }
                     }
@@ -2822,6 +2731,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 TextField::ConnectIp => { g.ip_input.pop(); }
                                 TextField::UdpPort => { g.port_input.pop(); }
                                 TextField::SecurityPin => { g.pin_input.pop(); }
+                                TextField::DeviceName => { g.name_input.pop(); }
                                 TextField::None => {}
                             }
                             dirty = true;
@@ -2831,24 +2741,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 let raw = g.ip_input.trim().to_string();
                                 let ip_part = raw.split(':').next().unwrap_or("").trim();
                                 if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
-                                    let host = g.net_info.hostname.clone();
                                     let tr = g.tr();
-                                    g.cfg.remember_peer_ip(&ip.to_string());
+                                    g.cfg.remember_peer(ip, "");
                                     seed_saved_peers(&g.cfg.saved_peers);
-                                    send_connect_invite(ip, &host);
+                                    send_connect_invite(ip);
                                     g.show_toast(format!("{} ({ip})", tr.toast_invited));
                                 }
+                                g.focus = TextField::None;
                             } else {
-                                commit_text_field(&mut g);
+                                leave_text_field(hwnd, &mut g);
                             }
-                            g.focus = TextField::None;
                             sync_timer_rate(hwnd, &mut g, true);
                             dirty = true;
                         }
-                        27 => { g.focus = TextField::None; dirty = true; }
+                        27 => {
+                            g.name_input = g.cfg.device_name.clone();
+                            g.composition.clear();
+                            g.focus = TextField::None;
+                            dirty = true;
+                        }
                         _ => {
-                            if let Some(c) = char::from_u32(ch_u32) {
+                            if let Some(c) = g.decode_utf16(ch_u32 as u16) {
                                 match g.focus {
+                                    TextField::DeviceName if is_device_name_char(c) && g.name_input.len() + c.len_utf8() <= MAX_DEVICE_NAME_BYTES => {
+                                        g.name_input.push(c);
+                                        dirty = true;
+                                    }
                                     TextField::ConnectIp if (c.is_ascii_digit() || c == '.' || c == ':') && g.ip_input.len() < 21 => { g.ip_input.push(c); dirty = true; }
                                     TextField::UdpPort if c.is_ascii_digit() && g.port_input.len() < 5 => { g.port_input.push(c); dirty = true; }
                                     TextField::SecurityPin if c.is_ascii_digit() && g.pin_input.len() < 8 => { g.pin_input.push(c); dirty = true; }
@@ -2861,6 +2779,58 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             if dirty { InvalidateRect(hwnd, null(), 0); }
             0
+        }
+        WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, wparam, lparam & !ISC_SHOWUICOMPOSITIONWINDOW),
+        WM_IME_STARTCOMPOSITION => 0,
+        WM_IME_COMPOSITION => {
+            let mut pass_on = true;
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                if g.focus == TextField::DeviceName {
+                    Imm::with(hwnd, |imm, himc| {
+                        g.composition = imm.composition(himc);
+                        let form = CANDIDATEFORM {
+                            dwIndex: 0,
+                            dwStyle: CFS_CANDIDATEPOS,
+                            ptCurrentPos: POINT { x: g.caret_pos.x, y: g.caret_pos.y + scale_dpi(34, g.dpi) },
+                            rcArea: RECT::new(0, 0, 0, 0),
+                        };
+                        (imm.set_candidate_window)(himc, &form);
+                    });
+                    g.anim.caret_phase = 0.0;
+                } else if g.drop_ime_result {
+                    pass_on = false;
+                }
+            }
+            InvalidateRect(hwnd, null(), 0);
+            if pass_on { DefWindowProcW(hwnd, msg, wparam, lparam) } else { 0 }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            if let Ok(mut g) = UI.get().unwrap().lock() { g.composition.clear(); }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_FINISH_IME => {
+            Imm::with(hwnd, |imm, himc| (imm.notify)(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0));
+            if let Ok(mut g) = UI.get().unwrap().lock() { g.drop_ime_result = false; }
+            0
+        }
+        WM_KILLFOCUS => {
+            if let Ok(mut g) = UI.get().unwrap().lock() { leave_text_field(hwnd, &mut g); }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            let dark = windows_prefers_dark();
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                if g.os_dark != dark {
+                    g.os_dark = dark;
+                    g.refresh_palette();
+                    apply_window_theme(hwnd, g.anim.theme_to, g.cfg.theme.is_dark(dark));
+                    sync_timer_rate(hwnd, &mut g, true);
+                }
+            }
+            InvalidateRect(hwnd, null(), 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TRAYICON => {
             let ev = (lparam as u32) & 0xFFFF;
@@ -2934,12 +2904,15 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
     let init_pin = if cfg.pin > 0 { cfg.pin.to_string() } else { String::new() };
     let initial_phones = list_discovered_phones();
     let os_lang = detect_windows_ui_lang();
-    let is_light = cfg.theme.is_light();
-    let anim = MotionState::new(&cfg);
+    let os_dark = windows_prefers_dark();
+    let (is_dark, init_colors) = (cfg.theme.is_dark(os_dark), cfg.theme.colors(os_dark));
+    let init_name = cfg.device_name.clone();
+    let anim = MotionState::new(&cfg, os_dark);
 
     let _ = UI.set(Mutex::new(UiState {
         dpi: 96,
         os_lang,
+        os_dark,
         tab: Tab::Player,
         focus: TextField::None,
         dragging: DragSlider::None,
@@ -2955,6 +2928,11 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         ip_input: init_ip,
         port_input: init_port,
         pin_input: init_pin,
+        name_input: init_name,
+        composition: String::new(),
+        caret_pos: POINT { x: 0, y: 0 },
+        drop_ime_result: false,
+        high_surrogate: 0,
         vol_rect: RECT::new(0, 0, 0, 0),
         buf_rect: RECT::new(0, 0, 0, 0),
         gate_rect: RECT::new(0, 0, 0, 0),
@@ -2977,7 +2955,7 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: load_app_icon(hinst, 32),
+            hIcon: load_app_icon(hinst, icon_px(SM_CXICON, 96)),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
@@ -3004,7 +2982,7 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         if let Ok(mut g) = UI.get().unwrap().lock() { g.dpi = actual_dpi; }
         create_dpi_fonts(actual_dpi);
         resize_client_to_dpi(hwnd, actual_dpi);
-        apply_win10_titlebar_theme(hwnd, !is_light);
+        apply_window_theme(hwnd, init_colors, is_dark);
 
         if start_min { hide_to_tray(hwnd); } else { ShowWindow(hwnd, SW_SHOW); }
 

@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use soundlink_core::adpcm;
 use soundlink_core::protocol::{
-    build_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
+    build_packet, clip_device_name, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
     DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
 };
 use soundlink_core::ringbuf::LockFreeJitterBuffer;
 
+use crate::config::{normalize_device_name, SavedPeer};
 use crate::net_if::LocalInterface;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -114,6 +115,17 @@ pub struct DiscoveredPhone {
     pub last_seen_ms: u64,
 }
 
+static LOCAL_NAME: Mutex<String> = Mutex::new(String::new());
+
+/// Sets the name this PC announces. Beacons and replies pick it up immediately.
+pub fn set_local_name(name: &str) {
+    *LOCAL_NAME.lock().unwrap_or_else(|e| e.into_inner()) = clip_device_name(name).to_string();
+}
+
+fn local_name() -> String {
+    LOCAL_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 static DISCOVERED_PHONES: OnceLock<Mutex<Vec<DiscoveredPhone>>> = OnceLock::new();
 static SUBNET_BROADCASTS: OnceLock<Mutex<Vec<Ipv4Addr>>> = OnceLock::new();
 
@@ -135,19 +147,16 @@ pub fn set_interface_broadcasts(ifaces: &[LocalInterface]) {
     }
 }
 
-pub fn seed_saved_peers(saved_ips: &[String]) {
+pub fn seed_saved_peers(saved: &[SavedPeer]) {
     let mut reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
-    for raw in saved_ips {
-        let Ok(ip) = raw.trim().parse::<Ipv4Addr>() else {
-            continue;
-        };
-        if let Some(existing) = reg.iter_mut().find(|d| d.ip == ip) {
+    for peer in saved {
+        if let Some(existing) = reg.iter_mut().find(|d| d.ip == peer.ip) {
             existing.saved = true;
         } else {
             reg.push(DiscoveredPhone {
-                name: format!("Saved ({ip})"),
-                ip,
-                transport: classify_transport(ip),
+                name: peer.name.clone(),
+                ip: peer.ip,
+                transport: classify_transport(peer.ip),
                 app_ready: false,
                 saved: true,
                 last_seen_ms: 0,
@@ -185,22 +194,24 @@ pub fn classify_transport(ip: Ipv4Addr) -> &'static str {
 }
 
 fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
-    let raw_name = String::from_utf8_lossy(name_bytes).trim().to_string();
+    let name = normalize_device_name(&String::from_utf8_lossy(name_bytes));
+    if !name.is_empty() {
+        let ip_u32 = u32::from(ip);
+        if let Some(idx) = SOURCES.iter().position(|s| s.ip.load(Ordering::Relaxed) == ip_u32) {
+            source_names().lock().unwrap_or_else(|e| e.into_inner())[idx] = name.clone();
+        }
+    }
     let mut reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
     let now = monotonic_ms();
     if let Some(d) = reg.iter_mut().find(|x| x.ip == ip) {
-        if !raw_name.is_empty() {
-            d.name = raw_name;
+        if !name.is_empty() {
+            d.name = name;
         }
         d.app_ready = true;
         d.last_seen_ms = now;
     } else {
         reg.push(DiscoveredPhone {
-            name: if raw_name.is_empty() {
-                format!("Device ({ip})")
-            } else {
-                raw_name
-            },
+            name,
             ip,
             transport: classify_transport(ip),
             app_ready: true,
@@ -211,12 +222,8 @@ fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
 }
 
 fn lookup_known_name(ip: Ipv4Addr) -> String {
-    if let Ok(reg) = phone_registry().lock() {
-        if let Some(d) = reg.iter().find(|x| x.ip == ip) {
-            return d.name.clone();
-        }
-    }
-    format!("Device ({ip})")
+    let reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.iter().find(|x| x.ip == ip).map(|d| d.name.clone()).unwrap_or_default()
 }
 
 /// Finds or allocates a lock-free mixer slot for `ip` (reusing stale/inactive slots cleanly).
@@ -339,16 +346,11 @@ pub fn list_connected_sources() -> Vec<ConnectedSourceInfo> {
             continue;
         }
         let ip = Ipv4Addr::from(s.ip.load(Ordering::Relaxed));
-        let name = if names[idx].is_empty() {
-            ip.to_string()
-        } else {
-            names[idx].clone()
-        };
         out.push(ConnectedSourceInfo {
             slot: idx,
             ip,
             port: s.port.load(Ordering::Relaxed),
-            name,
+            name: names[idx].clone(),
             transport: classify_transport(ip),
             rtt_ms: (s.rtt_us.load(Ordering::Relaxed) as f32) / 1000.0,
             mode: s.mode.load(Ordering::Relaxed),
@@ -402,14 +404,13 @@ pub fn disconnect_all_sources() {
 }
 
 /// Sends a direct IP `ConnectInvite` packet to invite a phone/tablet at `target_ip` to stream to this PC.
-pub fn send_connect_invite(target_ip: Ipv4Addr, hostname: &str) {
+pub fn send_connect_invite(target_ip: Ipv4Addr) {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         return;
     };
     let port = STATE.port.load(Ordering::Relaxed);
     let pin = STATE.pin.load(Ordering::Relaxed);
     let mut buf = [0u8; 128];
-    let hb = hostname.as_bytes();
     let n = build_packet(
         PacketType::ConnectInvite,
         0,
@@ -418,7 +419,7 @@ pub fn send_connect_invite(target_ip: Ipv4Addr, hostname: &str) {
         1,
         monotonic_us_u32(),
         pin,
-        &hb[..hb.len().min(64)],
+        local_name().as_bytes(),
         &mut buf,
     );
     if n > 0 {
@@ -457,7 +458,7 @@ fn resample_into_48k(
     out_len
 }
 
-fn broadcast_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u32, seq: u32) {
+fn broadcast_beacons(sock: &UdpSocket, port: u16, pin: u32, seq: u32) {
     let mut pkt = [0u8; 128];
     let n = build_packet(
         PacketType::PcBeacon,
@@ -467,7 +468,7 @@ fn broadcast_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u32, s
         seq,
         monotonic_us_u32(),
         pin,
-        host_slice,
+        local_name().as_bytes(),
         &mut pkt,
     );
     if n == 0 {
@@ -530,7 +531,7 @@ fn configure_win10_realtime_udp_socket(sock: &UdpSocket) {
     }
 }
 
-pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
+pub fn run_udp_receiver() -> Result<(), String> {
     let port = STATE.port.load(Ordering::Relaxed);
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
     let sock =
@@ -543,8 +544,6 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     let mut tx_buf = [0u8; 128];
     let mut pcm_scratch = [0i16; MAX_SAMPLES_PER_PACKET];
     let mut resampled_scratch = [0i16; MAX_SAMPLES_PER_PACKET * 3];
-    let host_bytes = hostname.as_bytes();
-    let host_slice = &host_bytes[..host_bytes.len().min(64)];
     let mut last_beacon_ms: u64 = 0;
     let mut beacon_seq: u32 = 1;
 
@@ -555,7 +554,7 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
         if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= interval {
             last_beacon_ms = now.max(1);
             let pin = STATE.pin.load(Ordering::Relaxed);
-            broadcast_beacons(&sock, host_slice, port, pin, beacon_seq);
+            broadcast_beacons(&sock, port, pin, beacon_seq);
             beacon_seq = beacon_seq.wrapping_add(1);
         }
 
@@ -604,7 +603,7 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
                     hdr.seq,
                     monotonic_us_u32(),
                     expected_pin,
-                    host_slice,
+                    local_name().as_bytes(),
                     &mut tx_buf,
                 );
                 if n > 0 {
@@ -626,15 +625,7 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
 
         match hdr.pkt_type {
             PacketType::Hello => {
-                if !payload.is_empty() {
-                    let cname = String::from_utf8_lossy(payload).trim().to_string();
-                    note_phone_ready(ip, payload);
-                    if !cname.is_empty() {
-                        if let Ok(mut names) = source_names().lock() {
-                            names[slot_idx] = cname;
-                        }
-                    }
-                }
+                note_phone_ready(ip, payload);
                 slot.ring.reset_counters_and_stream();
                 let n = build_packet(
                     PacketType::Welcome,
@@ -644,7 +635,7 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
                     hdr.seq,
                     hdr.timestamp_us,
                     expected_pin,
-                    host_slice,
+                    local_name().as_bytes(),
                     &mut tx_buf,
                 );
                 if n > 0 {
@@ -736,4 +727,24 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renamed_phone_updates_the_live_source_without_a_new_hello() {
+        let ip = Ipv4Addr::new(10, 1, 2, 3);
+        note_phone_ready(ip, "Galaxy S25".as_bytes());
+        let slot = acquire_slot_for(ip, monotonic_ms().max(1));
+        SOURCES[slot].last_seen_ms.store(monotonic_ms().max(1), Ordering::Relaxed);
+        let name_of = || list_connected_sources().into_iter().find(|c| c.ip == ip).unwrap().name;
+        assert_eq!(name_of(), "Galaxy S25");
+        note_phone_ready(ip, "거실 마이크".as_bytes());
+        assert_eq!(name_of(), "거실 마이크");
+        note_phone_ready(ip, &[]);
+        assert_eq!(name_of(), "거실 마이크");
+        SOURCES[slot].clear();
+    }
 }

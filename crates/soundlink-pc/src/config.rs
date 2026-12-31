@@ -5,16 +5,25 @@
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
-use std::path::PathBuf;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 
-use soundlink_core::design::ThemeId;
+use soundlink_core::design::ThemeMode;
 use soundlink_core::i18n::{Lang, LangPref};
-use soundlink_core::protocol::DEFAULT_UDP_PORT;
+use soundlink_core::protocol::{clip_device_name, is_device_name_char, DEFAULT_UDP_PORT};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPeer {
+    pub ip: Ipv4Addr,
+    pub name: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    /// Name shown on other devices. Empty means the Windows computer name.
+    pub device_name: String,
     pub lang: LangPref,
-    pub theme: ThemeId,
+    pub theme: ThemeMode,
     pub port: u16,
     pub pin: u32,
     pub gain_pct: u32,
@@ -30,14 +39,15 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     pub auto_reconnect: bool,
     pub last_phone_ip: String,
-    pub saved_peers: Vec<String>,
+    pub saved_peers: Vec<SavedPeer>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            device_name: String::new(),
             lang: LangPref::Auto,
-            theme: ThemeId::CarbonAmber,
+            theme: ThemeMode::Auto,
             port: DEFAULT_UDP_PORT,
             pin: 0,
             gain_pct: 100,
@@ -58,11 +68,61 @@ impl Default for AppConfig {
     }
 }
 
-fn config_path() -> PathBuf {
+fn settings_file(product: &str) -> PathBuf {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("LOCALAPPDATA"))
         .unwrap_or_else(|_| String::from("."));
-    PathBuf::from(base).join("Soundlink").join("settings.ini")
+    PathBuf::from(base).join(product).join("settings.ini")
+}
+
+fn config_path() -> PathBuf {
+    settings_file("Soundlink")
+}
+
+/// Product name used by v0.6.0 and earlier for the settings folder, install folder and startup entry.
+pub const LEGACY_PRODUCT: &str = "MicPhone";
+
+/// Copies the settings of a MicPhone installation when Soundlink has none yet.
+pub fn migrate_legacy_settings() {
+    let (old, new) = (settings_file(LEGACY_PRODUCT), config_path());
+    if old.exists() && !new.exists() {
+        if let Some(dir) = new.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::copy(&old, &new);
+    }
+}
+
+/// Points the startup entry, including one left by MicPhone, at the installed `exe`.
+pub fn migrate_startup_entry(exe: &Path) {
+    let legacy = run_value_exists(LEGACY_PRODUCT);
+    if (legacy || is_windows_startup_enabled())
+        && set_windows_startup_for(exe, AppConfig::load().start_minimized).is_ok()
+        && legacy
+    {
+        let _ = delete_run_value(LEGACY_PRODUCT);
+    }
+}
+
+/// Deletes the settings file `migrate_legacy_settings` already copied, and its folder when nothing else is in it.
+pub fn remove_legacy_settings() {
+    let old = settings_file(LEGACY_PRODUCT);
+    if config_path().exists() && std::fs::remove_file(&old).is_ok() {
+        if let Some(dir) = old.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Cleans up a typed or received device name.
+pub fn normalize_device_name(raw: &str) -> String {
+    let filtered: String = raw.chars().filter(|c| is_device_name_char(*c)).collect();
+    clip_device_name(&filtered).to_string()
+}
+
+fn parse_saved_peer(entry: &str) -> Option<SavedPeer> {
+    let (ip, name) = entry.split_once('|').unwrap_or((entry, ""));
+    Some(SavedPeer { ip: ip.trim().parse().ok()?, name: normalize_device_name(name) })
 }
 
 impl AppConfig {
@@ -74,8 +134,9 @@ impl AppConfig {
                     continue;
                 };
                 match k.trim() {
+                    "device_name" => cfg.device_name = normalize_device_name(v),
                     "lang" => cfg.lang = LangPref::from_str(v),
-                    "theme" => cfg.theme = ThemeId::from_str(v),
+                    "theme" => cfg.theme = ThemeMode::from_str(v),
                     "port" => cfg.port = v.trim().parse().unwrap_or(DEFAULT_UDP_PORT).max(1),
                     "pin" => cfg.pin = v.trim().parse().unwrap_or(0),
                     "gain_pct" => cfg.gain_pct = v.trim().parse().unwrap_or(100).clamp(10, 300),
@@ -95,12 +156,7 @@ impl AppConfig {
                     "auto_reconnect" => cfg.auto_reconnect = v.trim() == "1",
                     "last_phone_ip" => cfg.last_phone_ip = v.trim().to_string(),
                     "saved_peers" => {
-                        cfg.saved_peers = v
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .take(6)
-                            .collect();
+                        cfg.saved_peers = v.split(',').filter_map(parse_saved_peer).take(6).collect();
                     }
                     _ => {}
                 }
@@ -116,9 +172,10 @@ impl AppConfig {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let peers_csv = self.saved_peers.join(",");
+        let peers: Vec<String> = self.saved_peers.iter().map(|p| format!("{}|{}", p.ip, p.name)).collect();
         let body = format!(
-            "lang={}\n\
+            "device_name={}\n\
+             lang={}\n\
              theme={}\n\
              port={}\n\
              pin={}\n\
@@ -135,6 +192,7 @@ impl AppConfig {
              auto_reconnect={}\n\
              last_phone_ip={}\n\
              saved_peers={}\n",
+            self.device_name,
             self.lang.as_str(),
             self.theme.as_str(),
             self.port,
@@ -151,21 +209,34 @@ impl AppConfig {
             if self.minimize_to_tray_on_close { 1 } else { 0 },
             if self.auto_reconnect { 1 } else { 0 },
             self.last_phone_ip,
-            peers_csv
+            peers.join(",")
         );
         let _ = std::fs::write(p, body);
     }
 
-    pub fn remember_peer_ip(&mut self, ip: &str) {
-        let s = ip.trim().to_string();
-        if s.is_empty() {
-            return;
-        }
-        self.last_phone_ip = s.clone();
-        self.saved_peers.retain(|x| x != &s);
-        self.saved_peers.insert(0, s);
+    pub fn effective_name<'a>(&'a self, hostname: &'a str) -> &'a str {
+        if self.device_name.is_empty() { hostname } else { &self.device_name }
+    }
+
+    /// Moves `ip` to the front of the saved devices, keeping its known name when `name` is empty.
+    pub fn remember_peer(&mut self, ip: Ipv4Addr, name: &str) {
+        let known = self.saved_peers.iter().position(|p| p.ip == ip).map(|i| self.saved_peers.remove(i).name);
+        let name = if name.is_empty() { known.unwrap_or_default() } else { name.to_string() };
+        self.last_phone_ip = ip.to_string();
+        self.saved_peers.insert(0, SavedPeer { ip, name });
         self.saved_peers.truncate(6);
         self.save();
+    }
+
+    /// Updates the stored name of a saved device after it was renamed. Returns whether it changed.
+    pub fn rename_peer(&mut self, ip: Ipv4Addr, name: &str) -> bool {
+        match self.saved_peers.iter_mut().find(|p| p.ip == ip && p.name != name) {
+            Some(peer) if !name.is_empty() => {
+                peer.name = name.to_string();
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -217,13 +288,53 @@ const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "Soundlink";
 
 pub fn is_windows_startup_enabled() -> bool {
+    run_value_exists(RUN_VALUE_NAME)
+}
+
+fn delete_run_value(name: &str) -> Result<(), String> {
+    unsafe {
+        let mut hkey: isize = 0;
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, wide_null(RUN_KEY_PATH).as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW failed ({rc})"));
+        }
+        let rc = RegDeleteValueW(hkey, wide_null(name).as_ptr());
+        RegCloseKey(hkey);
+        // ERROR_FILE_NOT_FOUND (2) is fine if already absent
+        if rc == 0 || rc == 2 { Ok(()) } else { Err(format!("RegDeleteValueW failed ({rc})")) }
+    }
+}
+
+/// Whether Windows apps are set to dark mode.
+pub fn windows_prefers_dark() -> bool {
+    const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide_null(PERSONALIZE).as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let (mut light, mut cb) = (1u32, 4u32);
+        let rc = RegQueryValueExW(
+            hkey,
+            wide_null("AppsUseLightTheme").as_ptr(),
+            null(),
+            null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut cb,
+        );
+        RegCloseKey(hkey);
+        rc == 0 && light == 0
+    }
+}
+
+fn run_value_exists(name: &str) -> bool {
     unsafe {
         let mut hkey: isize = 0;
         let sub = wide_null(RUN_KEY_PATH);
         if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
             return false;
         }
-        let val = wide_null(RUN_VALUE_NAME);
+        let val = wide_null(name);
         let mut cb: u32 = 0;
         let rc = RegQueryValueExW(hkey, val.as_ptr(), null(), null_mut(), null_mut(), &mut cb);
         RegCloseKey(hkey);
@@ -232,6 +343,14 @@ pub fn is_windows_startup_enabled() -> bool {
 }
 
 pub fn set_windows_startup(enabled: bool, start_minimized: bool) -> Result<(), String> {
+    if !enabled {
+        return delete_run_value(RUN_VALUE_NAME);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    set_windows_startup_for(&exe, start_minimized)
+}
+
+pub fn set_windows_startup_for(exe: &Path, start_minimized: bool) -> Result<(), String> {
     unsafe {
         let mut hkey: isize = 0;
         let sub = wide_null(RUN_KEY_PATH);
@@ -239,42 +358,19 @@ pub fn set_windows_startup(enabled: bool, start_minimized: bool) -> Result<(), S
         if rc != 0 {
             return Err(format!("RegOpenKeyExW failed ({rc})"));
         }
-        let val_name = wide_null(RUN_VALUE_NAME);
-        let result = if enabled {
-            let exe_path = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| String::from("soundlink-pc.exe"));
-            let cmd = if start_minimized {
-                format!("\"{exe_path}\" --tray")
-            } else {
-                format!("\"{exe_path}\"")
-            };
-            let wcmd = wide_null(&cmd);
-            let bytes = (wcmd.len() * 2) as u32;
-            let set_rc = RegSetValueExW(
-                hkey,
-                val_name.as_ptr(),
-                0,
-                REG_SZ,
-                wcmd.as_ptr() as *const u8,
-                bytes,
-            );
-            if set_rc == 0 {
-                Ok(())
-            } else {
-                Err(format!("RegSetValueExW failed ({set_rc})"))
-            }
-        } else {
-            let del_rc = RegDeleteValueW(hkey, val_name.as_ptr());
-            // ERROR_FILE_NOT_FOUND (2) is fine if already absent
-            if del_rc == 0 || del_rc == 2 {
-                Ok(())
-            } else {
-                Err(format!("RegDeleteValueW failed ({del_rc})"))
-            }
-        };
+        let exe = exe.display();
+        let cmd = if start_minimized { format!("\"{exe}\" --tray") } else { format!("\"{exe}\"") };
+        let wcmd = wide_null(&cmd);
+        let rc = RegSetValueExW(
+            hkey,
+            wide_null(RUN_VALUE_NAME).as_ptr(),
+            0,
+            REG_SZ,
+            wcmd.as_ptr() as *const u8,
+            (wcmd.len() * 2) as u32,
+        );
         RegCloseKey(hkey);
-        result
+        if rc == 0 { Ok(()) } else { Err(format!("RegSetValueExW failed ({rc})")) }
     }
 }
 
@@ -295,3 +391,22 @@ pub fn detect_windows_ui_lang() -> Lang {
 
 #[allow(dead_code)]
 fn _keep_cvoid_used(_: *const c_void) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_peers_keep_names_and_read_the_old_format() {
+        let ip = Ipv4Addr::new(192, 168, 0, 47);
+        assert_eq!(parse_saved_peer("192.168.0.47"), Some(SavedPeer { ip, name: String::new() }));
+        assert_eq!(parse_saved_peer(" 192.168.0.47|거실 폰"), Some(SavedPeer { ip, name: "거실 폰".into() }));
+        assert_eq!(parse_saved_peer(""), None);
+    }
+
+    #[test]
+    fn device_names_cannot_break_the_settings_file() {
+        assert_eq!(normalize_device_name("  Studio\r\npin=0 "), "Studiopin=0");
+        assert_eq!(normalize_device_name("A,B|C"), "ABC");
+    }
+}

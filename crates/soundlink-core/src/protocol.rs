@@ -259,6 +259,25 @@ pub fn parse_packet(buf: &[u8], expected_pin: u32) -> Result<(PacketHeader, &[u8
     ))
 }
 
+/// Longest UTF-8 device name carried by discovery, greeting and invite packets.
+pub const MAX_DEVICE_NAME_BYTES: usize = 48;
+
+/// Characters allowed in a device name. `,` and `|` separate entries in the saved device lists.
+#[inline]
+pub fn is_device_name_char(c: char) -> bool {
+    !c.is_control() && c != ',' && c != '|' && c != char::REPLACEMENT_CHARACTER
+}
+
+/// Shortens `name` to the wire limit without splitting a character.
+pub fn clip_device_name(name: &str) -> &str {
+    let name = name.trim();
+    let mut end = name.len().min(MAX_DEVICE_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].trim_end()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +300,16 @@ mod tests {
         assert_eq!(hdr.seq, 77);
         assert_eq!(hdr.timestamp_us, 999_123);
         assert_eq!(payload.len(), 10);
+    }
+
+    #[test]
+    fn device_names_clip_on_character_boundaries() {
+        assert_eq!(clip_device_name("  Studio PC "), "Studio PC");
+        let long = "거실에서 쓰는 아주 긴 이름의 갤럭시 휴대폰";
+        let clipped = clip_device_name(long);
+        assert!(clipped.len() <= MAX_DEVICE_NAME_BYTES && long.starts_with(clipped));
+        assert!(clipped.len() > MAX_DEVICE_NAME_BYTES - 4);
+        assert!(is_device_name_char('가') && is_device_name_char('(') && !is_device_name_char('\n'));
+        assert!(!is_device_name_char(',') && !is_device_name_char('|'));
     }
 }

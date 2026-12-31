@@ -31,7 +31,7 @@ use soundlink_core::adpcm::{self, AdpcmState};
 use soundlink_core::asm_dsp::process_i16_capture_asm;
 use soundlink_core::denoise::{DenoiseLevel, SpeechEnhancer};
 use soundlink_core::protocol::{
-    build_packet, build_pcm16_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT,
+    build_packet, build_pcm16_packet, clip_device_name, is_device_name_char, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT,
     DEFAULT_UDP_PORT, DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, HEADER_SIZE,
     MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
 };
@@ -511,7 +511,7 @@ fn upsert_discovered_pc(ip: Ipv4Addr, port: u16, name: String) {
         list.push(DiscoveredPc {
             ip,
             port,
-            name: if name.is_empty() { format!("PC ({ip})") } else { name },
+            name,
             last_seen_ms: now,
         });
     }
@@ -525,8 +525,26 @@ pub fn list_discovered_pcs_internal() -> Vec<DiscoveredPc> {
     list.clone()
 }
 
+static LOCAL_NAME: Mutex<String> = Mutex::new(String::new());
+
+/// Sets the name this device announces. Beacon replies pick it up immediately.
+#[allow(dead_code)]
+pub(crate) fn set_local_name(name: &str) {
+    *LOCAL_NAME.lock().unwrap_or_else(|e| e.into_inner()) = clip_device_name(name).to_string();
+}
+
+fn local_name() -> String {
+    LOCAL_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Cleans up a typed or received device name.
+pub(crate) fn clean_device_name(raw: &str) -> String {
+    let filtered: String = raw.chars().filter(|c| is_device_name_char(*c)).collect();
+    clip_device_name(&filtered).to_string()
+}
+
 #[cfg(target_os = "android")]
-fn read_android_device_name() -> String {
+pub(crate) fn model_name() -> String {
     extern "C" {
         fn __system_property_get(name: *const u8, value: *mut u8) -> i32;
     }
@@ -539,20 +557,13 @@ fn read_android_device_name() -> String {
         let mut buf = [0u8; 96];
         let n = unsafe { __system_property_get(key.as_ptr(), buf.as_mut_ptr()) };
         if n > 0 {
-            let s = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())])
-                .trim()
-                .to_string();
+            let s = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).trim().to_string();
             if !s.is_empty() && s != "unknown" {
                 return s;
             }
         }
     }
-    String::from("Android Phone")
-}
-
-#[cfg(not(target_os = "android"))]
-fn read_android_device_name() -> String {
-    String::from("Android Phone")
+    String::from("Android")
 }
 
 #[cfg(target_os = "android")]
@@ -596,9 +607,6 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
     thread::spawn(move || {
         let mut buf = [0u8; 96];
         let mut ping_seq: u32 = 1;
-        let dev_name = read_android_device_name();
-        let dev_bytes = dev_name.as_bytes();
-        let dev_slice = &dev_bytes[..dev_bytes.len().min(48)];
         let mut greeted_ips: [u32; MAX_PC_TARGETS] = [0; MAX_PC_TARGETS];
 
         while SHARED.running.load(Ordering::Relaxed) {
@@ -617,7 +625,7 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
                         0,
                         now_us_u32(),
                         pin,
-                        dev_slice,
+                        local_name().as_bytes(),
                         &mut buf,
                     );
                     if hlen > 0 {
@@ -673,7 +681,7 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
                     SHARED.server_alive.store(true, Ordering::Relaxed);
                     if hdr.pkt_type == PacketType::Welcome {
                         if let SocketAddr::V4(v4) = src {
-                            let name = String::from_utf8_lossy(payload).trim().to_string();
+                            let name = clean_device_name(&String::from_utf8_lossy(payload));
                             upsert_discovered_pc(*v4.ip(), v4.port(), name);
                         }
                     } else {
@@ -919,9 +927,6 @@ pub(crate) fn start_discovery_internal(pin: u32) {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
         let mut rx = [0u8; 256];
         let mut tx = [0u8; 96];
-        let device_name = read_android_device_name();
-        let dev_bytes = device_name.as_bytes();
-        let dev_slice = &dev_bytes[..dev_bytes.len().min(48)];
 
         while SHARED.discovery_running.load(Ordering::Relaxed) {
             let Ok((len, src)) = sock.recv_from(&mut rx) else {
@@ -940,7 +945,7 @@ pub(crate) fn start_discovery_internal(pin: u32) {
             } else {
                 DEFAULT_UDP_PORT
             };
-            let pc_name = String::from_utf8_lossy(payload).trim().to_string();
+            let pc_name = clean_device_name(&String::from_utf8_lossy(payload));
 
             match hdr.pkt_type {
                 PacketType::PcBeacon | PacketType::DiscoverResp => {
@@ -953,7 +958,7 @@ pub(crate) fn start_discovery_internal(pin: u32) {
                         1,
                         now_us_u32(),
                         cur_pin,
-                        dev_slice,
+                        local_name().as_bytes(),
                         &mut tx,
                     );
                     if n > 0 {

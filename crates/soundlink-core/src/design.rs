@@ -1,4 +1,4 @@
-//! Unified Soundlink Design System: 4 Selectable Themes, Geometry Scale, and Spring Motion Engine.
+//! Unified Soundlink design system: light/dark palettes, geometry scale, and spring motion engine.
 //!
 //! Shared as a single `#![no_std]` source of truth across both Windows 10/11 and Android 13+
 //! so surfaces, contrast, spacing, radii, and motion curves remain identical across platforms.
@@ -48,65 +48,57 @@ impl Rgb {
     }
 }
 
-/// User-selectable color themes (represented visually as circular swatch orbs in Settings).
+/// Light/dark appearance preference. `Auto` follows the operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum ThemeId {
-    /// Warm Carbon & Studio Amber (Braun / pro-audio console warmth)
-    CarbonAmber = 0,
-    /// Deep Forest & Mint Teal (calm Nordic acoustic precision)
-    ForestMint = 1,
-    /// Obsidian & Pearl White with pinpoint red live indicator (minimal hardware)
-    ObsidianPearl = 2,
-    /// Soft Daylight Ivory & Deep Cobalt (editorial paper-and-ink light mode)
-    DaylightIvory = 3,
+pub enum ThemeMode {
+    Auto = 0,
+    Light = 1,
+    Dark = 2,
 }
 
-impl ThemeId {
-    pub const ALL: [ThemeId; 4] = [
-        ThemeId::CarbonAmber,
-        ThemeId::ForestMint,
-        ThemeId::ObsidianPearl,
-        ThemeId::DaylightIvory,
-    ];
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark];
 
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::CarbonAmber => "carbon_amber",
-            Self::ForestMint => "forest_mint",
-            Self::ObsidianPearl => "obsidian_pearl",
-            Self::DaylightIvory => "daylight_ivory",
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
         }
     }
 
+    /// Also accepts the theme names saved by v0.6.0 and earlier.
     #[inline]
     pub fn from_str(s: &str) -> Self {
         match s.trim() {
-            "forest_mint" | "1" => Self::ForestMint,
-            "obsidian_pearl" | "2" => Self::ObsidianPearl,
-            "daylight_ivory" | "3" => Self::DaylightIvory,
-            _ => Self::CarbonAmber,
+            "light" | "daylight_ivory" => Self::Light,
+            "dark" | "carbon_amber" | "forest_mint" | "obsidian_pearl" => Self::Dark,
+            _ => Self::Auto,
         }
     }
 
     #[inline]
-    pub const fn is_light(self) -> bool {
-        matches!(self, Self::DaylightIvory)
+    pub const fn is_dark(self, os_dark: bool) -> bool {
+        match self {
+            Self::Auto => os_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
     }
 
     #[inline]
-    pub const fn colors(self) -> ThemeColors {
-        match self {
-            Self::CarbonAmber => THEME_CARBON_AMBER,
-            Self::ForestMint => THEME_FOREST_MINT,
-            Self::ObsidianPearl => THEME_OBSIDIAN_PEARL,
-            Self::DaylightIvory => THEME_DAYLIGHT_IVORY,
+    pub const fn colors(self, os_dark: bool) -> ThemeColors {
+        if self.is_dark(os_dark) {
+            THEME_DARK
+        } else {
+            THEME_LIGHT
         }
     }
 }
 
-/// Complete semantic color palette for a theme, supporting smooth animated crossfades.
+/// Complete semantic color palette of one appearance, supporting smooth animated crossfades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemeColors {
     pub canvas: Rgb,
@@ -152,7 +144,7 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
-    /// Smoothly interpolate every color token between two themes for animated theme switching.
+    /// Smoothly interpolate every color token between two palettes for animated light/dark switching.
     pub fn lerp(self, other: Self, t: f32) -> Self {
         if t <= 0.001 {
             return self;
@@ -199,140 +191,52 @@ impl ThemeColors {
     }
 }
 
-/// 1. Warm Carbon & Studio Amber (#11100F + #F08C3A)
-pub const THEME_CARBON_AMBER: ThemeColors = ThemeColors {
-    canvas: Rgb::new(17, 16, 15),
-    chrome: Rgb::new(22, 20, 19),
-    surface: Rgb::new(27, 25, 23),
-    subtle: Rgb::new(38, 35, 32),
-    subtle_hover: Rgb::new(49, 45, 41),
-    subtle_pressed: Rgb::new(32, 29, 27),
-    well: Rgb::new(19, 17, 16),
+/// Dark appearance: near-black slate and cobalt.
+pub const THEME_DARK: ThemeColors = ThemeColors {
+    canvas: Rgb::new(15, 17, 22),
+    chrome: Rgb::new(20, 22, 28),
+    surface: Rgb::new(26, 29, 37),
+    subtle: Rgb::new(37, 41, 52),
+    subtle_hover: Rgb::new(48, 53, 66),
+    subtle_pressed: Rgb::new(31, 34, 43),
+    well: Rgb::new(18, 20, 26),
 
-    border: Rgb::new(53, 48, 43),
-    border_hover: Rgb::new(76, 68, 61),
-    divider: Rgb::new(42, 38, 34),
+    border: Rgb::new(51, 56, 70),
+    border_hover: Rgb::new(75, 82, 101),
+    divider: Rgb::new(40, 44, 55),
 
-    accent: Rgb::new(240, 140, 58),
-    accent_hover: Rgb::new(248, 156, 78),
-    accent_pressed: Rgb::new(214, 120, 44),
-    accent_soft: Rgb::new(56, 36, 20),
-    accent_glow: Rgb::new(40, 27, 17),
-    accent_border: Rgb::new(178, 102, 42),
-    accent_text: Rgb::new(248, 174, 110),
-    accent_on: Rgb::new(20, 17, 15),
+    accent: Rgb::new(52, 110, 240),
+    accent_hover: Rgb::new(74, 128, 248),
+    accent_pressed: Rgb::new(38, 88, 208),
+    accent_soft: Rgb::new(26, 41, 80),
+    accent_glow: Rgb::new(21, 32, 60),
+    accent_border: Rgb::new(54, 92, 180),
+    accent_text: Rgb::new(143, 180, 255),
+    accent_on: Rgb::new(255, 255, 255),
 
-    live: Rgb::new(56, 193, 142),
-    live_soft: Rgb::new(21, 46, 38),
-    live_glow: Rgb::new(18, 36, 30),
-    live_border: Rgb::new(36, 118, 88),
-    live_text: Rgb::new(82, 214, 166),
-    live_on: Rgb::new(15, 24, 20),
+    live: Rgb::new(52, 199, 112),
+    live_soft: Rgb::new(18, 47, 33),
+    live_glow: Rgb::new(17, 38, 29),
+    live_border: Rgb::new(36, 120, 72),
+    live_text: Rgb::new(92, 219, 144),
+    live_on: Rgb::new(10, 24, 16),
 
-    warn: Rgb::new(235, 179, 64),
-    warn_soft: Rgb::new(50, 39, 20),
-    warn_border: Rgb::new(142, 106, 36),
+    warn: Rgb::new(240, 180, 64),
+    warn_soft: Rgb::new(51, 40, 20),
+    warn_border: Rgb::new(145, 108, 38),
 
-    danger: Rgb::new(228, 92, 92),
-    danger_soft: Rgb::new(52, 26, 26),
-    danger_border: Rgb::new(148, 58, 58),
+    danger: Rgb::new(240, 98, 98),
+    danger_soft: Rgb::new(56, 28, 32),
+    danger_border: Rgb::new(156, 62, 66),
 
-    text_primary: Rgb::new(244, 241, 236),
-    text_secondary: Rgb::new(163, 155, 145),
-    text_tertiary: Rgb::new(115, 108, 100),
-    knob: Rgb::new(250, 248, 245),
+    text_primary: Rgb::new(240, 243, 248),
+    text_secondary: Rgb::new(163, 170, 184),
+    text_tertiary: Rgb::new(122, 129, 144),
+    knob: Rgb::new(250, 251, 253),
 };
 
-/// 2. Deep Forest & Mint Teal (#0C1211 + #2DD4A8)
-pub const THEME_FOREST_MINT: ThemeColors = ThemeColors {
-    canvas: Rgb::new(12, 18, 17),
-    chrome: Rgb::new(16, 24, 22),
-    surface: Rgb::new(20, 30, 28),
-    subtle: Rgb::new(29, 43, 40),
-    subtle_hover: Rgb::new(37, 56, 52),
-    subtle_pressed: Rgb::new(24, 36, 34),
-    well: Rgb::new(14, 21, 19),
-
-    border: Rgb::new(40, 59, 55),
-    border_hover: Rgb::new(58, 85, 79),
-    divider: Rgb::new(31, 46, 43),
-
-    accent: Rgb::new(45, 212, 168),
-    accent_hover: Rgb::new(66, 226, 184),
-    accent_pressed: Rgb::new(33, 182, 143),
-    accent_soft: Rgb::new(18, 52, 44),
-    accent_glow: Rgb::new(15, 40, 35),
-    accent_border: Rgb::new(34, 142, 114),
-    accent_text: Rgb::new(102, 232, 196),
-    accent_on: Rgb::new(10, 20, 18),
-
-    live: Rgb::new(78, 222, 162),
-    live_soft: Rgb::new(19, 54, 42),
-    live_glow: Rgb::new(15, 40, 32),
-    live_border: Rgb::new(36, 134, 98),
-    live_text: Rgb::new(110, 235, 185),
-    live_on: Rgb::new(10, 20, 16),
-
-    warn: Rgb::new(234, 179, 56),
-    warn_soft: Rgb::new(48, 40, 20),
-    warn_border: Rgb::new(142, 108, 34),
-
-    danger: Rgb::new(230, 96, 96),
-    danger_soft: Rgb::new(50, 26, 28),
-    danger_border: Rgb::new(148, 60, 64),
-
-    text_primary: Rgb::new(236, 245, 242),
-    text_secondary: Rgb::new(143, 168, 161),
-    text_tertiary: Rgb::new(96, 120, 114),
-    knob: Rgb::new(244, 250, 248),
-};
-
-/// 3. Obsidian & Pearl White (#0A0A0C + #F4F4F6 + #FF4D4F live precision red)
-pub const THEME_OBSIDIAN_PEARL: ThemeColors = ThemeColors {
-    canvas: Rgb::new(10, 10, 12),
-    chrome: Rgb::new(15, 15, 18),
-    surface: Rgb::new(21, 21, 24),
-    subtle: Rgb::new(32, 32, 37),
-    subtle_hover: Rgb::new(44, 44, 51),
-    subtle_pressed: Rgb::new(26, 26, 31),
-    well: Rgb::new(13, 13, 16),
-
-    border: Rgb::new(45, 45, 52),
-    border_hover: Rgb::new(72, 72, 84),
-    divider: Rgb::new(34, 34, 40),
-
-    accent: Rgb::new(244, 244, 246),
-    accent_hover: Rgb::new(255, 255, 255),
-    accent_pressed: Rgb::new(214, 214, 220),
-    accent_soft: Rgb::new(42, 42, 49),
-    accent_glow: Rgb::new(30, 30, 36),
-    accent_border: Rgb::new(116, 116, 128),
-    accent_text: Rgb::new(244, 244, 246),
-    accent_on: Rgb::new(10, 10, 12),
-
-    live: Rgb::new(255, 77, 79),
-    live_soft: Rgb::new(54, 22, 24),
-    live_glow: Rgb::new(38, 18, 20),
-    live_border: Rgb::new(166, 52, 54),
-    live_text: Rgb::new(255, 112, 114),
-    live_on: Rgb::new(255, 255, 255),
-
-    warn: Rgb::new(236, 178, 56),
-    warn_soft: Rgb::new(48, 38, 18),
-    warn_border: Rgb::new(142, 106, 34),
-
-    danger: Rgb::new(255, 86, 86),
-    danger_soft: Rgb::new(54, 24, 26),
-    danger_border: Rgb::new(162, 56, 58),
-
-    text_primary: Rgb::new(250, 250, 252),
-    text_secondary: Rgb::new(148, 148, 158),
-    text_tertiary: Rgb::new(102, 102, 112),
-    knob: Rgb::new(250, 250, 252),
-};
-
-/// 4. Soft Daylight Ivory & Deep Cobalt (#F4F3EF + #2563EB)
-pub const THEME_DAYLIGHT_IVORY: ThemeColors = ThemeColors {
+/// Light appearance: white surfaces and cobalt.
+pub const THEME_LIGHT: ThemeColors = ThemeColors {
     canvas: Rgb::new(244, 243, 239),
     chrome: Rgb::new(250, 249, 246),
     surface: Rgb::new(255, 255, 255),
@@ -358,7 +262,7 @@ pub const THEME_DAYLIGHT_IVORY: ThemeColors = ThemeColors {
     live_soft: Rgb::new(226, 247, 234),
     live_glow: Rgb::new(212, 242, 224),
     live_border: Rgb::new(124, 208, 154),
-    live_text: Rgb::new(21, 128, 61),
+    live_text: Rgb::new(20, 122, 58),
     live_on: Rgb::new(255, 255, 255),
 
     warn: Rgb::new(194, 120, 18),
@@ -375,12 +279,14 @@ pub const THEME_DAYLIGHT_IVORY: ThemeColors = ThemeColors {
     knob: Rgb::new(255, 255, 255),
 };
 
-/// Shared geometric radius & spacing scale (logical dp / 96-DPI px).
+/// Shared corner radii (logical dp / 96-DPI px).
 pub mod radius {
+    /// Selection pill inside a segmented control, and small badges.
+    pub const XS: i32 = 6;
+    /// Buttons, fields, segmented controls and list entries.
     pub const SM: i32 = 8;
-    pub const MD: i32 = 10;
+    /// Cards.
     pub const LG: i32 = 14;
-    pub const XL: i32 = 18;
 }
 
 /// Shared critically-damped spring & easing primitives.
@@ -507,17 +413,62 @@ mod tests {
         assert!(!s.is_moving());
     }
 
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let lum = |c: Rgb| {
+            let ch = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
     #[test]
-    fn themes_roundtrip_and_crossfade_accurately() {
-        for id in ThemeId::ALL {
-            assert_eq!(ThemeId::from_str(id.as_str()), id);
+    fn mode_roundtrips_and_migrates_legacy_theme_names() {
+        for mode in ThemeMode::ALL {
+            assert_eq!(ThemeMode::from_str(mode.as_str()), mode);
         }
-        let a = ThemeId::CarbonAmber.colors();
-        let b = ThemeId::DaylightIvory.colors();
-        let mid = a.lerp(b, 0.5);
-        assert!(mid.canvas.r > a.canvas.r && mid.canvas.r < b.canvas.r);
-        assert_eq!(a.accent.bgra(), 0xFFF0_8C3A);
-        assert_eq!(a.accent.rgba(), 0xFF3A_8CF0);
-        assert_eq!(a.accent.gdi(), 0x003A_8CF0);
+        assert_eq!(ThemeMode::from_str("daylight_ivory"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_str("carbon_amber"), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Auto.colors(true), THEME_DARK);
+        assert_eq!(ThemeMode::Auto.colors(false), THEME_LIGHT);
+        assert_eq!(ThemeMode::Light.colors(true), THEME_LIGHT);
+    }
+
+    #[test]
+    fn palettes_crossfade_and_convert_accurately() {
+        let mid = THEME_DARK.lerp(THEME_LIGHT, 0.5);
+        assert!(mid.canvas.r > THEME_DARK.canvas.r && mid.canvas.r < THEME_LIGHT.canvas.r);
+        assert_eq!(THEME_LIGHT.accent.bgra(), 0xFF25_63EB);
+        assert_eq!(THEME_LIGHT.accent.rgba(), 0xFFEB_6325);
+        assert_eq!(THEME_LIGHT.accent.gdi(), 0x00EB_6325);
+    }
+
+    #[test]
+    fn android_launch_screen_uses_canvas_colors() {
+        let hex = |c: Rgb| std::format!("#{:02X}{:02X}{:02X}<", c.r, c.g, c.b);
+        for (xml, th) in [
+            (include_str!("../../../android/res/values/theme.xml"), THEME_LIGHT),
+            (include_str!("../../../android/res/values-night/theme.xml"), THEME_DARK),
+        ] {
+            assert_eq!(xml.matches(&hex(th.canvas)).count(), 2);
+        }
+    }
+
+    #[test]
+    fn palettes_keep_readable_contrast() {
+        for th in [THEME_LIGHT, THEME_DARK] {
+            for bg in [th.surface, th.canvas, th.chrome, th.well] {
+                assert!(contrast(th.text_primary, bg) >= 7.0);
+                assert!(contrast(th.text_secondary, bg) >= 4.5);
+                assert!(contrast(th.text_tertiary, bg) >= 3.0);
+            }
+            assert!(contrast(th.accent_on, th.accent) >= 4.5);
+            assert!(contrast(th.accent, th.surface) >= 3.0);
+            assert!(contrast(th.accent_text, th.accent_soft) >= 4.5);
+            assert!(contrast(th.live_text, th.live_soft) >= 4.5);
+        }
     }
 }

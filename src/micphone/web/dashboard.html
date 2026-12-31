@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MicPhone — PC Control Center</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header" style="margin-bottom: 18px;">
+      <div class="brand">
+        <div class="brand-logo">M</div>
+        <div>
+          <h1>MicPhone PC Control Center</h1>
+          <p id="hostSummary">Loading Tailscale &amp; audio status...</p>
+        </div>
+      </div>
+      <div id="clientPill" class="pill warn">
+        <span class="dot"></span>
+        <span id="clientPillText">Waiting for Phone</span>
+      </div>
+    </header>
+
+    <div class="grid-2">
+      <section class="card control-group">
+        <h2>
+          <span>1. Connect Your Phone via Tailscale</span>
+          <span id="tsBadge" class="pill ok"><span class="dot"></span><span>Tailscale</span></span>
+        </h2>
+
+        <div class="qr-wrap">
+          <img id="qrImg" class="qr-img" src="/api/qr.png" alt="Phone Connection QR Code" />
+          <div style="flex:1; min-width: 190px; display:flex; flex-direction:column; gap:10px;">
+            <div class="hint">Make sure Tailscale is active on your phone, then scan the QR code or open:</div>
+            <div id="connectUrlBox" class="url-box">--</div>
+            <div class="btn-row">
+              <button id="copyUrlBtn" class="btn primary" type="button">Copy URL</button>
+              <a id="openPhoneLink" class="btn" href="/" target="_blank" style="text-decoration:none;">Open Local</a>
+            </div>
+          </div>
+        </div>
+
+        <h2 style="margin-top:6px;">
+          <span>Tailscale Devices</span>
+          <button id="refreshPeersBtn" class="btn" type="button" style="flex:0; padding:5px 10px; font-size:0.76rem;">Refresh</button>
+        </h2>
+        <div id="peerList" class="peer-list">
+          <div class="hint">Checking tailnet peers...</div>
+        </div>
+      </section>
+
+      <section class="card control-group">
+        <h2>
+          <span>2. Virtual Microphone &amp; Audio Routing</span>
+          <span id="srText" class="hint">-- Hz</span>
+        </h2>
+
+        <div class="field">
+          <label class="field-row" for="deviceSelect">
+            <span>PC Output Target (Virtual Cable)</span>
+            <span id="devApiLabel">--</span>
+          </label>
+          <select id="deviceSelect"></select>
+        </div>
+
+        <div id="pairedMicCallout" class="callout">
+          Detecting paired Windows microphone...
+        </div>
+
+        <div class="btn-row">
+          <button id="probeBtn" class="btn" type="button">Test Loopback Routing</button>
+          <button id="pcMuteBtn" class="btn" type="button">Mute Phone</button>
+          <button id="disconnectBtn" class="btn danger" type="button" disabled>Disconnect</button>
+        </div>
+        <div id="probeResult" class="hint" style="display:none;"></div>
+
+        <canvas id="pcVuCanvas" class="meter" width="440" height="48"></canvas>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-label">Buffer</div>
+            <div id="pcBufVal" class="stat-val">-- ms</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Phone RTT</div>
+            <div id="pcRttVal" class="stat-val">-- ms</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Underruns / Loss</div>
+            <div id="pcErrVal" class="stat-val">0 / 0</div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-row" for="bufRange">
+            <span>Jitter Buffer Target</span>
+            <span id="bufTargetVal">40 ms</span>
+          </label>
+          <input id="bufRange" type="range" min="15" max="150" step="5" value="40" />
+        </div>
+
+        <div class="field">
+          <label class="field-row" for="pcGainRange">
+            <span>Receiver Gain</span>
+            <span id="pcGainVal">100%</span>
+          </label>
+          <input id="pcGainRange" type="range" min="0" max="250" step="5" value="100" />
+        </div>
+
+        <div class="field">
+          <label class="field-row" for="gateRange">
+            <span>Noise Gate Threshold</span>
+            <span id="gateVal">0.000</span>
+          </label>
+          <input id="gateRange" type="range" min="0" max="0.06" step="0.002" value="0" />
+        </div>
+      </section>
+    </div>
+  </main>
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>

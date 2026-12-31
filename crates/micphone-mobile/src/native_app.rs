@@ -1599,7 +1599,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                     tr.mob_sending.to_string()
                 };
                 if rtt_ms > 0.0 {
-                    format!("{link}  ·  {rtt_ms:.1} ms")
+                    format!("{link} | {rtt_ms:.1} ms")
                 } else {
                     link
                 }
@@ -1608,12 +1608,15 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             };
             cv.draw_text_centered_ttf_alpha(&mut ui.font, UiRect::new(pad + dp(12) + dx, y + dp(140), w - pad - dp(12) + dx, y + dp(160)), &telemetry_line, fs_sub, false, palette::TEXT_SECONDARY, alpha);
 
-            // Smooth Animated VU Meter with Peak-Hold
+            // Smooth Animated VU Meter with Symmetrical Horizontal Centering & Peak-Hold
             let vu_rc = UiRect::new(pad + dp(16), y + dp(168), w - pad - dp(16), y + dp(188)).offset(dx, 0);
             cv.fill_round_card_alpha(vu_rc, palette::WELL, palette::BORDER, dp(7) as f32, alpha);
             let segs = 30;
             let gap = dp(2).max(2);
-            let seg_w = (((vu_rc.w() - dp(10)) / segs) - gap).max(3);
+            let inner_vu_w = vu_rc.w() - dp(10);
+            let seg_w = ((inner_vu_w - (segs - 1) * gap) / segs).max(3);
+            let total_vu_w = segs * seg_w + (segs - 1) * gap;
+            let vu_start_x = vu_rc.x0 + (vu_rc.w() - total_vu_w) / 2;
             let lit = (ui.anim.vu_level * (segs as f32)).round() as i32;
             let pk_idx = if ui.anim.vu_peak > 0.03 {
                 ((ui.anim.vu_peak * (segs as f32)).round() as i32 - 1).clamp(0, segs - 1)
@@ -1621,7 +1624,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 -1
             };
             for i in 0..segs {
-                let sx = vu_rc.x0 + dp(5) + i * (seg_w + gap);
+                let sx = vu_start_x + i * (seg_w + gap);
                 let sr = UiRect::new(sx, vu_rc.y0 + dp(4), sx + seg_w, vu_rc.y1 - dp(4));
                 let col = if i < lit || i == pk_idx {
                     if i > 25 { palette::DANGER } else if i > 20 { palette::WARN } else { palette::LIVE }
@@ -1631,8 +1634,8 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 cv.fill_round_card_alpha(sr, col, col, 2.5, alpha);
             }
 
-            // Smart Action Row
-            let by = y + dp(198);
+            // Smart Action Row (uniform 16dp bottom padding inside hero card)
+            let by = y + dp(196);
             let bh = dp(38);
             let mid = w / 2;
             let b_left = UiRect::new(pad + dp(16), by, mid - dp(5), by + bh).offset(dx, 0);
@@ -1662,15 +1665,15 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             } else {
                 let rp = ui.press_for(TouchAction::Tab(MobileTab::Audio));
                 let codec = if ui.stream_cfg.uncompressed { "PCM" } else { "ADPCM" };
-                let summary = format!("{} kHz · {codec} · {} ms", ui.stream_cfg.sample_rate / 1000, ui.stream_cfg.frame_ms);
+                let summary = format!("{} kHz / {codec} / {} ms", ui.stream_cfg.sample_rate / 1000, ui.stream_cfg.frame_ms);
                 cv.fill_round_card_alpha(b_right, palette::SUBTLE.lerp(palette::SUBTLE_PRESSED, rp), palette::BORDER, dp(radius::MD) as f32, alpha);
                 cv.draw_text_centered_ttf_alpha(&mut ui.font, b_right, &summary, fs_sub, true, palette::TEXT_PRIMARY, alpha);
                 push_clipped_zone(&mut ui.zones, b_right, content_y0, bbar_y0, TouchAction::Tab(MobileTab::Audio));
             }
 
-            y += hero_h + dp(12);
+            y += hero_h + dp(14);
 
-            // Card 2: Multi-PC Target Selector (tap any PC to stream to 1..4 PCs simultaneously!)
+            // Card 2: Multi-PC Target Selector (uniform 16dp 4-sided margins)
             let pcs = ui.unified_pcs();
             let shown_pcs = pcs.len().min(4);
             let kp_t = if ui.keypad == KeypadTarget::PcAddr || ui.last_keypad == KeypadTarget::PcAddr {
@@ -1678,22 +1681,24 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             } else {
                 0.0
             };
-            let rows_h = if shown_pcs == 0 { dp(36) } else { (shown_pcs as i32) * dp(50) + dp(18) };
-            let pc_card_h = dp(102) + rows_h + ((dp(134) as f32) * kp_t).round() as i32;
+            let rows_h = if shown_pcs == 0 { dp(32) } else { (shown_pcs as i32) * dp(50) + dp(20) };
+            let pc_card_h = dp(16 + 24 + 10 + 40 + 16) + rows_h + ((dp(134) as f32) * kp_t).round() as i32;
             let pcard = UiRect::new(pad, y, w - pad, y + pc_card_h).offset(dx, 0);
             cv.fill_round_card_alpha(pcard, palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(13), w - pad - dp(120), tr.mob_target_pc, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            let hdr_rc = UiRect::new(pad + dp(16) + dx, y + dp(14), w - pad - dp(112) + dx, y + dp(38));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, hdr_rc, 0, 0, tr.mob_target_pc, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
             if active_cnt > 0 {
-                let badge_rc = UiRect::new(w - pad - dp(96), y + dp(11), w - pad - dp(16), y + dp(33)).offset(dx, 0);
+                let badge_rc = UiRect::new(w - pad - dp(96), y + dp(15), w - pad - dp(16), y + dp(37)).offset(dx, 0);
                 cv.fill_round_card_alpha(badge_rc, palette::LIVE_SOFT, palette::LIVE_BORDER, dp(11) as f32, alpha);
                 cv.draw_text_centered_ttf_alpha(&mut ui.font, badge_rc, &format!("{active_cnt} {}", tr.mob_targets_active), fs_sub, true, palette::LIVE_TEXT, alpha);
             }
 
-            let mut cur_y = y + dp(42);
+            let mut cur_y = y + dp(46);
             if shown_pcs == 0 {
-                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, cur_y + dp(6), w - pad - dp(16), tr.mob_listening_pc, fs_sub, false, palette::TEXT_SECONDARY, alpha);
-                cur_y += dp(36);
+                let empty_rc = UiRect::new(pad + dp(16) + dx, cur_y, w - pad - dp(16) + dx, cur_y + dp(28));
+                cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, empty_rc, 0, 0, tr.mob_listening_pc, fs_sub, false, palette::TEXT_SECONDARY, alpha);
+                cur_y += dp(32);
             } else {
                 for (ip, port, name, online) in pcs.iter().take(4) {
                     let selected = ui.is_pc_active(*ip);
@@ -1716,8 +1721,8 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                         palette::TEXT_TERTIARY
                     };
                     cv.fill_circle_alpha((row.x0 + dp(15)) as f32, ((row.y0 + row.y1) / 2) as f32, dp(4) as f32, dot_c, alpha);
-                    let label = format!("{name}  ·  {ip}");
-                    cv.draw_text_ttf_alpha(&mut ui.font, row.x0 + dp(28), row.y0 + dp(12), row.x1 - dp(72), &label, fs_body, selected, palette::TEXT_PRIMARY, alpha);
+                    let label = format!("{name} | {ip}");
+                    cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, row, dp(28), dp(74), &label, fs_body, selected, palette::TEXT_PRIMARY, alpha);
 
                     let pill_rc = UiRect::new(row.x1 - dp(66), row.y0 + dp(8), row.x1 - dp(8), row.y1 - dp(8));
                     cv.fill_round_card_alpha(
@@ -1739,8 +1744,9 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                     push_clipped_zone(&mut ui.zones, row, content_y0, bbar_y0, act);
                     cur_y += dp(50);
                 }
-                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, cur_y - dp(2), w - pad - dp(16), tr.mob_tap_toggle_pc, fs_sub, false, palette::TEXT_TERTIARY, alpha);
-                cur_y += dp(18);
+                let hint_rc = UiRect::new(pad + dp(16) + dx, cur_y - dp(2), w - pad - dp(16) + dx, cur_y + dp(16));
+                cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, hint_rc, 0, 0, tr.mob_tap_toggle_pc, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+                cur_y += dp(20);
             }
 
             let ip_y = cur_y + dp(4);
@@ -1750,7 +1756,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             let kp_open = ui.keypad == KeypadTarget::PcAddr;
             cv.fill_round_card_alpha(ip_box, palette::WELL, if kp_open { palette::ACCENT } else { palette::BORDER }, dp(radius::MD) as f32, alpha);
             let disp = if ui.addr_input.is_empty() { tr.mob_ip_placeholder } else { ui.addr_input.as_str() };
-            cv.draw_text_ttf_alpha(&mut ui.font, ip_box.x0 + dp(12), ip_box.y0 + dp(11), ip_box.x1 - dp(8), disp, fs_body, false, if ui.addr_input.is_empty() { palette::TEXT_TERTIARY } else { palette::TEXT_PRIMARY }, alpha);
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, ip_box, dp(12), dp(8), disp, fs_body, false, if ui.addr_input.is_empty() { palette::TEXT_TERTIARY } else { palette::TEXT_PRIMARY }, alpha);
             cv.fill_round_card_alpha(k_btn, if kp_open { palette::ACCENT } else { palette::SUBTLE }, if kp_open { palette::ACCENT } else { palette::BORDER }, dp(radius::MD) as f32, alpha);
             cv.draw_text_centered_ttf_alpha(&mut ui.font, k_btn, if kp_open { tr.btn_done } else { tr.btn_keypad }, fs_sub, true, palette::KNOB, alpha);
             let kp_act = if kp_open { TouchAction::CloseKeypad } else { TouchAction::OpenKeypad(KeypadTarget::PcAddr) };
@@ -1762,40 +1768,51 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 draw_touch_keypad(&mut cv, ui, pad + dp(16) + dx, ip_y + dp(48), w - pad * 2 - dp(32), kh, dp(6), fs_body, kp_t * alpha, content_y0, bbar_y0);
             }
 
-            y += pc_card_h + dp(12);
+            y += pc_card_h + dp(14);
 
-            // Card 3: This Phone's IP
-            let icard_h = dp(100);
+            // Card 3: This Phone's IP (exact 16dp 4-sided margins)
+            let icard_h = dp(110);
             let icard = UiRect::new(pad, y, w - pad, y + icard_h).offset(dx, 0);
             cv.fill_round_card_alpha(icard, palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(12), w - pad - dp(16), tr.mob_this_phone_ip, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            let ihdr = UiRect::new(pad + dp(16) + dx, y + dp(14), w - pad - dp(16) + dx, y + dp(36));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, ihdr, 0, 0, tr.mob_this_phone_ip, fs_h2, true, palette::TEXT_PRIMARY, alpha);
             if ui.phone_ips.is_empty() {
-                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(44), w - pad - dp(16), tr.mob_no_network, fs_body, false, palette::TEXT_SECONDARY, alpha);
+                let nrc = UiRect::new(pad + dp(16) + dx, y + dp(46), w - pad - dp(16) + dx, y + dp(72));
+                cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, nrc, 0, 0, tr.mob_no_network, fs_body, false, palette::TEXT_SECONDARY, alpha);
             } else {
                 let count = ui.phone_ips.len().min(2);
                 let chip_gap = dp(8);
                 let chip_w = (w - pad * 2 - dp(32) - chip_gap * ((count as i32) - 1)) / (count as i32);
                 for (idx, (k, ip)) in ui.phone_ips.iter().take(2).enumerate() {
                     let cx0 = pad + dp(16) + (idx as i32) * (chip_w + chip_gap) + dx;
-                    let chip = UiRect::new(cx0, y + dp(38), cx0 + chip_w, y + dp(68));
+                    let chip = UiRect::new(cx0, y + dp(44), cx0 + chip_w, y + dp(74));
                     cv.fill_round_card_alpha(chip, palette::WELL, palette::BORDER, dp(radius::SM) as f32, alpha);
-                    cv.draw_text_centered_ttf_alpha(&mut ui.font, chip, &format!("{k}  ·  {ip}"), fs_sub, true, palette::LIVE_TEXT, alpha);
+                    cv.draw_text_centered_ttf_alpha(&mut ui.font, chip, &format!("{k}: {ip}"), fs_sub, true, palette::LIVE_TEXT, alpha);
                 }
-                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(75), w - pad - dp(16), tr.mob_phone_ip_hint, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+                let hrc = UiRect::new(pad + dp(16) + dx, y + dp(80), w - pad - dp(16) + dx, y + dp(96));
+                cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, hrc, 0, 0, tr.mob_phone_ip_hint, fs_sub, false, palette::TEXT_TERTIARY, alpha);
             }
             y += icard_h + dp(16);
         }
 
         MobileTab::Audio => {
+            // Unified segmented control width (192dp), toggle row height (48dp), and 16dp 4-sided card margins
+            let seg3_w = dp(192);
+            let seg_x0 = w - pad - dp(16) - seg3_w;
+            let seg_x1 = w - pad - dp(16);
+            let row_h = dp(48);
+
             // Card 1: Audio Quality, Uncompressed Option & Latency Frame Buffer
-            let c1_h = dp(200);
+            let c1_h = dp(212);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c1_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(13), w - pad - dp(16), tr.mob_sound_quality, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            let a1_hdr = UiRect::new(pad + dp(16) + dx, y + dp(14), w - pad - dp(16) + dx, y + dp(36));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, a1_hdr, 0, 0, tr.mob_sound_quality, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
             // Row 1: Sample Rate (16 kHz | 24 kHz | 48 kHz)
-            let sr_y = y + dp(44);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, sr_y + dp(7), pad + dp(116) + dx, tr.mob_quality_rate, fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let sr_seg = UiRect::new(w - pad - dp(210), sr_y, w - pad - dp(16), sr_y + dp(34)).offset(dx, 0);
+            let sr_y = y + dp(46);
+            let sr_lbl_rc = UiRect::new(pad + dp(16) + dx, sr_y, seg_x0 - dp(8) + dx, sr_y + dp(34));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, sr_lbl_rc, 0, 0, tr.mob_quality_rate, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let sr_seg = UiRect::new(seg_x0, sr_y, seg_x1, sr_y + dp(34)).offset(dx, 0);
             draw_gliding_seg3(
                 &mut cv,
                 ui,
@@ -1812,18 +1829,19 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 bbar_y0,
             );
 
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(86), palette::DIVIDER);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(90), palette::DIVIDER);
 
             // Row 2: Uncompressed Audio (PCM16 lossless vs ADPCM 4:1)
             let uncomp_pos = ui.anim.sw_uncomp.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(92), w - pad * 2 - dp(32), dp(46), tr.mob_uncompressed, tr.mob_uncompressed_sub, uncomp_pos, TouchAction::ToggleUncompressed, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(98), w - pad * 2 - dp(32), row_h, tr.mob_uncompressed, tr.mob_uncompressed_sub, uncomp_pos, TouchAction::ToggleUncompressed, fs_body, fs_sub, alpha, content_y0, bbar_y0);
 
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(144), palette::DIVIDER);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(154), palette::DIVIDER);
 
-            // Row 3: Latency & Frame Buffer (5 ms | 10 ms | 20 ms)
-            let bf_y = y + dp(153);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, bf_y + dp(7), pad + dp(136) + dx, tr.mob_latency_buf, fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let bf_seg = UiRect::new(w - pad - dp(188), bf_y, w - pad - dp(16), bf_y + dp(34)).offset(dx, 0);
+            // Row 3: Latency & Frame Buffer (5 ms | 10 ms | 20 ms) -> exact 16dp bottom padding
+            let bf_y = y + dp(162);
+            let bf_lbl_rc = UiRect::new(pad + dp(16) + dx, bf_y, seg_x0 - dp(8) + dx, bf_y + dp(34));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, bf_lbl_rc, 0, 0, tr.mob_latency_buf, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let bf_seg = UiRect::new(seg_x0, bf_y, seg_x1, bf_y + dp(34)).offset(dx, 0);
             draw_gliding_seg3(
                 &mut cv,
                 ui,
@@ -1839,15 +1857,16 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 content_y0,
                 bbar_y0,
             );
-            y += c1_h + dp(12);
+            y += c1_h + dp(14);
 
-            // Card 2: Noise Suppression (Ambient Spectral Denoise + Keyboard Click Suppression + SoC Voice NS + DTX)
-            let c2_h = dp(224);
+            // Card 2: Noise Suppression (exact 16dp 4-sided padding, 48dp rows, 8dp around every divider, 192dp seg)
+            let c2_h = dp(258);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c2_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
 
-            let dn_y = y + dp(14);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, dn_y + dp(7), pad + dp(136) + dx, tr.mob_env_denoise, fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let dn_seg = UiRect::new(w - pad - dp(188), dn_y, w - pad - dp(16), dn_y + dp(34)).offset(dx, 0);
+            let dn_y = y + dp(16);
+            let dn_lbl_rc = UiRect::new(pad + dp(16) + dx, dn_y, seg_x0 - dp(8) + dx, dn_y + dp(34));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, dn_lbl_rc, 0, 0, tr.mob_env_denoise, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let dn_seg = UiRect::new(seg_x0, dn_y, seg_x1, dn_y + dp(34)).offset(dx, 0);
             draw_gliding_seg3(
                 &mut cv,
                 ui,
@@ -1864,31 +1883,32 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 bbar_y0,
             );
 
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(56), palette::DIVIDER);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(58), palette::DIVIDER);
             let kb_pos = ui.anim.sw_kb.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(62), w - pad * 2 - dp(32), dp(46), tr.mob_kb_suppress, tr.mob_kb_suppress_sub, kb_pos, TouchAction::ToggleKeyboardSuppress, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(66), w - pad * 2 - dp(32), row_h, tr.mob_kb_suppress, tr.mob_kb_suppress_sub, kb_pos, TouchAction::ToggleKeyboardSuppress, fs_body, fs_sub, alpha, content_y0, bbar_y0);
 
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(114), palette::DIVIDER);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(122), palette::DIVIDER);
             let dsp_pos = ui.anim.sw_dsp.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(120), w - pad * 2 - dp(32), dp(46), tr.mob_voice_ns, tr.mob_voice_ns_sub, dsp_pos, TouchAction::ToggleVoiceDsp, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(130), w - pad * 2 - dp(32), row_h, tr.mob_voice_ns, tr.mob_voice_ns_sub, dsp_pos, TouchAction::ToggleVoiceDsp, fs_body, fs_sub, alpha, content_y0, bbar_y0);
 
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(172), palette::DIVIDER);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(186), palette::DIVIDER);
             let dtx_pos = ui.anim.sw_dtx.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(176), w - pad * 2 - dp(32), dp(44), tr.mob_pause_silence, tr.mob_pause_silence_sub, dtx_pos, TouchAction::ToggleDtxSleep, fs_body, fs_sub, alpha, content_y0, bbar_y0);
-            y += c2_h + dp(12);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(194), w - pad * 2 - dp(32), row_h, tr.mob_pause_silence, tr.mob_pause_silence_sub, dtx_pos, TouchAction::ToggleDtxSleep, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            y += c2_h + dp(14);
 
-            // Card 3: Gain & Noise Gate Sliders
-            let c3_h = dp(180);
+            // Card 3: Gain & Noise Gate Sliders (exact 16dp 4-sided padding)
+            let c3_h = dp(186);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c3_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(12), w - pad - dp(16), &format!("{}:  {}%", tr.mob_mic_gain, ui.gain_pct), fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let vol_rc = UiRect::new(pad + dp(16), y + dp(36), w - pad - dp(16), y + dp(68)).offset(dx, 0);
+            let v_hdr = UiRect::new(pad + dp(16) + dx, y + dp(14), w - pad - dp(16) + dx, y + dp(34));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, v_hdr, 0, 0, &format!("{}:  {}%", tr.mob_mic_gain, ui.gain_pct), fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let vol_rc = UiRect::new(pad + dp(16), y + dp(38), w - pad - dp(16), y + dp(70)).offset(dx, 0);
             ui.vol_rect = vol_rc;
             let vol_halo = if ui.dragging == DragSlider::Volume { ui.anim.drag_halo.value } else { 0.0 };
             cv.slider(vol_rc, ((ui.gain_pct - 25) as f32) / 275.0, palette::ACCENT, vol_halo, alpha);
             push_clipped_zone(&mut ui.zones, vol_rc, content_y0, bbar_y0, TouchAction::Drag(DragSlider::Volume));
             let w_300 = ui.font.as_mut().map(|f| f.measure_width("300%", fs_sub, false)).unwrap_or(dp(34));
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(70), w - pad, "25%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_300 + dx, y + dp(70), w - pad + dx, "300%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(72), w - pad, "25%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_300 + dx, y + dp(72), w - pad + dx, "300%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
 
             let gate_pct = (ui.gate_peak * 100 + 750) / 1500;
             let gate_lbl = if ui.gate_peak == 0 {
@@ -1896,37 +1916,45 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             } else {
                 format!("{}:  {gate_pct}%", tr.mob_noise_gate)
             };
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(96), w - pad - dp(16), &gate_lbl, fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let gate_rc = UiRect::new(pad + dp(16), y + dp(120), w - pad - dp(16), y + dp(152)).offset(dx, 0);
+            let g_hdr = UiRect::new(pad + dp(16) + dx, y + dp(98), w - pad - dp(16) + dx, y + dp(118));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, g_hdr, 0, 0, &gate_lbl, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let gate_rc = UiRect::new(pad + dp(16), y + dp(122), w - pad - dp(16), y + dp(154)).offset(dx, 0);
             ui.gate_rect = gate_rc;
             let gate_halo = if ui.dragging == DragSlider::Gate { ui.anim.drag_halo.value } else { 0.0 };
             cv.slider(gate_rc, (ui.gate_peak as f32) / 1500.0, palette::LIVE, gate_halo, alpha);
             push_clipped_zone(&mut ui.zones, gate_rc, content_y0, bbar_y0, TouchAction::Drag(DragSlider::Gate));
             let w_hi = ui.font.as_mut().map(|f| f.measure_width(tr.label_high, fs_sub, false)).unwrap_or(dp(30));
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(154), w - pad, tr.label_off, fs_sub, false, palette::TEXT_TERTIARY, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_hi + dx, y + dp(154), w - pad + dx, tr.label_high, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(156), w - pad, tr.label_off, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_hi + dx, y + dp(156), w - pad + dx, tr.label_high, fs_sub, false, palette::TEXT_TERTIARY, alpha);
             y += c3_h + dp(16);
         }
 
         MobileTab::Settings => {
-            // Card 1: Preferences + Gliding Language Switcher
-            let c1_h = dp(264);
+            let seg3_w = dp(192);
+            let seg_x0 = w - pad - dp(16) - seg3_w;
+            let seg_x1 = w - pad - dp(16);
+            let row_h = dp(48);
+
+            // Card 1: Preferences + Unified 192dp Language Switcher (exact 16dp 4-sided margins)
+            let c1_h = dp(276);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c1_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(14), w - pad - dp(16), tr.mob_preferences, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            let s1_hdr = UiRect::new(pad + dp(16) + dx, y + dp(14), w - pad - dp(16) + dx, y + dp(36));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, s1_hdr, 0, 0, tr.mob_preferences, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
             let p_auto = ui.anim.sw_autostart.value;
             let p_acc = ui.anim.sw_autoaccept.value;
             let p_wl = ui.anim.sw_wakelock.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(46), w - pad * 2 - dp(32), dp(46), tr.mob_auto_start, tr.mob_auto_start_sub, p_auto, TouchAction::ToggleAutoStart, fs_body, fs_sub, alpha, content_y0, bbar_y0);
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(97), palette::DIVIDER);
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(102), w - pad * 2 - dp(32), dp(46), tr.mob_allow_pc, tr.mob_allow_pc_sub, p_acc, TouchAction::ToggleAutoAccept, fs_body, fs_sub, alpha, content_y0, bbar_y0);
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(153), palette::DIVIDER);
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(158), w - pad * 2 - dp(32), dp(46), tr.mob_screen_off, tr.mob_screen_off_sub, p_wl, TouchAction::ToggleWakeLock, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(46), w - pad * 2 - dp(32), row_h, tr.mob_auto_start, tr.mob_auto_start_sub, p_auto, TouchAction::ToggleAutoStart, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(100), palette::DIVIDER);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(106), w - pad * 2 - dp(32), row_h, tr.mob_allow_pc, tr.mob_allow_pc_sub, p_acc, TouchAction::ToggleAutoAccept, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(160), palette::DIVIDER);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(166), w - pad * 2 - dp(32), row_h, tr.mob_screen_off, tr.mob_screen_off_sub, p_wl, TouchAction::ToggleWakeLock, fs_body, fs_sub, alpha, content_y0, bbar_y0);
 
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(209), palette::DIVIDER);
-            let ly = y + dp(218);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, ly + dp(7), pad + dp(116) + dx, tr.lang_section, fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let l_seg = UiRect::new(w - pad - dp(214), ly, w - pad - dp(16), ly + dp(34)).offset(dx, 0);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(220), palette::DIVIDER);
+            let ly = y + dp(226);
+            let lang_lbl_rc = UiRect::new(pad + dp(16) + dx, ly, seg_x0 - dp(8) + dx, ly + dp(34));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, lang_lbl_rc, 0, 0, tr.lang_section, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let l_seg = UiRect::new(seg_x0, ly, seg_x1, ly + dp(34)).offset(dx, 0);
             draw_gliding_seg3(
                 &mut cv,
                 ui,
@@ -1944,22 +1972,23 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             );
             y += c1_h + dp(14);
 
-            // Card 2: Security & Background
+            // Card 2: Security & Background (exact 16dp 4-sided margins)
             let kp_t = if ui.keypad == KeypadTarget::Pin || ui.last_keypad == KeypadTarget::Pin {
                 ui.anim.keypad_anim.value.clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let pin_open = ui.keypad == KeypadTarget::Pin;
-            let c2_h = dp(164) + ((dp(118) as f32) * kp_t).round() as i32;
+            let c2_h = dp(160) + ((dp(118) as f32) * kp_t).round() as i32;
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c2_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(14), w - pad - dp(16), tr.mob_sec_bg, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            let s2_hdr = UiRect::new(pad + dp(16) + dx, y + dp(14), w - pad - dp(16) + dx, y + dp(36));
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, s2_hdr, 0, 0, tr.mob_sec_bg, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
             let pin_box = UiRect::new(pad + dp(16), y + dp(46), w - pad - dp(104), y + dp(86)).offset(dx, 0);
             let pin_btn = UiRect::new(pin_box.x1 + dp(8), y + dp(46), w - pad - dp(16) + dx, y + dp(86));
             cv.fill_round_card_alpha(pin_box, palette::WELL, if pin_open { palette::ACCENT } else { palette::BORDER }, dp(radius::MD) as f32, alpha);
             let p_str = if ui.pin_input.is_empty() || ui.pin_input == "0" { tr.mob_pin_disabled } else { ui.pin_input.as_str() };
-            cv.draw_text_ttf_alpha(&mut ui.font, pin_box.x0 + dp(12), pin_box.y0 + dp(11), pin_box.x1 - dp(8), p_str, fs_body, false, if ui.pin_input.is_empty() { palette::TEXT_TERTIARY } else { palette::TEXT_PRIMARY }, alpha);
+            cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, pin_box, dp(12), dp(8), p_str, fs_body, false, if ui.pin_input.is_empty() { palette::TEXT_TERTIARY } else { palette::TEXT_PRIMARY }, alpha);
             cv.fill_round_card_alpha(pin_btn, if pin_open { palette::ACCENT } else { palette::SUBTLE }, if pin_open { palette::ACCENT } else { palette::BORDER }, dp(radius::MD) as f32, alpha);
             cv.draw_text_centered_ttf_alpha(&mut ui.font, pin_btn, if pin_open { tr.btn_save } else { tr.mob_edit_pin }, fs_sub, true, palette::KNOB, alpha);
             let p_act = if pin_open { TouchAction::CloseKeypad } else { TouchAction::OpenKeypad(KeypadTarget::Pin) };
@@ -1970,7 +1999,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 let kh = ((dp(126) as f32) * kp_t).round() as i32;
                 draw_touch_keypad(&mut cv, ui, pad + dp(16) + dx, y + dp(94), w - pad * 2 - dp(32), kh, dp(6), fs_body, kp_t * alpha, content_y0, bbar_y0);
             } else {
-                let bat_rc = UiRect::new(pad + dp(16), y + dp(104), w - pad - dp(16), y + dp(148)).offset(dx, 0);
+                let bat_rc = UiRect::new(pad + dp(16), y + dp(100), w - pad - dp(16), y + dp(144)).offset(dx, 0);
                 cv.fill_round_card_alpha(
                     bat_rc,
                     if ui.battery_ok { palette::LIVE_SOFT } else { palette::SUBTLE },
@@ -2096,12 +2125,14 @@ fn draw_mobile_toggle_row(
     clip_y0: i32,
     clip_y1: i32,
 ) {
-    let sw_w = (h * 11) / 10;
-    let sw_h = (h * 6) / 10;
+    let sw_w = (cv.width * 48 + 180) / 360;
+    let sw_h = (cv.width * 26 + 180) / 360;
     let sw_rc = UiRect::new(x + w - sw_w, y + (h - sw_h) / 2, x + w, y + (h + sw_h) / 2);
-    let max_text_x = sw_rc.x0 - 16;
-    cv.draw_text_ttf_alpha(&mut ui.font, x, y + 4, max_text_x, title, fs_body, true, palette::TEXT_PRIMARY, alpha);
-    cv.draw_text_ttf_alpha(&mut ui.font, x, y + (h / 2) + 2, max_text_x, sub, fs_sub, false, palette::TEXT_SECONDARY, alpha);
+    let max_text_x = sw_rc.x0 - ((cv.width * 12 + 180) / 360);
+    let top_rc = UiRect::new(x, y + 2, max_text_x, y + (h / 2));
+    let bot_rc = UiRect::new(x, y + (h / 2), max_text_x, y + h - 2);
+    cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, top_rc, 0, 0, title, fs_body, true, palette::TEXT_PRIMARY, alpha);
+    cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, bot_rc, 0, 0, sub, fs_sub, false, palette::TEXT_SECONDARY, alpha);
     cv.toggle_switch(sw_rc, anim_pos, alpha);
     push_clipped_zone(&mut ui.zones, UiRect::new(x, y, x + w, y + h), clip_y0, clip_y1, act);
 }

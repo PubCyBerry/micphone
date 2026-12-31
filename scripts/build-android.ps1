@@ -43,6 +43,14 @@ if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
 New-Item -ItemType Directory -Force -Path "$workDir\compiled_res", "$workDir\gen", "$workDir\classes", "$workDir\dex", "$workDir\apk_stage\lib\arm64-v8a" | Out-Null
 
 Write-Host "[2/5] Compiling Android vector resources & manifest with aapt2..."
+$manifestXml = Get-Content "$repoRoot\android\AndroidManifest.xml" -Raw
+$verName = if ($manifestXml -match 'android:versionName="([0-9]+)\.([0-9]+)\.([0-9]+)"') {
+    $verCode = ([int]$Matches[1] * 10000) + ([int]$Matches[2] * 100) + [int]$Matches[3]
+    "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+} else {
+    $verCode = 200
+    "0.2.0"
+}
 Get-ChildItem "$repoRoot\android\res" -Recurse -File | ForEach-Object {
     & $aapt2 compile $_.FullName -o "$workDir\compiled_res"
 }
@@ -53,6 +61,8 @@ $flatFiles = (Get-ChildItem "$workDir\compiled_res\*.flat").FullName
     --java "$workDir\gen" `
     --min-sdk-version 26 `
     --target-sdk-version 34 `
+    --version-code $verCode `
+    --version-name $verName `
     $flatFiles
 
 Write-Host "[3/5] Compiling zero-dependency Java sources & DEX bytecode..."

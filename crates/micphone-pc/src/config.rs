@@ -7,12 +7,14 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::path::PathBuf;
 
+use micphone_core::design::ThemeId;
 use micphone_core::i18n::{Lang, LangPref};
 use micphone_core::protocol::DEFAULT_UDP_PORT;
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub lang: LangPref,
+    pub theme: ThemeId,
     pub port: u16,
     pub pin: u32,
     pub gain_pct: u32,
@@ -35,6 +37,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             lang: LangPref::Auto,
+            theme: ThemeId::CarbonAmber,
             port: DEFAULT_UDP_PORT,
             pin: 0,
             gain_pct: 100,
@@ -72,11 +75,12 @@ impl AppConfig {
                 };
                 match k.trim() {
                     "lang" => cfg.lang = LangPref::from_str(v),
+                    "theme" => cfg.theme = ThemeId::from_str(v),
                     "port" => cfg.port = v.trim().parse().unwrap_or(DEFAULT_UDP_PORT).max(1),
                     "pin" => cfg.pin = v.trim().parse().unwrap_or(0),
                     "gain_pct" => cfg.gain_pct = v.trim().parse().unwrap_or(100).clamp(10, 300),
                     "target_buffer_ms" => {
-                        cfg.target_buffer_ms = v.trim().parse().unwrap_or(25).clamp(10, 200)
+                        cfg.target_buffer_ms = v.trim().parse().unwrap_or(25).clamp(5, 200)
                     }
                     "noise_gate_permille" => {
                         cfg.noise_gate_permille = v.trim().parse().unwrap_or(0).min(150)
@@ -115,6 +119,7 @@ impl AppConfig {
         let peers_csv = self.saved_peers.join(",");
         let body = format!(
             "lang={}\n\
+             theme={}\n\
              port={}\n\
              pin={}\n\
              gain_pct={}\n\
@@ -131,6 +136,7 @@ impl AppConfig {
              last_phone_ip={}\n\
              saved_peers={}\n",
             self.lang.as_str(),
+            self.theme.as_str(),
             self.port,
             self.pin,
             self.gain_pct,

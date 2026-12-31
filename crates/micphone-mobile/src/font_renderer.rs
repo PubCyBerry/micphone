@@ -1,13 +1,41 @@
-//! Ultra-Fast Tokenized RGBA8888 SDF Anti-Aliased Canvas + Clipping + Cached Glyph Blitter for Android 13+.
+//! Ultra-Fast Theme-Aware RGBA8888 SDF Anti-Aliased Canvas + Vector Icon Library + Clipping for Android 13+.
 //!
 //! - Handwritten AArch64 NEON SIMD scanline fills (`fill_rgba_u32_asm`) for opaque spans
-//! - Fixed-point integer alpha blending across flat interior spans (zero `sqrt()` over >95% of pixels -> <4 ms/frame @ 1080p!)
+//! - Fixed-point integer alpha blending across flat interior spans (zero `sqrt()` over >95% of pixels -> <4 ms/frame @ 1080p)
 //! - Vertical clip region (`clip_y0..clip_y1`) for smooth scrolled cards under fixed header & navigation chrome
 
 use micphone_core::asm_dsp::fill_rgba_u32_asm;
-use micphone_core::design::{palette, Rgb};
+use micphone_core::design::{Rgb, ThemeColors};
 
 use crate::ttf::TtfFont;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MobIcon {
+    Mic,
+    MicMuted,
+    StopSquare,
+    Monitor,
+    KeypadGrid,
+    Check,
+    Plus,
+    Sliders,
+    WaveFilter,
+    Keyboard,
+    Lossless,
+    Bolt,
+    Moon,
+    VoiceDsp,
+    AutoStart,
+    RemotePc,
+    ScreenLock,
+    ThemePalette,
+    Globe,
+    PinLock,
+    Battery,
+    Wifi,
+    Usb,
+    Vpn,
+}
 
 #[inline]
 fn blend_rgba_u8(dst: u32, src: u32, a: u32) -> u32 {
@@ -151,7 +179,7 @@ impl<'a> FrameCanvas<'a> {
         self.fill_round_card_alpha(rc, fill, border, radius, 1.0);
     }
 
-    /// Corner-only SDF rounded card: zero `sqrt()` across interior spans even when semi-transparent!
+    /// Corner-only SDF rounded card: zero `sqrt()` across interior spans even when semi-transparent.
     pub fn fill_round_card_alpha(&mut self, rc: UiRect, fill: Rgb, border: Rgb, radius: f32, opacity: f32) {
         if opacity <= 0.01 {
             return;
@@ -280,7 +308,6 @@ impl<'a> FrameCanvas<'a> {
             let dy = (y as f32 + 0.5) - cy;
             let dy2 = dy * dy;
             let row = (y as usize) * (self.stride as usize);
-            // Fast horizontal chord for pure interior of large circles (like the hero mic orb!)
             if dy2 < inner_r2 {
                 let half_chord = (inner_r2 - dy2).sqrt();
                 let ix0 = ((cx - half_chord).ceil() as i32).clamp(x0, x1);
@@ -313,40 +340,100 @@ impl<'a> FrameCanvas<'a> {
         }
     }
 
+    pub fn circle_ring(&mut self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgb, opacity: f32) {
+        if opacity <= 0.01 || r <= 0.4 {
+            return;
+        }
+        let x0 = ((cx - r - stroke - 2.0).floor() as i32).clamp(0, self.width);
+        let x1 = ((cx + r + stroke + 2.0).ceil() as i32).clamp(0, self.width);
+        let y0 = ((cy - r - stroke - 2.0).floor() as i32).clamp(self.clip_y0, self.clip_y1);
+        let y1 = ((cy + r + stroke + 2.0).ceil() as i32).clamp(self.clip_y0, self.clip_y1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let c = color.rgba();
+        let half_s = stroke * 0.5;
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            let dy2 = dy * dy;
+            let row = (y as usize) * (self.stride as usize);
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let d = ((dx * dx + dy2).sqrt() - r).abs() - half_s;
+                if d < 0.8 {
+                    let idx = row + (x as usize);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, (0.5 - d).clamp(0.0, 1.0) * opacity);
+                }
+            }
+        }
+    }
+
     pub fn draw_divider(&mut self, x0: i32, x1: i32, y: i32, color: Rgb) {
         self.fill_rect(UiRect::new(x0, y, x1, y + 2), color);
     }
 
-    pub fn toggle_switch(&mut self, rc: UiRect, pos: f32, opacity: f32) {
+    pub fn toggle_switch(&mut self, rc: UiRect, pos: f32, th: &ThemeColors, opacity: f32) {
         let p = pos.clamp(0.0, 1.0);
         let h = rc.h() as f32;
-        let bg = palette::SUBTLE.lerp(palette::ACCENT, p);
-        let bd = palette::BORDER.lerp(palette::ACCENT, p);
+        let bg = th.subtle.lerp(th.accent, p);
+        let bd = th.border.lerp(th.accent, p);
         self.fill_round_card_alpha(rc, bg, bd, h * 0.5, opacity);
         let cy = (rc.y0 + rc.y1) as f32 * 0.5;
         let cx_off = rc.x0 as f32 + h * 0.5;
         let cx_on = rc.x1 as f32 - h * 0.5;
         let cx = cx_off + (cx_on - cx_off) * p;
-        self.fill_circle_alpha(cx, cy, h * 0.36, palette::KNOB, opacity);
+        let knob_c = th.knob.lerp(th.accent_on, if th.accent.r > 220 && th.accent.g > 220 { p } else { 0.0 });
+        self.fill_circle_alpha(cx, cy, h * 0.36, knob_c, opacity);
     }
 
-    pub fn slider(&mut self, rc: UiRect, frac: f32, accent: Rgb, halo_t: f32, opacity: f32) {
+    pub fn slider(&mut self, rc: UiRect, frac: f32, accent: Rgb, halo_t: f32, th: &ThemeColors, opacity: f32) {
         let f = frac.clamp(0.0, 1.0);
         let cy = (rc.y0 + rc.y1) / 2;
-        let th = (rc.h() / 5).max(8);
-        let track = UiRect::new(rc.x0, cy - th / 2, rc.x1, cy + th / 2);
-        self.fill_round_card_alpha(track, palette::WELL, palette::BORDER, (th as f32) * 0.5, opacity);
+        let th_px = (rc.h() / 5).max(8);
+        let track = UiRect::new(rc.x0, cy - th_px / 2, rc.x1, cy + th_px / 2);
+        self.fill_round_card_alpha(track, th.well, th.border, (th_px as f32) * 0.5, opacity);
         let thumb_x = rc.x0 + (((rc.w() as f32) * f) as i32);
-        if thumb_x > rc.x0 + th {
-            let filled = UiRect::new(rc.x0, cy - th / 2, thumb_x, cy + th / 2);
-            self.fill_round_card_alpha(filled, accent, accent, (th as f32) * 0.5, opacity);
+        if thumb_x > rc.x0 + th_px {
+            let filled = UiRect::new(rc.x0, cy - th_px / 2, thumb_x, cy + th_px / 2);
+            self.fill_round_card_alpha(filled, accent, accent, (th_px as f32) * 0.5, opacity);
         }
         let tr = (rc.h() as f32 * 0.33).clamp(14.0, 25.0);
         if halo_t > 0.02 {
             self.fill_circle_alpha(thumb_x as f32, cy as f32, tr + halo_t * tr * 0.75, accent, 0.24 * halo_t * opacity);
         }
-        self.fill_circle_alpha(thumb_x as f32, cy as f32, tr + halo_t * 2.5, palette::KNOB, opacity);
-        self.fill_circle_alpha(thumb_x as f32, cy as f32, tr * 0.50, accent, opacity);
+        self.fill_circle_alpha(thumb_x as f32, cy as f32, tr + halo_t * 2.5, th.knob, opacity);
+        self.circle_ring(thumb_x as f32, cy as f32, tr + halo_t * 2.5, 1.8, th.border, opacity);
+        self.fill_circle_alpha(thumb_x as f32, cy as f32, tr * 0.48, accent, opacity);
+    }
+
+    pub fn draw_mob_icon(&mut self, rc: UiRect, icon: MobIcon, color: Rgb, opacity: f32) {
+        if opacity <= 0.01 {
+            return;
+        }
+        let x0 = rc.x0.clamp(0, self.width);
+        let x1 = rc.x1.clamp(0, self.width);
+        let y0 = rc.y0.clamp(self.clip_y0, self.clip_y1);
+        let y1 = rc.y1.clamp(self.clip_y0, self.clip_y1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let inv_w = 24.0 / (rc.w().max(1) as f32);
+        let inv_h = 24.0 / (rc.h().max(1) as f32);
+        let px_u = inv_w.max(inv_h);
+        let c = color.rgba();
+        for y in y0..y1 {
+            let uy = ((y - rc.y0) as f32 + 0.5) * inv_h;
+            let row = (y as usize) * (self.stride as usize);
+            for x in x0..x1 {
+                let ux = ((x - rc.x0) as f32 + 0.5) * inv_w;
+                let d = sdf_mob_icon(icon, ux, uy);
+                if d < px_u {
+                    let cov = (0.5 - d / px_u).clamp(0.0, 1.0) * opacity;
+                    let idx = row + (x as usize);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, cov);
+                }
+            }
+        }
     }
 
     pub fn draw_beacon_mic(&mut self, rc: UiRect, fg: Rgb, opacity: f32) {
@@ -618,6 +705,164 @@ fn sdf_arc(px: f32, py: f32, cx: f32, cy: f32, rad: f32, a0_deg: f32, a1_deg: f3
         d0.min(d1)
     };
     d_center - half_w
+}
+
+fn sdf_mob_icon(icon: MobIcon, x: f32, y: f32) -> f32 {
+    match icon {
+        MobIcon::Mic => {
+            let mut d = sdf_rbox(x, y, 12.0, 9.2, 3.0, 5.2, 3.0);
+            d = d.min(sdf_arc(x, y, 12.0, 11.4, 5.6, 12.0, 168.0, 1.05));
+            d = d.min(sdf_seg(x, y, 12.0, 17.0, 12.0, 20.2) - 1.05);
+            d = d.min(sdf_seg(x, y, 8.6, 20.4, 15.4, 20.4) - 1.05);
+            d
+        }
+        MobIcon::MicMuted => {
+            let base = sdf_mob_icon(MobIcon::Mic, x, y);
+            let slash = sdf_seg(x, y, 4.6, 4.6, 19.4, 19.4) - 1.2;
+            base.min(slash)
+        }
+        MobIcon::StopSquare => sdf_rbox(x, y, 12.0, 12.0, 5.4, 5.4, 1.8),
+        MobIcon::Monitor => {
+            let scr = sdf_rbox(x, y, 12.0, 10.2, 7.6, 5.2, 1.5).abs() - 0.95;
+            let stand = sdf_seg(x, y, 12.0, 15.4, 12.0, 18.6) - 1.0;
+            let base = sdf_seg(x, y, 8.2, 19.0, 15.8, 19.0) - 1.0;
+            scr.min(stand).min(base)
+        }
+        MobIcon::KeypadGrid => {
+            let mut d = 99.0f32;
+            for r in 0..3 {
+                for c in 0..3 {
+                    let cx = 6.8 + (c as f32) * 5.2;
+                    let cy = 6.8 + (r as f32) * 5.2;
+                    let dot = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - 1.45;
+                    d = d.min(dot);
+                }
+            }
+            d
+        }
+        MobIcon::Check => {
+            sdf_seg(x, y, 5.4, 12.4, 10.2, 17.0)
+                .min(sdf_seg(x, y, 10.2, 17.0, 18.8, 7.4))
+                - 1.3
+        }
+        MobIcon::Plus => {
+            sdf_seg(x, y, 6.0, 12.0, 18.0, 12.0)
+                .min(sdf_seg(x, y, 12.0, 6.0, 12.0, 18.0))
+                - 1.25
+        }
+        MobIcon::Sliders => {
+            let mut d = sdf_seg(x, y, 4.5, 8.2, 19.5, 8.2) - 0.95;
+            d = d.min(sdf_seg(x, y, 4.5, 15.8, 19.5, 15.8) - 0.95);
+            d = d.min(((x - 14.8).powi(2) + (y - 8.2).powi(2)).sqrt() - 2.3);
+            d = d.min(((x - 9.2).powi(2) + (y - 15.8).powi(2)).sqrt() - 2.3);
+            d
+        }
+        MobIcon::WaveFilter => {
+            let mut d = sdf_rbox(x, y, 6.0, 12.0, 1.1, 3.8, 1.1);
+            d = d.min(sdf_rbox(x, y, 10.0, 12.0, 1.1, 6.8, 1.1));
+            d = d.min(sdf_rbox(x, y, 14.0, 12.0, 1.1, 5.0, 1.1));
+            d = d.min(sdf_rbox(x, y, 18.0, 12.0, 1.1, 2.8, 1.1));
+            d
+        }
+        MobIcon::Keyboard => {
+            let frame = sdf_rbox(x, y, 12.0, 12.0, 7.8, 5.2, 1.6).abs() - 0.95;
+            let k1 = sdf_rbox(x, y, 8.2, 10.2, 0.9, 0.9, 0.4);
+            let k2 = sdf_rbox(x, y, 12.0, 10.2, 0.9, 0.9, 0.4);
+            let k3 = sdf_rbox(x, y, 15.8, 10.2, 0.9, 0.9, 0.4);
+            let sp = sdf_seg(x, y, 8.6, 14.2, 15.4, 14.2) - 0.85;
+            frame.min(k1).min(k2).min(k3).min(sp)
+        }
+        MobIcon::Lossless => {
+            // Crisp faceted diamond (studio lossless emblem)
+            let mut d = sdf_seg(x, y, 12.0, 4.6, 19.2, 10.4) - 0.95;
+            d = d.min(sdf_seg(x, y, 12.0, 4.6, 4.8, 10.4) - 0.95);
+            d = d.min(sdf_seg(x, y, 4.8, 10.4, 12.0, 19.4) - 0.95);
+            d = d.min(sdf_seg(x, y, 19.2, 10.4, 12.0, 19.4) - 0.95);
+            d = d.min(sdf_seg(x, y, 5.2, 10.4, 18.8, 10.4) - 0.8);
+            d
+        }
+        MobIcon::Bolt => {
+            sdf_seg(x, y, 13.5, 4.5, 7.4, 12.6)
+                .min(sdf_seg(x, y, 7.4, 12.6, 12.2, 12.6))
+                .min(sdf_seg(x, y, 12.2, 12.6, 10.5, 19.5))
+                .min(sdf_seg(x, y, 10.5, 19.5, 16.6, 11.4))
+                .min(sdf_seg(x, y, 16.6, 11.4, 11.8, 11.4))
+                - 0.95
+        }
+        MobIcon::Moon => {
+            let outer = ((x - 12.2).powi(2) + (y - 12.0).powi(2)).sqrt() - 6.8;
+            let cutout = ((x - 15.6).powi(2) + (y - 9.4).powi(2)).sqrt() - 5.6;
+            outer.max(-cutout)
+        }
+        MobIcon::VoiceDsp => {
+            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.0).abs() - 0.95;
+            let b1 = sdf_rbox(x, y, 9.2, 12.0, 0.9, 2.4, 0.9);
+            let b2 = sdf_rbox(x, y, 12.0, 12.0, 0.9, 4.2, 0.9);
+            let b3 = sdf_rbox(x, y, 14.8, 12.0, 0.9, 2.8, 0.9);
+            ring.min(b1).min(b2).min(b3)
+        }
+        MobIcon::AutoStart => {
+            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;
+            let tri = sdf_seg(x, y, 10.2, 8.6, 15.6, 12.0)
+                .min(sdf_seg(x, y, 15.6, 12.0, 10.2, 15.4))
+                .min(sdf_seg(x, y, 10.2, 15.4, 10.2, 8.6))
+                - 0.9;
+            ring.min(tri)
+        }
+        MobIcon::RemotePc => {
+            let a1 = sdf_arc(x, y, 12.0, 12.0, 6.2, -155.0, -25.0, 1.0);
+            let h1 = sdf_seg(x, y, 17.6, 9.4, 17.8, 5.8).min(sdf_seg(x, y, 17.6, 9.4, 14.0, 9.4)) - 0.95;
+            let a2 = sdf_arc(x, y, 12.0, 12.0, 6.2, 25.0, 155.0, 1.0);
+            let h2 = sdf_seg(x, y, 6.4, 14.6, 6.2, 18.2).min(sdf_seg(x, y, 6.4, 14.6, 10.0, 14.6)) - 0.95;
+            a1.min(h1).min(a2).min(h2)
+        }
+        MobIcon::ScreenLock => {
+            let mut d = sdf_seg(x, y, 12.0, 4.5, 18.2, 7.2) - 0.95;
+            d = d.min(sdf_seg(x, y, 12.0, 4.5, 5.8, 7.2) - 0.95);
+            d = d.min(sdf_seg(x, y, 18.2, 7.2, 17.2, 13.8) - 0.95);
+            d = d.min(sdf_seg(x, y, 5.8, 7.2, 6.8, 13.8) - 0.95);
+            d = d.min(sdf_seg(x, y, 17.2, 13.8, 12.0, 19.5) - 0.95);
+            d = d.min(sdf_seg(x, y, 6.8, 13.8, 12.0, 19.5) - 0.95);
+            d
+        }
+        MobIcon::ThemePalette => {
+            let c1 = ((x - 9.4).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8;
+            let c2 = (((x - 14.6).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8).abs() - 1.05;
+            c1.min(c2)
+        }
+        MobIcon::Globe => {
+            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;
+            let h = sdf_seg(x, y, 5.2, 12.0, 18.8, 12.0) - 0.8;
+            let v = sdf_seg(x, y, 12.0, 5.2, 12.0, 18.8) - 0.8;
+            ring.min(h).min(v)
+        }
+        MobIcon::PinLock => {
+            let body = sdf_rbox(x, y, 12.0, 14.8, 5.6, 4.4, 1.4).abs() - 0.95;
+            let shackle = sdf_arc(x, y, 12.0, 10.2, 3.4, -180.0, 0.0, 0.95);
+            let dot = ((x - 12.0).powi(2) + (y - 14.8).powi(2)).sqrt() - 1.25;
+            body.min(shackle).min(dot)
+        }
+        MobIcon::Battery => {
+            let body = sdf_rbox(x, y, 11.2, 12.0, 6.6, 4.2, 1.3).abs() - 0.95;
+            let tip = sdf_rbox(x, y, 19.0, 12.0, 0.9, 1.8, 0.6);
+            let charge = sdf_rbox(x, y, 9.6, 12.0, 3.2, 1.8, 0.5);
+            body.min(tip).min(charge)
+        }
+        MobIcon::Wifi => {
+            let dot = ((x - 12.0).powi(2) + (y - 17.2).powi(2)).sqrt() - 1.45;
+            let a1 = sdf_arc(x, y, 12.0, 17.2, 4.6, -135.0, -45.0, 0.95);
+            let a2 = sdf_arc(x, y, 12.0, 17.2, 8.4, -135.0, -45.0, 0.95);
+            dot.min(a1).min(a2)
+        }
+        MobIcon::Usb => {
+            let stem = sdf_seg(x, y, 12.0, 5.5, 12.0, 18.5) - 0.95;
+            let b1 = sdf_seg(x, y, 12.0, 13.5, 8.2, 10.5) - 0.85;
+            let b2 = sdf_seg(x, y, 12.0, 13.5, 15.8, 10.5) - 0.85;
+            let dot = ((x - 12.0).powi(2) + (y - 18.2).powi(2)).sqrt() - 1.6;
+            stem.min(b1).min(b2).min(dot)
+        }
+        MobIcon::Vpn => sdf_mob_icon(MobIcon::ScreenLock, x, y),
+    }
 }
 
 fn sdf_beacon_mic(x: f32, y: f32) -> f32 {

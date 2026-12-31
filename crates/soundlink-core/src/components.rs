@@ -105,10 +105,12 @@ impl Tone {
     }
 }
 
-/// State of the audio link. Green always means audio is flowing, amber that it is muted.
+/// State of the audio link. Green means the other side answers, amber that the microphone is muted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkState {
     Idle,
+    /// Started, no answer yet.
+    Connecting,
     Live,
     /// Connected, sending nothing during silence.
     Quiet,
@@ -125,6 +127,10 @@ pub struct LinkColors {
 }
 
 impl LinkState {
+    pub fn is_linked(self) -> bool {
+        !matches!(self, LinkState::Idle | LinkState::Connecting)
+    }
+
     pub fn colors(self, th: &ThemeColors) -> LinkColors {
         match self {
             LinkState::Idle => LinkColors {
@@ -134,6 +140,7 @@ impl LinkState {
                 glow: th.accent_glow,
                 text: th.text_secondary,
             },
+            LinkState::Connecting => LinkColors { text: th.accent_text, ..LinkState::Idle.colors(th) },
             LinkState::Live | LinkState::Quiet => {
                 LinkColors { fill: th.live, on: th.live_on, soft: th.live_soft, glow: th.live_glow, text: th.live_text }
             }
@@ -147,6 +154,7 @@ impl LinkState {
     pub fn chip(self, th: &ThemeColors) -> Look {
         match self {
             LinkState::Idle => Look { fill: th.subtle, border: th.border, ink: th.text_tertiary },
+            LinkState::Connecting => Look { fill: th.accent_soft, border: th.accent_border, ink: th.accent },
             LinkState::Live | LinkState::Quiet => Look { fill: th.live_soft, border: th.live_border, ink: th.live },
             LinkState::Muted => Look { fill: th.warn_soft, border: th.warn_border, ink: th.warn },
         }

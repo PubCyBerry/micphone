@@ -946,11 +946,11 @@ impl Field {
     fn input_type(self) -> i32 {
         const TEXT: i32 = 1;
         const NUMBER: i32 = 2;
-        const PHONE: i32 = 3;
+        const DECIMAL: i32 = 0x2000;
         match self {
             Field::Name => TEXT,
             Field::Pin => NUMBER,
-            Field::Address => PHONE,
+            Field::Address => NUMBER | DECIMAL,
         }
     }
 
@@ -966,7 +966,11 @@ impl Field {
                 raw.chars().filter(|c| is_device_name_char(*c)).take_while(fits).collect()
             }
             Field::Pin => raw.chars().filter(char::is_ascii_digit).take(8).collect(),
-            Field::Address => raw.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ':')).take(21).collect(),
+            // Number keyboards have a comma but no colon, which separates the port.
+            Field::Address => {
+                let colons = raw.chars().map(|c| if c == ',' { ':' } else { c });
+                colons.filter(|c| c.is_ascii_digit() || matches!(c, '.' | ':')).take(21).collect()
+            }
         }
     }
 }
@@ -1437,11 +1441,12 @@ fn parse_ip_port(raw: &str) -> Option<(Ipv4Addr, u16)> {
 }
 
 fn link_state() -> LinkState {
-    let (_, quiet, ..) = read_telemetry_internal();
-    match (SHARED.running.load(Ordering::Relaxed), SHARED.muted.load(Ordering::Relaxed)) {
-        (false, _) => LinkState::Idle,
-        (true, true) => LinkState::Muted,
-        (true, false) if quiet => LinkState::Quiet,
+    let (answered, quiet, ..) = read_telemetry_internal();
+    match () {
+        _ if !SHARED.running.load(Ordering::Relaxed) => LinkState::Idle,
+        _ if SHARED.muted.load(Ordering::Relaxed) => LinkState::Muted,
+        _ if !answered => LinkState::Connecting,
+        _ if quiet => LinkState::Quiet,
         _ => LinkState::Live,
     }
 }
@@ -2219,6 +2224,7 @@ impl Painter<'_, '_> {
         let look = from.chip(&th).lerp(to.chip(&th), t);
         let name = |s: LinkState| match s {
             LinkState::Idle => tr.mob_standby,
+            LinkState::Connecting => tr.mob_connecting,
             LinkState::Live => tr.mob_live,
             LinkState::Quiet => tr.mob_quiet,
             LinkState::Muted => tr.mob_muted,
@@ -2303,7 +2309,7 @@ impl Painter<'_, '_> {
 
         // "N connected" belongs to the microphone state, so it comes and goes with it.
         let active = self.ui.active_pcs.len();
-        let (count, opacity) = self.ui.anim.stage.content(|s| if s == LinkState::Idle { 0 } else { active });
+        let (count, opacity) = self.ui.anim.stage.content(|s| if s.is_linked() { active } else { 0 });
         if count > 0 {
             let rc = self.rc(COL_R - 64, list + 15, COL_R, list + 37);
             self.group(rc, th.surface, opacity, |p| {
@@ -2401,6 +2407,7 @@ impl Painter<'_, '_> {
         let (status, opacity) = stage.content(|s| match s {
             LinkState::Idle => tr.mob_tap_start.to_string(),
             LinkState::Muted => tr.mob_mic_muted.to_string(),
+            LinkState::Connecting => link.clone(),
             _ if rtt_tenths > 0 => format!("{link} | {:.1} ms", rtt_tenths as f32 / 10.0),
             _ => link.clone(),
         });
@@ -2440,7 +2447,7 @@ impl Painter<'_, '_> {
         let act = TouchAction::TogglePcTarget(pc.ip, pc.port);
         let press = self.ui.anim.press.get(act);
         let stage = self.ui.anim.stage;
-        let chosen = |idle: Rgb, live: Rgb| stage.blend(|s| if s == LinkState::Idle { idle } else { live });
+        let chosen = |idle: Rgb, live: Rgb| stage.blend(|s| if s.is_linked() { live } else { idle });
         let rc = self.rc(COL_L, y, COL_R, y + 52);
         self.fill(rc, th.well.lerp(th.subtle, press), th.border.lerp(chosen(th.accent_border, th.live_border), on), radius::SM);
         self.zone(rc, act);

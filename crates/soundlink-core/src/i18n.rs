@@ -128,6 +128,7 @@ pub struct Strings {
 
     // Mobile Connect tab
     pub mob_standby: &'static str,
+    pub mob_connecting: &'static str,
     pub mob_live: &'static str,
     pub mob_quiet: &'static str,
     pub mob_muted: &'static str,
@@ -250,6 +251,7 @@ pub const EN: Strings = Strings {
     toast_invited: "Connection invite sent",
 
     mob_standby: "Standby",
+    mob_connecting: "Connecting",
     mob_live: "Live",
     mob_quiet: "Quiet",
     mob_muted: "Muted",
@@ -370,6 +372,7 @@ pub const KO: Strings = Strings {
     toast_invited: "연결 요청을 보냈습니다",
 
     mob_standby: "대기",
+    mob_connecting: "연결 중",
     mob_live: "연결됨",
     mob_quiet: "절전",
     mob_muted: "음소거",

@@ -12,8 +12,9 @@ use core::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 
 use soundlink_core::denoise::{DenoiseLevel, SpeechEnhancer};
+use soundlink_core::latency::smooth;
 
-use crate::net::{monotonic_ms, reset_all_source_rings, SAMPLE_RATE, SOURCES, STATE};
+use crate::net::{monotonic_ms, monotonic_us_u32, reset_all_source_rings, SAMPLE_RATE, SOURCES, STATE};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -202,7 +203,7 @@ struct IAudioClientVtbl {
     GetCurrentPadding: unsafe extern "system" fn(*mut IAudioClient, *mut u32) -> i32,
     IsFormatSupported: *const c_void,
     GetMixFormat: unsafe extern "system" fn(*mut IAudioClient, *mut *mut WAVEFORMATEX) -> i32,
-    GetDevicePeriod: *const c_void,
+    GetDevicePeriod: unsafe extern "system" fn(*mut IAudioClient, *mut i64, *mut i64) -> i32,
     Start: unsafe extern "system" fn(*mut IAudioClient) -> i32,
     Stop: unsafe extern "system" fn(*mut IAudioClient) -> i32,
     Reset: unsafe extern "system" fn(*mut IAudioClient) -> i32,
@@ -652,6 +653,22 @@ pub fn probe_virtual_loopback(render_id: &str, capture_id: &str) -> Result<f32, 
     }
 }
 
+/// Updates the measured delay of every phone that is heard, right before the next frames are written.
+/// `frames` is how many are played before those.
+///
+/// It ends where Windows hands the sound to the device. What drivers report beyond that is not reliable: a
+/// virtual device was measured at the same delay while its `IAudioClock` said 2 ms one time and 42 ms another.
+fn measure_delays(frames: usize) {
+    let heard_at = monotonic_us_u32().wrapping_add((frames * 1000 / 48) as u32);
+    for slot in &SOURCES {
+        let Some(captured) = slot.ring.next_captured_us().filter(|_| slot.ring.buffered_samples() > 0) else { continue };
+        let delay = heard_at.wrapping_sub(captured);
+        if delay < 5_000_000 {
+            slot.delay_us.store(smooth(slot.delay_us.load(Ordering::Relaxed), delay), Ordering::Relaxed);
+        }
+    }
+}
+
 /// Runs the real-time event-driven WASAPI output loop on an MMCSS "Pro Audio" thread.
 /// Automatically switches devices cleanly whenever `STATE.device_switch_seq` increments.
 pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
@@ -721,6 +738,7 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             // 1. Try Windows 10+ IAudioClient3::InitializeSharedAudioStream at minimum driver period first
             //    when native device mix format is 48 kHz 2-channel 32-bit float!
             let mut initialized_via_ac3 = false;
+            let mut low_latency_period = 0;
             if use_event && STATE.use_iaudioclient3.load(Ordering::Relaxed) {
                 let mut ac3_void: *mut c_void = null_mut();
                 if ((*(*audio_client).lpVtbl).QueryInterface)(
@@ -762,6 +780,7 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                                 ) >= 0
                                 {
                                     initialized_via_ac3 = true;
+                                    low_latency_period = min_p;
                                 }
                             }
                         }
@@ -836,6 +855,12 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             }
             let render_client = render_void as *mut IAudioRenderClient;
 
+            // Frames that Windows takes at a time.
+            let mut period = 0i64;
+            let _ = ((*(*audio_client).lpVtbl).GetDevicePeriod)(audio_client, &mut period, null_mut());
+            let period = if low_latency_period > 0 { low_latency_period } else { (period * 48 / 10_000) as u32 };
+            let mut next_measure_ms = 0;
+
             reset_all_source_rings();
             enhancer.reset();
             let _ = ((*(*audio_client).lpVtbl).Start)(audio_client);
@@ -867,7 +892,12 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                 }
 
                 let master_muted = STATE.master_muted.load(Ordering::Relaxed);
+                let dn_lvl = DenoiseLevel::from_u8(STATE.denoise_level.load(Ordering::Relaxed));
                 let now = monotonic_ms();
+                if now >= next_measure_ms {
+                    next_measure_ms = now + 100;
+                    measure_delays((padding + period) as usize + SpeechEnhancer::delay(dn_lvl));
+                }
                 let mut active_mixed = 0usize;
                 mix_f32[..avail].fill(0.0);
 
@@ -905,7 +935,6 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                     STATE.last_peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
                 } else {
                     // Apply real-time RNNoise-style perceptual ambient denoiser & keyboard click suppressor
-                    let dn_lvl = DenoiseLevel::from_u8(STATE.denoise_level.load(Ordering::Relaxed));
                     let kb_sup = STATE.keyboard_suppress.load(Ordering::Relaxed);
                     if dn_lvl != DenoiseLevel::Off || kb_sup {
                         enhancer.process_in_place(&mut mix_f32[..avail], dn_lvl, kb_sup);

@@ -114,7 +114,8 @@ pub(crate) struct MobileShared {
     pub gain_q12: AtomicI32,      // 4096 = 100%
     pub gate_peak: AtomicU32,     // 0..8000 in i16 amplitude units
     pub peak_permille: AtomicU32, // 0..1000
-    pub rtt_tenths_ms: AtomicU32, // 0.1 ms units
+    /// Delay up to the output of the PC in 0.1 ms, measured there. 0 while it is unknown.
+    pub delay_tenths_ms: AtomicU32,
     pub tx_packets: AtomicU32,
     pub last_pong_ms: AtomicU64,
 }
@@ -136,7 +137,7 @@ pub(crate) static SHARED: MobileShared = MobileShared {
     gain_q12: AtomicI32::new(4096),
     gate_peak: AtomicU32::new(180),
     peak_permille: AtomicU32::new(0),
-    rtt_tenths_ms: AtomicU32::new(0),
+    delay_tenths_ms: AtomicU32::new(0),
     tx_packets: AtomicU32::new(0),
     last_pong_ms: AtomicU64::new(0),
 };
@@ -203,6 +204,8 @@ pub struct RealtimeCaptureProcessor {
     seq: u32,
     hangover_frames: u32,
     last_heartbeat_ms: u64,
+    /// When the next sample of the input was captured.
+    captured_us: u32,
 }
 
 impl RealtimeCaptureProcessor {
@@ -232,6 +235,7 @@ impl RealtimeCaptureProcessor {
             seq: 1,
             hangover_frames: 15,
             last_heartbeat_ms: 0,
+            captured_us: 0,
         }
     }
 
@@ -252,8 +256,14 @@ impl RealtimeCaptureProcessor {
         len > 0 && link::send_to_all(&self.socket, &self.tx_buf[..len], &mut self.sealed_buf)
     }
 
+    fn duration_us(&self, samples: usize) -> u32 {
+        (samples as u64 * 1_000_000 / self.sample_rate as u64) as u32
+    }
+
+    /// Takes samples of which the first one was captured at `captured_us`.
     #[inline]
-    pub fn on_audio_samples(&mut self, mut input: &[i16]) {
+    pub fn on_audio_samples(&mut self, mut input: &[i16], captured_us: u32) {
+        self.captured_us = captured_us;
         if !SHARED.running.load(Ordering::Relaxed) {
             return;
         }
@@ -286,6 +296,7 @@ impl RealtimeCaptureProcessor {
             self.accum_buf[self.accum_len..self.accum_len + take]
                 .copy_from_slice(&input[..take]);
             self.accum_len += take;
+            self.captured_us = self.captured_us.wrapping_add(self.duration_us(take));
             input = &input[take..];
 
             if self.accum_len == self.frame_samples {
@@ -352,7 +363,8 @@ impl RealtimeCaptureProcessor {
         }
 
         SHARED.dtx_active.store(false, Ordering::Relaxed);
-        let ts = now_us_u32();
+        // When the first sample was captured. The noise suppression gives out what it got a little earlier.
+        let ts = self.captured_us.wrapping_sub(self.duration_us(n + SpeechEnhancer::delay(denoise)));
         let uncompressed = SHARED.uncompressed_live.load(Ordering::Relaxed);
 
         if uncompressed {
@@ -367,7 +379,7 @@ impl RealtimeCaptureProcessor {
                     0,
                     self.sample_rate,
                     seq,
-                    ts,
+                    ts.wrapping_add(self.duration_us(offset)),
                     &self.accum_buf[offset..offset + chunk_len],
                     &mut self.tx_buf,
                 );
@@ -491,7 +503,7 @@ pub(crate) fn model_name() -> String {
 
 #[cfg(target_os = "android")]
 unsafe extern "C" fn aaudio_data_callback(
-    _stream: *mut aaudio::AAudioStream,
+    stream: *mut aaudio::AAudioStream,
     user_data: *mut c_void,
     audio_data: *mut c_void,
     num_frames: i32,
@@ -502,9 +514,25 @@ unsafe extern "C" fn aaudio_data_callback(
     if num_frames > 0 {
         let proc_ref = &mut *(user_data as *mut RealtimeCaptureProcessor);
         let samples = core::slice::from_raw_parts(audio_data as *const i16, num_frames as usize);
-        proc_ref.on_audio_samples(samples);
+        let captured_us = captured_us(stream, samples.len(), proc_ref.sample_rate);
+        proc_ref.on_audio_samples(samples, captured_us);
     }
     aaudio::AAUDIO_CALLBACK_RESULT_CONTINUE
+}
+
+/// When the first of the `count` samples that were just read was captured.
+#[cfg(target_os = "android")]
+unsafe fn captured_us(stream: *mut aaudio::AAudioStream, count: usize, sample_rate: u32) -> u32 {
+    let (now_ns, now) = (aaudio::monotonic_ns(), now_us_u32());
+    let (mut frame, mut frame_ns) = (0, 0);
+    let known = aaudio::AAudioStream_getTimestamp(stream, aaudio::CLOCK_MONOTONIC, &mut frame, &mut frame_ns);
+    let first = aaudio::AAudioStream_getFramesRead(stream) - count as i64;
+    let age_us = if known == aaudio::AAUDIO_OK {
+        (now_ns - frame_ns) / 1000 - (first - frame) * 1_000_000 / sample_rate as i64
+    } else {
+        count as i64 * 1_000_000 / sample_rate as i64
+    };
+    now.wrapping_sub(age_us as u32)
 }
 
 #[cfg(target_os = "android")]
@@ -541,8 +569,7 @@ fn spawn_link_threads(sock: UdpSocket) {
             if !SHARED.running.load(Ordering::Relaxed) {
                 return;
             }
-            let rtt = SHARED.rtt_tenths_ms.load(Ordering::Relaxed).min(65535) as u16;
-            link::tick(&sock, (tick % TICKS_PER_PING == 0).then_some(rtt));
+            link::tick(&sock, tick % TICKS_PER_PING == 0);
 
             let last_pong = SHARED.last_pong_ms.load(Ordering::Relaxed);
             if (last_pong == 0 || now_ms().saturating_sub(last_pong) > 6000) && SHARED.server_alive.swap(false, Ordering::Relaxed) {
@@ -579,10 +606,7 @@ fn spawn_link_threads(sock: UdpSocket) {
             match hdr.pkt_type {
                 PacketType::Pong => {
                     SHARED.last_pong_ms.store(now_ms(), Ordering::Relaxed);
-                    let rtt_us = now_us_u32().wrapping_sub(hdr.timestamp_us);
-                    if rtt_us < 5_000_000 {
-                        SHARED.rtt_tenths_ms.store(rtt_us / 100, Ordering::Relaxed);
-                    }
+                    SHARED.delay_tenths_ms.store(hdr.sample_count as u32, Ordering::Relaxed);
                     if !SHARED.server_alive.swap(true, Ordering::Relaxed) {
                         wake_ui();
                     }
@@ -647,7 +671,7 @@ pub fn start_engine_multi(targets: &[Target], cfg: StreamConfig) -> Result<(), i
     let _ = sock.set_nonblocking(true);
 
     SHARED.tx_packets.store(0, Ordering::Relaxed);
-    SHARED.rtt_tenths_ms.store(0, Ordering::Relaxed);
+    SHARED.delay_tenths_ms.store(0, Ordering::Relaxed);
     SHARED.last_pong_ms.store(0, Ordering::Relaxed);
     SHARED.server_alive.store(false, Ordering::Relaxed);
     SHARED.dtx_active.store(false, Ordering::Relaxed);
@@ -794,7 +818,7 @@ pub(crate) fn read_telemetry_internal() -> (bool, bool, bool, bool, u32, u32, u3
         SHARED.dtx_active.load(Ordering::Relaxed),
         SHARED.remote_stop_req.load(Ordering::Relaxed),
         SHARED.stream_restart_req.load(Ordering::Relaxed),
-        SHARED.rtt_tenths_ms.load(Ordering::Relaxed),
+        SHARED.delay_tenths_ms.load(Ordering::Relaxed),
         SHARED.peak_permille.load(Ordering::Relaxed),
         SHARED.tx_packets.load(Ordering::Relaxed),
     )
@@ -922,13 +946,13 @@ mod tests {
 
         let silent = [10i16; 480];
         for _ in 0..10 {
-            proc.on_audio_samples(&silent);
+            proc.on_audio_samples(&silent, 0);
         }
         assert_eq!(SHARED.tx_packets.load(Ordering::Relaxed), 0);
         assert!(SHARED.dtx_active.load(Ordering::Relaxed));
 
         let voice = [4500i16; 480];
-        proc.on_audio_samples(&voice);
+        proc.on_audio_samples(&voice, 0);
         assert_eq!(SHARED.tx_packets.load(Ordering::Relaxed), 1);
         assert!(!SHARED.dtx_active.load(Ordering::Relaxed));
     }
@@ -956,16 +980,19 @@ mod tests {
         };
         let mut proc = RealtimeCaptureProcessor::new(tx, cfg, 48_000);
         let voice = [3200i16; 480];
-        proc.on_audio_samples(&voice);
+        proc.on_audio_samples(&voice[..240], 100_000);
+        proc.on_audio_samples(&voice[240..], 105_000);
 
+        // The time of the first sample, and 512 samples less for the noise suppression.
         for pc in &mut pcs {
             let header = pc.recv().expect("both PCs must receive PCM16");
             assert_eq!((header.pkt_type, header.sample_count), (PacketType::AudioPcm16, 480));
+            assert_eq!(header.timestamp_us, 100_000 - 10_666);
         }
 
         // Live toggle from Uncompressed PCM16 -> Compressed ADPCM4 without restarting stream
         set_uncompressed_internal(false);
-        proc.on_audio_samples(&voice);
+        proc.on_audio_samples(&voice, 0);
         for pc in &mut pcs {
             assert_eq!(pc.recv().expect("both PCs must receive ADPCM4").pkt_type, PacketType::AudioAdpcm4);
         }

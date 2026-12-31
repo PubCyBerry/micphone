@@ -117,6 +117,12 @@ impl SpeechEnhancer {
         }
     }
 
+    /// How much later than its input the output of `process_in_place` is, in samples.
+    pub fn delay(denoise: DenoiseLevel) -> usize {
+        // A block waits until the next one is complete and is played while the one after it arrives.
+        if denoise == DenoiseLevel::Off { 0 } else { 2 * HOP_SIZE }
+    }
+
     pub fn reset(&mut self) {
         self.hp_z1 = 0.0;
         self.hp_z2 = 0.0;

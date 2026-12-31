@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use soundlink_core::crypto::{same, Key, TAG_SIZE};
+use soundlink_core::latency::ClockSync;
 use soundlink_core::protocol::{
     build_packet, PacketHeader, PacketType, PairAnswer, DISCOVERY_UDP_PORT, FLAG_PAIRING, MAX_UDP_PACKET_SIZE,
 };
-use soundlink_core::secure::{commitment, pairing_code, Greeting, Identity, Session, COMMITMENT_SIZE};
+use soundlink_core::secure::{commitment, pairing_code, payload, Greeting, Identity, Session, COMMITMENT_SIZE};
 
 use crate::{clean_device_name, local_name, now_ms, now_us_u32, wake_ui, MAX_PC_TARGETS, SHARED};
 
@@ -159,6 +160,7 @@ struct Link {
     /// The PC has answered in this session.
     confirmed: bool,
     heard_ms: u64,
+    clock: ClockSync,
 }
 
 impl Link {
@@ -172,6 +174,7 @@ impl Link {
             refusal: [0; TAG_SIZE],
             confirmed: false,
             heard_ms: 0,
+            clock: ClockSync::new(),
         }
     }
 
@@ -221,12 +224,30 @@ impl Link {
         let mut session = greeted.session;
         let confirm = sealed(&mut session, PacketType::Confirm, 0, &[]);
         (self.session, self.greeting, self.confirmed, self.sent_ms) = (Some(session), None, false, now);
+        self.clock = ClockSync::new();
         Some(Ok((name, (self.address()?, confirm))))
+    }
+
+    /// The next ping. The PC needs the difference between the clocks to measure the delay, so the first ones
+    /// follow each other quickly.
+    fn ping(&mut self, regular: bool) -> Option<Out> {
+        const QUICK_PINGS: usize = 5;
+        if !self.confirmed || !(regular || self.clock.count() < QUICK_PINGS) {
+            return None;
+        }
+        let difference = self.clock.difference().map(u32::to_le_bytes);
+        let to = self.address()?;
+        Some((to, sealed(self.session.as_mut()?, PacketType::Ping, 0, difference.as_ref().map_or(&[], |d| d))))
     }
 
     fn open(&mut self, packet: &mut [u8], now: u64) -> Option<PacketHeader> {
         let header = self.session.as_mut()?.open(packet)?;
         (self.confirmed, self.heard_ms) = (true, now);
+        if header.pkt_type == PacketType::Pong {
+            if let Ok(clock) = payload(packet).try_into() {
+                self.clock.add(header.timestamp_us, u32::from_le_bytes(clock), now_us_u32());
+            }
+        }
         Some(header)
     }
 }
@@ -300,15 +321,13 @@ pub fn send_bye(sock: &UdpSocket, ip: Option<Ipv4Addr>) {
     }
 }
 
-/// Sends what the links need, and a ping with the last round trip time when `ping` is set.
-pub fn tick(sock: &UdpSocket, ping: Option<u16>) {
+/// Sends what the links need, and a ping when `ping` is set.
+pub fn tick(sock: &UdpSocket, ping: bool) {
     let (name, now) = (local_name(), now_ms());
     for link in &LINKS {
         let mut link = lock(link);
         let mut due: Vec<Out> = link.tick(me(), &name, now).into_iter().collect();
-        if let (Some(rtt), true, Some(to)) = (ping, link.confirmed, link.address()) {
-            due.extend(link.session.as_mut().map(|s| (to, sealed(s, PacketType::Ping, rtt, &[]))));
-        }
+        due.extend(link.ping(ping));
         drop(link);
         for (to, packet) in due {
             let _ = sock.send_to(&packet, to);
@@ -670,7 +689,7 @@ pub mod tests {
     pub fn connect(sock: &UdpSocket, pcs: &mut [Pc]) {
         set_targets(&[]);
         set_targets(&pcs.iter().map(Pc::target).collect::<Vec<_>>());
-        tick(sock, None);
+        tick(sock, false);
         for pc in pcs {
             let mut buf = [0; 256];
             let (len, _) = pc.sock.recv_from(&mut buf).unwrap();

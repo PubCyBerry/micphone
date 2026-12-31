@@ -6,11 +6,12 @@
 //! - Single-frame PLC (Packet Loss Concealment) & smooth underrun fade-out
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Capacity must be a power of two (32768 samples @ 48kHz = ~682 ms ceiling, 64 KB static footprint).
 pub const RING_CAPACITY: usize = 32768;
 const RING_MASK: usize = RING_CAPACITY - 1;
+const NOT_CAPTURED: u64 = u64::MAX;
 
 #[repr(align(64))]
 struct CacheAlignedAtomicUsize(AtomicUsize);
@@ -31,6 +32,8 @@ pub struct LockFreeJitterBuffer {
     pub overruns: AtomicU32,
     last_seq: AtomicU32,
     has_seq: AtomicBool,
+    /// Write position after the last frame that came with a time, and in the upper half that time.
+    captured: AtomicU64,
 
     cells: [UnsafeCell<i16>; RING_CAPACITY],
 }
@@ -63,6 +66,7 @@ impl LockFreeJitterBuffer {
             overruns: AtomicU32::new(0),
             last_seq: AtomicU32::new(0),
             has_seq: AtomicBool::new(false),
+            captured: AtomicU64::new(NOT_CAPTURED),
             cells: [ZERO_CELL; RING_CAPACITY],
         }
     }
@@ -109,10 +113,22 @@ impl LockFreeJitterBuffer {
         self.primed.store(false, Ordering::Release);
         self.has_seq.store(false, Ordering::Relaxed);
         self.dtx_silent.store(false, Ordering::Relaxed);
+        self.captured.store(NOT_CAPTURED, Ordering::Relaxed);
     }
 
-    /// Producer (network thread): pushes decoded mono `i16` samples into the ring.
-    pub fn push_frame(&self, samples: &[i16], seq: u32) {
+    /// When the next sample to be popped was captured, in microseconds.
+    pub fn next_captured_us(&self) -> Option<u32> {
+        let mark = self.captured.load(Ordering::Acquire);
+        if mark == NOT_CAPTURED {
+            return None;
+        }
+        let behind = (mark as u32).wrapping_sub(self.read_pos.0.load(Ordering::Relaxed) as u32) as i32;
+        Some(((mark >> 32) as u32).wrapping_sub((behind as i64 * 1000 / 48) as u32))
+    }
+
+    /// Producer (network thread): pushes decoded mono 48 kHz `i16` samples into the ring. `captured_us` is
+    /// when the first one was captured.
+    pub fn push_frame(&self, samples: &[i16], seq: u32, captured_us: Option<u32>) {
         if samples.is_empty() {
             return;
         }
@@ -160,6 +176,10 @@ impl LockFreeJitterBuffer {
         }
 
         self.write_pos.0.store(w, Ordering::Release);
+        if let Some(start) = captured_us {
+            let end = start.wrapping_add((samples.len() * 1000 / 48) as u32);
+            self.captured.store((end as u64) << 32 | w as u32 as u64, Ordering::Release);
+        }
     }
 
     /// Consumer (real-time audio thread): pops `out.len()` mono `i16` samples without blocking.
@@ -245,12 +265,12 @@ mod tests {
         let mut out = [0i16; 240];
 
         // 240 < 400 target -> holds silent until primed
-        RING.push_frame(&frame, 1);
+        RING.push_frame(&frame, 1, None);
         assert_eq!(RING.pop_into(&mut out), 0);
         assert!(out.iter().all(|&x| x == 0));
 
         // 480 >= 400 -> primed!
-        RING.push_frame(&frame, 2);
+        RING.push_frame(&frame, 2, None);
         assert_eq!(RING.pop_into(&mut out), 240);
         assert!(out.iter().all(|&x| x == 1000));
         assert_eq!(RING.pop_into(&mut out), 240);
@@ -261,7 +281,26 @@ mod tests {
         assert_eq!(RING.underruns.load(Ordering::Relaxed), 0);
 
         // Resume active speech -> packet gap tracked
-        RING.push_frame(&frame, 5); // missed 3, 4
+        RING.push_frame(&frame, 5, None); // missed 3, 4
         assert_eq!(RING.packets_lost.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn samples_know_when_they_were_captured() {
+        static RING: LockFreeJitterBuffer = LockFreeJitterBuffer::new(240);
+        let (frame, mut out) = ([1000i16; 480], [0i16; 240]);
+        assert_eq!(RING.next_captured_us(), None);
+        let start = u32::MAX - 5000;
+        RING.push_frame(&frame, 1, Some(start));
+        assert_eq!(RING.next_captured_us(), Some(start));
+        RING.pop_into(&mut out);
+        assert_eq!(RING.next_captured_us(), Some(start.wrapping_add(5000)));
+        // A frame without a time does not move the known one, and after a gap the new time counts.
+        RING.push_frame(&frame, 2, None);
+        assert_eq!(RING.next_captured_us(), Some(start.wrapping_add(5000)));
+        RING.push_frame(&frame, 9, Some(1_000_000));
+        assert_eq!(RING.next_captured_us(), Some(1_000_000 - 15_000));
+        RING.reset_counters_and_stream();
+        assert_eq!(RING.next_captured_us(), None);
     }
 }

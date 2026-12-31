@@ -17,6 +17,7 @@ pub mod denoise;
 pub mod design;
 pub mod i18n;
 pub mod icons;
+pub mod latency;
 pub mod motion;
 pub mod protocol;
 pub mod ringbuf;

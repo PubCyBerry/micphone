@@ -1523,12 +1523,12 @@ impl Painter<'_, '_> {
             [(ip, _)] => self.ui.pc_name(*ip).unwrap_or_else(|| ip.to_string()),
             many => format!("{} {}", many.len(), tr.mob_targets_active),
         };
-        let (_, _, _, _, rtt_tenths, ..) = read_telemetry_internal();
+        let (_, _, _, _, delay_tenths, ..) = read_telemetry_internal();
         let (status, opacity) = stage.content(|s| match s {
             LinkState::Idle => tr.mob_tap_start.to_string(),
             LinkState::Muted => tr.mob_mic_muted.to_string(),
             LinkState::Connecting => link.clone(),
-            _ if rtt_tenths > 0 => format!("{link} | {:.1} ms", rtt_tenths as f32 / 10.0),
+            _ if delay_tenths > 0 => format!("{link} | {} {} ms", tr.delay, delay_tenths.div_ceil(10)),
             _ => link.clone(),
         });
         let rc = self.rc(COL_L, 132, COL_R, 154);

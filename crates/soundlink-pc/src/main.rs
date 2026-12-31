@@ -470,8 +470,8 @@ fn main() {
                 let dropped = total_dropped_packets();
                 for s in &active {
                     println!(
-                        "[LIVE] {} ({}:{}, {}) | {} Hz | rtt={:.1}ms | dropped={dropped}",
-                        s.name, s.ip, s.port, s.transport, s.sample_rate, s.rtt_ms
+                        "[LIVE] {} ({}:{}, {}) | {} Hz | delay={} ms | dropped={dropped}",
+                        s.name, s.ip, s.port, s.transport, s.sample_rate, s.delay_us.div_ceil(1000)
                     );
                 }
             }

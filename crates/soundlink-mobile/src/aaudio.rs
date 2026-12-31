@@ -97,4 +97,28 @@ extern "C" {
     pub fn AAudioStream_requestStop(stream: *mut AAudioStream) -> aaudio_result_t;
     pub fn AAudioStream_close(stream: *mut AAudioStream) -> aaudio_result_t;
     pub fn AAudioStream_getSampleRate(stream: *mut AAudioStream) -> i32;
+    pub fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
+    pub fn AAudioStream_getTimestamp(
+        stream: *mut AAudioStream,
+        clock: i32,
+        frame: *mut i64,
+        time_ns: *mut i64,
+    ) -> aaudio_result_t;
+}
+
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+/// The clock of the time stamps of a stream.
+pub fn monotonic_ns() -> i64 {
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    }
+    let mut now = Timespec { seconds: 0, nanoseconds: 0 };
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut now) };
+    now.seconds * 1_000_000_000 + now.nanoseconds
 }

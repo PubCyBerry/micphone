@@ -20,7 +20,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use soundlink_core::components::{self, LinkState, Look, Tone};
+use soundlink_core::components::{self, LinkState, Look, Tone, Topic};
 use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 use soundlink_core::icons::{transport_icon, Icon};
@@ -1322,7 +1322,20 @@ enum TouchAction {
     SetTheme(ThemeMode),
     SetLangPref(LangPref),
     RequestBatteryUnrestricted,
+    ToggleHelp(HelpCard),
 }
+
+/// Cards that explain their options.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelpCard {
+    Quality,
+    Processing,
+    Input,
+    General,
+    Security,
+}
+
+const HELP_CARDS: usize = 5;
 
 struct MobileMotion {
     last_tick: Instant,
@@ -1354,6 +1367,7 @@ struct MobileMotion {
     sw_autoaccept: Spring,
     sw_wakelock: Spring,
     sw_battery: Spring,
+    help: [Spring; HELP_CARDS],
 }
 
 #[derive(Clone)]
@@ -1742,6 +1756,7 @@ impl AppUiModel {
             sw_autoaccept: switch(auto_accept_pc),
             sw_wakelock: switch(use_wakelock),
             sw_battery: switch(false),
+            help: [Spring::nav(0.0); HELP_CARDS],
         };
 
         let font = Some(TtfFont::from_external(rasterize_android_skia_glyph));
@@ -1870,6 +1885,9 @@ impl AppUiModel {
         ] {
             moving |= spring.step(dt);
         }
+        for help in &mut a.help {
+            moving |= help.step(dt);
+        }
 
         // Smooth inertial scroll momentum decay
         if !self.touch_scrolling && self.scroll_vel.abs() > 8.0 {
@@ -1914,6 +1932,8 @@ const COL_2: i32 = COL_L + 30;
 const ROW_H: i32 = 48;
 const SEG_W: i32 = 174;
 const SLIDER_KNOB_R: i32 = 9;
+/// Line height of the descriptions below the rows.
+const HELP_LINE: i32 = 17;
 /// Rows of the computer list. The last one takes an address, the others are computers.
 const PC_H: i32 = 52;
 const PC_PITCH: i32 = PC_H + space::CONTROL_GAP;
@@ -2017,6 +2037,48 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// Card with a help button after its title. The button unfolds the description of every topic below
+    /// its row. Returns how far they are unfolded.
+    fn help_card(&mut self, y0: i32, y1: i32, title: &str, card: HelpCard, topics: &[Topic]) -> f32 {
+        let t = self.ui.anim.help[card as usize].value.clamp(0.0, 1.0);
+        let extra = topics.iter().map(|topic| self.about_height(topic, t)).sum();
+        self.card(y0, y1, extra, title);
+        let act = TouchAction::ToggleHelp(card);
+        let x = self.text_width(title, FS_H2, true) + self.dp(2);
+        let rc = self.rc(COL_L, y0 + 12, COL_L + 28, y0 + 40).offset(x, 0);
+        let color = self.th.text_tertiary.lerp(self.th.text_primary, self.ui.anim.press.get(act)).lerp(self.th.accent, t);
+        self.icon(rc, icon_size::BUTTON, Icon::Help, color);
+        let reach = self.dp(8);
+        self.zone(UiRect::new(rc.x0 - reach, rc.y0 - reach, rc.x1 + reach, rc.y1 + self.dp(4)), act);
+        t
+    }
+
+    fn about_height(&self, topic: &Topic, t: f32) -> i32 {
+        let lines = topic.about.lines().count() as i32;
+        if lines == 0 { 0 } else { (self.dp(lines * HELP_LINE + 6) as f32 * t).round() as i32 }
+    }
+
+    /// Unfolds the description of the row that ends at `y` and moves everything after it down.
+    fn about(&mut self, y: i32, topic: &Topic, t: f32) {
+        let height = self.about_height(topic, t);
+        if height == 0 {
+            return;
+        }
+        let mut rc = self.rc(COL_2, y - 4, COL_R, y - 4);
+        rc.y1 = rc.y0 + self.dp(4) + height;
+        let clip = (self.cv.clip_y0, self.cv.clip_y1);
+        self.cv.set_clip_y(rc.y0.clamp(clip.0, clip.1), rc.y1.clamp(clip.0, clip.1));
+        self.group(rc, self.th.surface, t, |p| {
+            for (i, line) in topic.about.lines().enumerate() {
+                let y = rc.y0 + p.dp(i as i32 * HELP_LINE);
+                let rc = UiRect::new(rc.x0, y, rc.x1, y + p.dp(HELP_LINE));
+                p.text(rc, line, FS_SUB, false, p.th.text_secondary, Align::Left);
+            }
+        });
+        self.cv.set_clip_y(clip.0, clip.1);
+        self.oy += height;
+    }
+
     fn look(&self, tone: Tone, act: TouchAction) -> Look {
         tone.look(&self.th, 0.0, self.ui.anim.press.get(act))
     }
@@ -2047,7 +2109,7 @@ impl Painter<'_, '_> {
     /// Row of a settings list: divider, icon in the first column, label in the second. The whole row is
     /// one touch target when it has an action. `on` runs from 0 to 1 together with the control, whose
     /// width in dp is `control_w`.
-    fn row(&mut self, y: i32, first: bool, icon: Icon, on: f32, label: &str, control_w: i32, act: Option<TouchAction>) {
+    fn row(&mut self, y: i32, first: bool, topic: Topic, on: f32, control_w: i32, act: Option<TouchAction>) {
         let press = act.map_or(0.0, |a| self.ui.anim.press.get(a));
         if press > 0.01 {
             let rc = self.rc(CARD_L + 6, y + 2, CARD_R - 6, y + ROW_H - 2);
@@ -2059,17 +2121,17 @@ impl Painter<'_, '_> {
             self.cv.fill_rect(UiRect { y1: line.y0 + 2, ..line }, self.th.divider);
         }
         let rc = self.rc(COL_L, y, COL_L + icon_size::ROW, y + ROW_H);
-        self.icon(rc, icon_size::ROW, icon, self.th.text_secondary.lerp(self.th.accent, on));
+        self.icon(rc, icon_size::ROW, topic.icon, self.th.text_secondary.lerp(self.th.accent, on));
         let rc = self.rc(COL_2, y, COL_R - control_w - 6, y + ROW_H);
-        self.text(rc, label, FS_BODY, true, self.th.text_primary, Align::Left);
+        self.text(rc, topic.label, FS_BODY, true, self.th.text_primary, Align::Left);
         if let Some(act) = act {
             let rc = self.rc(CARD_L, y, CARD_R, y + ROW_H);
             self.zone(rc, act);
         }
     }
 
-    fn toggle_row(&mut self, y: i32, first: bool, icon: Icon, label: &str, pos: f32, act: TouchAction) {
-        self.row(y, first, icon, pos, label, 48, Some(act));
+    fn toggle_row(&mut self, y: i32, first: bool, topic: Topic, pos: f32, act: TouchAction) {
+        self.row(y, first, topic, pos, 48, Some(act));
         let rc = self.rc(COL_R - 48, y + 11, COL_R, y + ROW_H - 11);
         components::toggle(self.cv, rc, pos, 0.0, &self.th);
     }
@@ -2093,8 +2155,8 @@ impl Painter<'_, '_> {
     }
 
     /// Row with its value at the right edge and a full-width slider below. Takes `ROW_H + 28` dp.
-    fn slider_row(&mut self, y: i32, first: bool, icon: Icon, label: &str, value: &str, on: f32, frac: f32, which: DragSlider) -> UiRect {
-        self.row(y, first, icon, on, label, 56, None);
+    fn slider_row(&mut self, y: i32, first: bool, topic: Topic, value: &str, on: f32, frac: f32, which: DragSlider) -> UiRect {
+        self.row(y, first, topic, on, 56, None);
         let rc = self.rc(COL_R - 56, y, COL_R, y + ROW_H);
         self.text(rc, value, FS_BODY, true, self.th.text_tertiary.lerp(self.th.accent_text, on), Align::Right);
         let travel = self.rc(COL_L + SLIDER_KNOB_R, y + 38, COL_R - SLIDER_KNOB_R, y + 70);
@@ -2495,84 +2557,119 @@ impl Painter<'_, '_> {
 
     fn audio_tab(&mut self) -> i32 {
         let tr = self.tr;
+        let topic = |icon, label, about| Topic { icon, label, about };
 
-        self.card(0, 196, 0, tr.mob_sound_quality);
-        self.row(44, true, Icon::Pulse, 1.0, tr.mob_quality_rate, SEG_W, None);
+        let topics = [
+            topic(Icon::Pulse, tr.mob_quality_rate, tr.about_rate),
+            topic(Icon::Lossless, tr.mob_uncompressed, tr.about_pcm),
+            topic(Icon::Timer, tr.mob_latency_buf, tr.about_frame),
+        ];
+        let help = self.help_card(0, 196, tr.mob_sound_quality, HelpCard::Quality, &topics);
+        self.row(44, true, topics[0], 1.0, SEG_W, None);
         let pill = self.ui.anim.sr_pill.value;
         self.segmented(44, pill, [
             (tr.mob_q_voice, TouchAction::SetSampleRate(16_000)),
             (tr.mob_q_compact, TouchAction::SetSampleRate(24_000)),
             (tr.mob_q_studio, TouchAction::SetSampleRate(48_000)),
         ]);
+        self.about(92, &topics[0], help);
         let pos = self.ui.anim.sw_uncomp.value;
-        self.toggle_row(92, false, Icon::Lossless, tr.mob_uncompressed, pos, TouchAction::ToggleUncompressed);
-        self.row(140, false, Icon::Timer, 1.0, tr.mob_latency_buf, SEG_W, None);
+        self.toggle_row(92, false, topics[1], pos, TouchAction::ToggleUncompressed);
+        self.about(140, &topics[1], help);
+        self.row(140, false, topics[2], 1.0, SEG_W, None);
         let pill = self.ui.anim.buf_pill.value;
         self.segmented(140, pill, [
             (tr.mob_buf_low, TouchAction::SetFrameMs(5)),
             (tr.mob_buf_bal, TouchAction::SetFrameMs(10)),
             (tr.mob_buf_safe, TouchAction::SetFrameMs(20)),
         ]);
+        self.about(188, &topics[2], help);
 
         let y = 196 + space::CARD_GAP;
-        self.card(y, y + 244, 0, tr.pc_audio_proc);
+        let topics = [
+            topic(Icon::WaveFilter, tr.mob_env_denoise, tr.about_denoise),
+            topic(Icon::Keyboard, tr.mob_kb_suppress, tr.about_keyboard),
+            topic(Icon::VoiceDsp, tr.mob_voice_ns, tr.about_voice_dsp),
+            topic(Icon::Moon, tr.mob_pause_silence, tr.about_silence),
+        ];
+        let help = self.help_card(y, y + 244, tr.pc_audio_proc, HelpCard::Processing, &topics);
         let pill = self.ui.anim.denoise_pill.value;
-        self.row(y + 44, true, Icon::WaveFilter, pill, tr.mob_env_denoise, SEG_W, None);
+        self.row(y + 44, true, topics[0], pill, SEG_W, None);
         self.segmented(y + 44, pill, [
             (tr.label_off, TouchAction::SetDenoiseLevel(0)),
             (tr.pc_denoise_bal, TouchAction::SetDenoiseLevel(1)),
             (tr.pc_denoise_strong, TouchAction::SetDenoiseLevel(2)),
         ]);
+        self.about(y + 92, &topics[0], help);
         let a = &self.ui.anim;
         let toggles = [
-            (Icon::Keyboard, tr.mob_kb_suppress, a.sw_kb.value, TouchAction::ToggleKeyboardSuppress),
-            (Icon::VoiceDsp, tr.mob_voice_ns, a.sw_dsp.value, TouchAction::ToggleVoiceDsp),
-            (Icon::Moon, tr.mob_pause_silence, a.sw_dtx.value, TouchAction::ToggleDtxSleep),
+            (a.sw_kb.value, TouchAction::ToggleKeyboardSuppress),
+            (a.sw_dsp.value, TouchAction::ToggleVoiceDsp),
+            (a.sw_dtx.value, TouchAction::ToggleDtxSleep),
         ];
-        for (i, (icon, label, pos, act)) in toggles.into_iter().enumerate() {
-            self.toggle_row(y + 92 + i as i32 * ROW_H, false, icon, label, pos, act);
-        }
+        self.toggle_rows(y + 92, &topics[1..], &toggles, help);
 
         let y = y + 244 + space::CARD_GAP;
-        self.card(y, y + 208, 0, tr.mob_input_level);
+        let topics = [
+            topic(Icon::Mic, tr.mob_mic_gain, tr.about_gain),
+            topic(Icon::Gate, tr.mob_noise_gate, tr.about_gate),
+        ];
+        let help = self.help_card(y, y + 208, tr.mob_input_level, HelpCard::Input, &topics);
         let gain = self.ui.gain_pct;
         self.ui.vol_rect = self.slider_row(
-            y + 44, true, Icon::Mic, tr.mob_mic_gain, &format!("{gain}%"), 1.0, (gain - 25) as f32 / 275.0, DragSlider::Volume,
+            y + 44, true, topics[0], &format!("{gain}%"), 1.0, (gain - 25) as f32 / 275.0, DragSlider::Volume,
         );
+        self.about(y + 124, &topics[0], help);
         let gate = self.ui.gate_peak;
         let value = if gate == 0 { tr.label_off.to_string() } else { format!("{}%", (gate * 100 + 750) / 1500) };
         self.ui.gate_rect = self.slider_row(
-            y + 124, false, Icon::Gate, tr.mob_noise_gate, &value, (gate as f32 / 75.0).min(1.0), gate as f32 / 1500.0, DragSlider::Gate,
+            y + 124, false, topics[1], &value, (gate as f32 / 75.0).min(1.0), gate as f32 / 1500.0, DragSlider::Gate,
         );
+        self.about(y + 204, &topics[1], help);
         y + 208
+    }
+
+    /// Consecutive switches from `y` with their descriptions.
+    fn toggle_rows(&mut self, y: i32, topics: &[Topic], toggles: &[(f32, TouchAction)], help: f32) {
+        for (i, (topic, &(pos, act))) in topics.iter().zip(toggles).enumerate() {
+            let y = y + i as i32 * ROW_H;
+            self.toggle_row(y, false, *topic, pos, act);
+            self.about(y + ROW_H, topic, help);
+        }
     }
 
     fn settings_tab(&mut self) -> i32 {
         let (tr, th) = (self.tr, self.th);
+        let topic = |icon, label, about| Topic { icon, label, about };
 
-        self.card(0, 340, 0, tr.mob_preferences);
-        self.row(44, true, Icon::Phone, 1.0, tr.mob_device_name, SEG_W, Some(TouchAction::BeginEdit(Field::Name)));
+        let topics = [
+            topic(Icon::Phone, tr.mob_device_name, tr.about_name),
+            topic(Icon::AutoStart, tr.mob_auto_start, tr.about_auto_start),
+            topic(Icon::Monitor, tr.mob_allow_pc, tr.about_allow_pc),
+            topic(Icon::ScreenOff, tr.mob_screen_off, tr.about_screen_off),
+        ];
+        let help = self.help_card(0, 340, tr.mob_preferences, HelpCard::General, &topics);
+        self.row(44, true, topics[0], 1.0, SEG_W, Some(TouchAction::BeginEdit(Field::Name)));
         let rc = self.rc(COL_R - SEG_W, 51, COL_R, 85);
         let (name, default_name) = (self.ui.device_name.clone(), self.ui.default_name.clone());
         self.field(rc, Field::Name, &name, &default_name, FS_SUB);
+        self.about(92, &topics[0], help);
 
         let a = &self.ui.anim;
         let toggles = [
-            (Icon::AutoStart, tr.mob_auto_start, a.sw_autostart.value, TouchAction::ToggleAutoStart),
-            (Icon::Monitor, tr.mob_allow_pc, a.sw_autoaccept.value, TouchAction::ToggleAutoAccept),
-            (Icon::ScreenOff, tr.mob_screen_off, a.sw_wakelock.value, TouchAction::ToggleWakeLock),
+            (a.sw_autostart.value, TouchAction::ToggleAutoStart),
+            (a.sw_autoaccept.value, TouchAction::ToggleAutoAccept),
+            (a.sw_wakelock.value, TouchAction::ToggleWakeLock),
         ];
-        for (i, (icon, label, pos, act)) in toggles.into_iter().enumerate() {
-            self.toggle_row(92 + i as i32 * ROW_H, false, icon, label, pos, act);
-        }
-        self.row(236, false, Icon::Theme, 1.0, tr.theme_section, SEG_W, None);
+        self.toggle_rows(92, &topics[1..], &toggles, help);
+        self.row(236, false, topic(Icon::Theme, tr.theme_section, ""), 1.0, SEG_W, None);
         let pill = self.ui.anim.mode_pill.value;
         self.segmented(236, pill, [
             (tr.lang_auto, TouchAction::SetTheme(ThemeMode::Auto)),
             (tr.theme_light, TouchAction::SetTheme(ThemeMode::Light)),
             (tr.theme_dark, TouchAction::SetTheme(ThemeMode::Dark)),
         ]);
-        self.row(284, false, Icon::Globe, 1.0, tr.lang_section, SEG_W, None);
+        self.row(284, false, topic(Icon::Globe, tr.lang_section, ""), 1.0, SEG_W, None);
         let pill = self.ui.anim.lang_pill.value;
         self.segmented(284, pill, [
             (tr.lang_auto, TouchAction::SetLangPref(LangPref::Auto)),
@@ -2581,15 +2678,20 @@ impl Painter<'_, '_> {
         ]);
 
         let y = 340 + space::CARD_GAP;
-        self.card(y, y + 148, 0, tr.mob_sec_bg);
+        let topics = [
+            topic(Icon::PinLock, tr.pc_pin_opt, tr.about_pin),
+            topic(Icon::Battery, tr.mob_battery, tr.about_battery),
+        ];
+        let help = self.help_card(y, y + 148, tr.mob_sec_bg, HelpCard::Security, &topics);
         let pin_on = (self.ui.pin_u32() > 0) as u8 as f32;
         let on = pin_on.max(self.ui.anim.focus.get(Field::Pin));
-        self.row(y + 44, true, Icon::PinLock, on, tr.pc_pin_opt, SEG_W, Some(TouchAction::BeginEdit(Field::Pin)));
+        self.row(y + 44, true, topics[0], on, SEG_W, Some(TouchAction::BeginEdit(Field::Pin)));
         let pin = self.ui.pin_input.clone();
         let rc = self.rc(COL_R - SEG_W, y + 51, COL_R, y + 85);
         self.field(rc, Field::Pin, &pin, tr.label_off, FS_SUB);
-        let pos = self.ui.anim.sw_battery.value;
-        self.toggle_row(y + 92, false, Icon::Battery, tr.mob_battery, pos, TouchAction::RequestBatteryUnrestricted);
+        self.about(y + 92, &topics[0], help);
+        let battery = [(self.ui.anim.sw_battery.value, TouchAction::RequestBatteryUnrestricted)];
+        self.toggle_rows(y + 92, &topics[1..], &battery, help);
 
         let y = y + 148;
         let rc = self.rc(COL_L, y + 10, COL_R, y + 32);
@@ -2654,12 +2756,17 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
                 ui.anim.page.enter(t.index() - ui.tab.index());
                 ui.tab = t;
                 ui.anim.tab_pill.set_target(t.index());
+                ui.anim.help = [Spring::nav(0.0); HELP_CARDS];
                 ui.scroll_y = 0.0;
                 ui.scroll_vel = 0.0;
                 if t == MobileTab::Settings {
                     ui.battery_ok = os_is_battery_unrestricted();
                 }
             }
+        }
+        TouchAction::ToggleHelp(card) => {
+            let help = &mut ui.anim.help[card as usize];
+            help.set_target(1.0 - help.target);
         }
         TouchAction::ToggleStream => {
             if SHARED.running.load(Ordering::Relaxed) {

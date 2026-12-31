@@ -256,6 +256,7 @@ const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
 const KEY_READ: u32 = 0x20019;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -283,6 +284,18 @@ extern "system" {
         cbData: u32,
     ) -> i32;
     fn RegDeleteValueW(hKey: isize, lpValueName: *const u16) -> i32;
+    fn RegCreateKeyExW(
+        hKey: isize,
+        lpSubKey: *const u16,
+        Reserved: u32,
+        lpClass: *const u16,
+        dwOptions: u32,
+        samDesired: u32,
+        lpSecurityAttributes: *const u8,
+        phkResult: *mut isize,
+        lpdwDisposition: *mut u32,
+    ) -> i32;
+    fn RegDeleteTreeW(hKey: isize, lpSubKey: *const u16) -> i32;
     fn RegCloseKey(hKey: isize) -> i32;
 }
 
@@ -294,6 +307,45 @@ fn wide_null(s: &str) -> Vec<u16> {
 
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "Soundlink";
+const UNINSTALL_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Soundlink";
+
+/// Lists the installed `exe` among the installed apps of Windows.
+pub fn register_installed_app(exe: &Path, dir: &Path) -> Result<(), String> {
+    let (path, size) = (exe.display(), std::fs::metadata(exe).map_or(0, |m| m.len()));
+    let uninstall = format!("\"{path}\" --uninstall");
+    let texts = [
+        ("DisplayName", "Soundlink".to_string()),
+        ("DisplayVersion", env!("CARGO_PKG_VERSION").to_string()),
+        ("DisplayIcon", format!("{path},0")),
+        ("Publisher", "Soundlink".to_string()),
+        ("InstallLocation", dir.display().to_string()),
+        ("QuietUninstallString", uninstall.clone()),
+        ("UninstallString", uninstall),
+    ];
+    let numbers = [("EstimatedSize", size.div_ceil(1024) as u32), ("NoModify", 1), ("NoRepair", 1)];
+    unsafe {
+        let mut hkey: isize = 0;
+        let key = wide_null(UNINSTALL_KEY_PATH);
+        let rc = RegCreateKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, null(), 0, KEY_SET_VALUE, null(), &mut hkey, null_mut());
+        if rc != 0 {
+            return Err(format!("RegCreateKeyExW failed ({rc})"));
+        }
+        let mut result = 0;
+        for (name, text) in &texts {
+            let data = wide_null(text);
+            result |= RegSetValueExW(hkey, wide_null(name).as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32);
+        }
+        for (name, number) in &numbers {
+            result |= RegSetValueExW(hkey, wide_null(name).as_ptr(), 0, REG_DWORD, (number as *const u32).cast(), 4);
+        }
+        RegCloseKey(hkey);
+        if result == 0 { Ok(()) } else { Err("RegSetValueExW failed".to_string()) }
+    }
+}
+
+pub fn unregister_installed_app() {
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_null(UNINSTALL_KEY_PATH).as_ptr()); }
+}
 
 pub fn is_windows_startup_enabled() -> bool {
     run_value_exists(RUN_VALUE_NAME)

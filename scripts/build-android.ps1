@@ -64,44 +64,36 @@ $javaSources = @(
 $classFiles = (Get-ChildItem "$workDir\classes" -Recurse -Filter "*.class").FullName
 & $d8 --lib $androidJar --min-api 26 --release --output "$workDir\dex" $classFiles
 
-Write-Host "[4/5] Packaging classes.dex & arm64-v8a/libmicphone_mobile.so..."
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::ExtractToDirectory("$workDir\unaligned.apk", "$workDir\apk_stage")
+Write-Host "[4/5] Packaging classes.dex & arm64-v8a/libmicphone_mobile.so (ZIP STORE Method=0)..."
+$jarExe = Join-Path $env:JAVA_HOME "bin\jar.exe"
 Copy-Item -Force "$workDir\dex\classes.dex" "$workDir\apk_stage\classes.dex"
 Copy-Item -Force "$repoRoot\target\aarch64-linux-android\release\libmicphone_mobile.so" "$workDir\apk_stage\lib\arm64-v8a\libmicphone_mobile.so"
 
-Remove-Item -Force "$workDir\unaligned.apk"
-$zip = [System.IO.Compression.ZipFile]::Open("$workDir\repacked.apk", [System.IO.Compression.ZipArchiveMode]::Create)
-try {
-    $stageRoot = (Resolve-Path "$workDir\apk_stage").Path
-    Get-ChildItem $stageRoot -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
-        # Store resources.arsc and .so uncompressed for direct mmap & minimal RAM footprint!
-        $level = if ($rel -eq "resources.arsc" -or $rel.EndsWith(".so")) {
-            [System.IO.Compression.CompressionLevel]::NoCompression
-        } else {
-            [System.IO.Compression.CompressionLevel]::Optimal
-        }
-        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, $level) | Out-Null
-    }
-} finally {
-    $zip.Dispose()
-}
+# `aapt2 link` already created `unaligned.apk` with `resources.arsc` stored uncompressed (Method=0).
+# Add `classes.dex` (compressed) and `lib/arm64-v8a/libmicphone_mobile.so` (Method=0 uncompressed via `u0f`).
+& $jarExe uf "$workDir\unaligned.apk" -C "$workDir\apk_stage" "classes.dex"
+if ($LASTEXITCODE -ne 0) { throw "jar uf classes.dex failed" }
+& $jarExe u0f "$workDir\unaligned.apk" -C "$workDir\apk_stage" "lib/arm64-v8a/libmicphone_mobile.so"
+if ($LASTEXITCODE -ne 0) { throw "jar u0f libmicphone_mobile.so failed" }
 
 New-Item -ItemType Directory -Force -Path "$repoRoot\dist" | Out-Null
-& $zipalign -f -p 4 "$workDir\repacked.apk" "$workDir\aligned.apk"
+& $zipalign -f -p 4 "$workDir\unaligned.apk" "$workDir\aligned.apk"
+if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "[5/5] Signing APK (v1 + v2 + v3)..."
-$keystore = "$workDir\release-signing.jks"
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-& keytool -genkeypair -keystore $keystore -storepass micphone123 -keypass micphone123 `
-    -alias micphone -keyalg RSA -keysize 2048 -validity 10000 `
-    -dname "CN=MicPhone, OU=Audio, O=MicPhone, L=Seoul, S=Seoul, C=KR" *> $null
-$ErrorActionPreference = $prevEap
+$keystore = if ($env:ANDROID_KEYSTORE_PATH) { $env:ANDROID_KEYSTORE_PATH } else { "$repoRoot\android\community-signing.jks" }
+$ksPass = if ($env:ANDROID_KEYSTORE_PASS) { $env:ANDROID_KEYSTORE_PASS } else { "micphone123" }
+if (-not (Test-Path $keystore)) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & keytool -genkeypair -keystore $keystore -storepass $ksPass -keypass $ksPass `
+        -alias micphone -keyalg RSA -keysize 2048 -validity 10000 `
+        -dname "CN=MicPhone, OU=Audio, O=MicPhone, L=Seoul, S=Seoul, C=KR" *> $null
+    $ErrorActionPreference = $prevEap
+}
 
 $apksignerJar = Join-Path $buildTools.FullName "lib\apksigner.jar"
-& java -jar $apksignerJar sign --ks $keystore --ks-pass pass:micphone123 --key-pass pass:micphone123 `
+& java -jar $apksignerJar sign --ks $keystore --ks-pass "pass:$ksPass" --key-pass "pass:$ksPass" `
     --out "$repoRoot\dist\micphone-mobile.apk" "$workDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed with exit code $LASTEXITCODE" }
 Remove-Item -Force "$repoRoot\dist\micphone-mobile.apk.idsig" -ErrorAction SilentlyContinue

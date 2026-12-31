@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use micphone_core::adpcm;
 use micphone_core::protocol::{
-    build_packet, parse_packet, PacketType, DEFAULT_UDP_PORT, DISCOVERY_UDP_PORT,
-    FLAG_DTX_SILENCE, FLAG_MUTED, MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
+    build_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
+    DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
 };
 use micphone_core::ringbuf::LockFreeJitterBuffer;
 
@@ -292,11 +292,13 @@ fn broadcast_idle_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u
         &pkt[..n],
         SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_UDP_PORT),
     );
-    // 2. Direct Tailscale unicast beacons to known mobile peers (since WireGuard doesn't forward 255.255.255.255!)
+    // 2. Direct Tailscale unicast beacons to known mobile peers (since WireGuard doesn't forward 255.255.255.255!).
+    // Also send to AUDIO_SOURCE_UDP_PORT (48767) from our bound 48765 socket to punch Windows Firewall statefully!
     let peers = list_discovered_phones();
     for p in peers {
         if p.peer_online {
             let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, DISCOVERY_UDP_PORT));
+            let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, AUDIO_SOURCE_UDP_PORT));
         }
     }
 }

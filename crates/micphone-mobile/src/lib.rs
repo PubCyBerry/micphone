@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use micphone_core::adpcm::{self, AdpcmState};
 use micphone_core::asm_dsp::process_i16_capture_asm;
 use micphone_core::protocol::{
-    build_packet, build_pcm16_packet, parse_packet, PacketType, DISCOVERY_UDP_PORT,
-    FLAG_DTX_SILENCE, FLAG_MUTED, HEADER_SIZE, MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
+    build_packet, build_pcm16_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT,
+    DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, HEADER_SIZE, MAX_SAMPLES_PER_PACKET,
+    MAX_UDP_PACKET_SIZE,
 };
 
 #[repr(u8)]
@@ -481,7 +482,11 @@ pub fn start_engine(
 ) -> Result<(), i32> {
     stop_engine();
 
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|_| -10)?;
+    // Bind deterministic source port 48767 first so PC's outbound Tailscale beacon to :48767
+    // punches Windows Defender Firewall statefully without requiring admin firewall rules!
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, AUDIO_SOURCE_UDP_PORT))
+        .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+        .map_err(|_| -10)?;
     let _ = sock.set_nonblocking(true);
     let target = SocketAddrV4::new(target_ip, port);
 

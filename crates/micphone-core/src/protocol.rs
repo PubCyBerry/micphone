@@ -8,6 +8,7 @@ pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_SIZE: usize = 20;
 pub const DEFAULT_UDP_PORT: u16 = 48765;
 pub const DISCOVERY_UDP_PORT: u16 = 48766;
+pub const AUDIO_SOURCE_UDP_PORT: u16 = 48767;
 pub const MAX_SAMPLES_PER_PACKET: usize = 960; // up to 20ms @ 48kHz
 pub const MAX_UDP_PACKET_SIZE: usize = HEADER_SIZE + MAX_SAMPLES_PER_PACKET * 2;
 

@@ -243,6 +243,10 @@ fn main() {
         i += 1;
     }
 
+    if !cli_mode && gui_win32::focus_existing_instance() {
+        return;
+    }
+
     let devices = enumerate_output_devices();
     if devices.is_empty() {
         eprintln!("No active WASAPI audio output devices available.");

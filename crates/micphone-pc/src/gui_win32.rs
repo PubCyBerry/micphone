@@ -52,6 +52,7 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_SHOW_EXISTING: u32 = WM_APP + 2;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 
@@ -184,6 +185,8 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> u16;
+    fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> i32;
     fn CreateWindowExW(
         dwExStyle: u32,
         lpClassName: *const u16,
@@ -1283,6 +1286,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             hide_to_tray(hwnd);
             0
         }
+        WM_SHOW_EXISTING => {
+            show_from_tray(hwnd);
+            0
+        }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_UI_REFRESH);
             remove_tray_icon(hwnd);
@@ -1296,6 +1303,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn focus_existing_instance() -> bool {
+    unsafe {
+        let cls = wide("MicPhoneNativeWin32ClassV2");
+        let existing = FindWindowW(cls.as_ptr(), null());
+        if !existing.is_null() {
+            PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
+            SetForegroundWindow(existing);
+            return true;
+        }
+        false
     }
 }
 

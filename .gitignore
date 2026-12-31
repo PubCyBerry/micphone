@@ -6,6 +6,7 @@
 .pytest_cache/
 *.keystore
 *.jks
+!android/community-signing.jks
 *.idsig
 /android/build/
 .DS_Store

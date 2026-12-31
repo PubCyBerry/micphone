@@ -1,0 +1,15 @@
+#!/bin/sh
+# Conventional Commits local commit-msg hook
+msg_file="$1"
+first_line="$(head -n 1 "$msg_file")"
+
+if printf '%s\n' "$first_line" | grep -Eq '^(Merge |Revert |chore\(main\): release)'; then
+  exit 0
+fi
+
+if ! printf '%s\n' "$first_line" | grep -Eq '^(feat|fix|perf|refactor|docs|style|test|build|ci|chore)(\([a-zA-Z0-9_.-]+\))?!?: .+'; then
+  echo "[commit-msg] Invalid Conventional Commit header:" >&2
+  echo "  $first_line" >&2
+  echo "Expected: <type>[optional scope]: <description> (e.g., fix(android): align resources.arsc uncompressed)" >&2
+  exit 1
+fi

@@ -1,0 +1,75 @@
+name: Release Please
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Open or merge Release Please PR
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  attach-binaries:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK Platform 34, Build-Tools 34.0.0 & NDK 27
+        shell: pwsh
+        run: |
+          $sdkMgr = Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter "sdkmanager.bat" | Select-Object -First 1 -ExpandProperty FullName
+          ("y`n" * 20) | & $sdkMgr --sdk_root="$env:ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
+
+      - name: Test & build Windows EXE and signed Android APK
+        shell: pwsh
+        run: |
+          cargo test --workspace
+          ./scripts/build-pc.ps1
+          ./scripts/build-android.ps1
+          & "$env:ANDROID_HOME\build-tools\34.0.0\zipalign.exe" -c -v 4 .\dist\micphone-mobile.apk
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/micphone-pc.exe
+            dist/micphone-mobile.apk
+
+      - name: Attach release assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release upload "${{ needs.release-please.outputs.tag_name }}" `
+            dist/micphone-pc.exe `
+            dist/micphone-mobile.apk `
+            --clobber

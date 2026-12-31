@@ -118,3 +118,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-pc.ps1
 # Android 네이티브 APK 빌드 (dist/micphone-mobile.apk, JDK 17 + Android SDK/NDK 필요)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1
 ```
+
+## Conventional Commits & Release Please
+
+이 저장소는 **Conventional Commits**(`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `ci:`, `chore:` 등)와 **Release Please**([release-please-config.json](./release-please-config.json), [.github/workflows/release-please.yml](./.github/workflows/release-please.yml))로 버전을 자동 관리합니다.
+
+- 로컬 커밋 훅 활성화: `git config core.hooksPath .githooks`
+- `main` 브랜치에 Conventional Commit이 푸시되면 Release Please가 자동으로 릴리스 PR(`Cargo.toml` 및 `AndroidManifest.xml` 버전 동기화 + `CHANGELOG.md`)을 생성·갱신하며, 릴리스 PR을 머지하면 Windows `.exe`와 서명된 Android `.apk`가 빌드 증명(Provenance Attestation)과 함께 GitHub Release에 자동 첨부됩니다.
+

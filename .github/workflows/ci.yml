@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK Platform 34, Build-Tools 34.0.0 & NDK 27
+        shell: pwsh
+        run: |
+          $sdkMgr = Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter "sdkmanager.bat" | Select-Object -First 1 -ExpandProperty FullName
+          ("y`n" * 20) | & $sdkMgr --sdk_root="$env:ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
+
+      - name: Run unit & SIMD assembly tests
+        run: cargo test --workspace
+
+      - name: Build Windows native receiver & signed Android APK
+        shell: pwsh
+        run: |
+          ./scripts/build-pc.ps1
+          ./scripts/build-android.ps1
+          & "$env:ANDROID_HOME\build-tools\34.0.0\zipalign.exe" -c -v 4 .\dist\micphone-mobile.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: micphone-binaries
+          path: |
+            dist/micphone-pc.exe
+            dist/micphone-mobile.apk

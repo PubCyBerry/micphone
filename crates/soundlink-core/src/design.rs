@@ -1,7 +1,6 @@
-//! Unified Soundlink design system: light/dark palettes, geometry scale, and spring motion engine.
+//! Design tokens of both apps: light/dark palettes, geometry and the spring primitive.
 //!
-//! Shared as a single `#![no_std]` source of truth across both Windows 10/11 and Android 13+
-//! so surfaces, contrast, spacing, radii, and motion curves remain identical across platforms.
+//! `components` turns them into controls and `motion` into transitions.
 
 /// Platform-agnostic sRGB color token with lossless conversion to Windows BGRA/GDI and Android RGBA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +278,7 @@ pub const THEME_LIGHT: ThemeColors = ThemeColors {
     knob: Rgb::new(255, 255, 255),
 };
 
-/// Shared corner radii (logical dp / 96-DPI px).
+/// Corner radii in logical pixels (Android dp, 96-DPI px).
 pub mod radius {
     /// Selection pill inside a segmented control, and small badges.
     pub const XS: i32 = 6;
@@ -287,6 +286,28 @@ pub mod radius {
     pub const SM: i32 = 8;
     /// Cards.
     pub const LG: i32 = 14;
+    /// Fully round ends. Canvases limit a radius to half the shorter side.
+    pub const FULL: i32 = 99;
+}
+
+/// Spacing in logical pixels.
+pub mod space {
+    /// Card edge to its content, and the smallest margin around anything inside a card.
+    pub const CARD_PAD: i32 = 16;
+    pub const CARD_GAP: i32 = 12;
+    /// Between neighboring controls.
+    pub const CONTROL_GAP: i32 = 8;
+}
+
+/// Icon box sizes in logical pixels.
+pub mod icon_size {
+    /// Next to small text.
+    pub const SUB: i32 = 14;
+    pub const BUTTON: i32 = 18;
+    /// First column of a settings row.
+    pub const ROW: i32 = 20;
+    /// List entries and the tab bar.
+    pub const ENTRY: i32 = 22;
 }
 
 /// Shared critically-damped spring & easing primitives.

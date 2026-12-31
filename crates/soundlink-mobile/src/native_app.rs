@@ -151,10 +151,6 @@ extern "C" {
     fn ALooper_addFd(looper: *mut ALooper, fd: i32, ident: i32, events: i32, callback: *const c_void, data: *mut c_void) -> i32;
     fn ALooper_pollOnce(timeout_millis: i32, out_fd: *mut i32, out_events: *mut i32, out_data: *mut *mut c_void) -> i32;
 
-    fn AConfiguration_new() -> *mut c_void;
-    fn AConfiguration_delete(config: *mut c_void);
-    fn AConfiguration_fromAssetManager(out: *mut c_void, am: *mut c_void);
-    fn AConfiguration_getUiModeNight(config: *mut c_void) -> i32;
 
     fn AChoreographer_getInstance() -> *mut AChoreographer;
     fn AChoreographer_postFrameCallback64(
@@ -1198,13 +1194,20 @@ unsafe fn os_device_name() -> String {
     global.filter(|n| !n.is_empty()).unwrap_or_else(|| clean_device_name(&model_name()))
 }
 
-unsafe fn read_os_dark(asset_manager: *mut c_void) -> bool {
-    const UI_MODE_NIGHT_YES: i32 = 2;
-    let cfg = AConfiguration_new();
-    AConfiguration_fromAssetManager(cfg, asset_manager);
-    let dark = AConfiguration_getUiModeNight(cfg) == UI_MODE_NIGHT_YES;
-    AConfiguration_delete(cfg);
-    dark
+/// Reads the night mode from the activity, whose resources are replaced on every change. The asset manager
+/// in `ANativeActivity` keeps the configuration of the start.
+unsafe fn read_os_dark(activity: *mut ANativeActivity) -> bool {
+    const UI_MODE_NIGHT_MASK: i32 = 0x30;
+    const UI_MODE_NIGHT_YES: i32 = 0x20;
+    let env = (*activity).env;
+    if !jni_push_frame(env) {
+        return false;
+    }
+    let resources = jni_get_obj(env, (*activity).clazz, b"getResources\0", b"()Landroid/content/res/Resources;\0", &[]);
+    let config = jni_get_obj(env, resources, b"getConfiguration\0", b"()Landroid/content/res/Configuration;\0", &[]);
+    let mode = jni_get_int_field(env, config, b"uiMode\0");
+    jni_pop_frame(env);
+    mode & UI_MODE_NIGHT_MASK == UI_MODE_NIGHT_YES
 }
 
 // ============================================================================
@@ -3106,7 +3109,7 @@ unsafe extern "C" fn cb_on_start(_act: *mut ANativeActivity) { post_cmd(AppCmd::
 unsafe extern "C" fn cb_on_stop(_act: *mut ANativeActivity) { post_cmd(AppCmd::Stop); }
 unsafe extern "C" fn cb_on_destroy(_act: *mut ANativeActivity) { post_cmd_and_wait(AppCmd::Destroy); }
 unsafe extern "C" fn cb_on_config_changed(act: *mut ANativeActivity) {
-    OS_DARK.store(read_os_dark((*act).asset_manager), Ordering::Relaxed);
+    OS_DARK.store(read_os_dark(act), Ordering::Relaxed);
     post_cmd(AppCmd::ConfigChanged);
 }
 unsafe extern "C" fn cb_on_window_redraw(_act: *mut ANativeActivity, _win: *mut ANativeWindow) { post_cmd(AppCmd::Redraw); }
@@ -3168,7 +3171,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     }
 
     install_main_task_queue();
-    OS_DARK.store(read_os_dark((*activity).asset_manager), Ordering::Relaxed);
+    OS_DARK.store(read_os_dark(activity), Ordering::Relaxed);
 
     let cb = &mut *(*activity).callbacks;
     cb.onStart = Some(cb_on_start);

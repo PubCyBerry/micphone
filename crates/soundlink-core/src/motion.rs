@@ -294,6 +294,10 @@ impl ToastMotion {
         self.position.set_target(1.0);
     }
 
+    pub fn hide(&mut self) {
+        self.hold = 0.0;
+    }
+
     pub fn step(&mut self, dt: f32) -> bool {
         let holding = self.hold > 0.0;
         self.hold = (self.hold - dt).max(0.0);

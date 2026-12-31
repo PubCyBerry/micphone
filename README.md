@@ -23,7 +23,8 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Audio Quality, Uncompressed & Low-Latency Control**: Independently pick your sample rate (`16 kHz` / `24 kHz` / `48 kHz`), switch live between **Uncompressed lossless PCM** and bandwidth-saving compressed audio, and tune frame & jitter buffers (`5 ms` / `10 ms` / `20 ms` on Android, `5-150 ms` on Windows).
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
-- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, and built-in loopback test.
+- **Private Connections**: A new PC has to be allowed on the phone, after both screens have shown the same six-digit code. From then on it connects by itself. Everything between the devices is encrypted, and an optional PIN also keeps unknown phones away from the PC.
+- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, and built-in loopback test.
 - **Mute Shortcut**: `Ctrl+Alt+M` mutes and unmutes the PC output from any window, with a short message on screen and a gray tray icon while muted. Pick other keys or turn it off in Settings.
 - **Runs in the Background**: The microphone keeps streaming while the phone is locked or another app is open. A notification, also on the lock screen, shows the state and connection time and has buttons to mute, stop, and start.
 - **Explained Options**: A `(?)` button on each card says in one or two sentences what its options do.
@@ -43,7 +44,9 @@ Soundlink streams crisp microphone audio between your Android devices and Window
    - Versions up to 0.6.0 used another app ID. Uninstall the old app after installing this one, because its settings are not carried over.
 3. **Connect (Single or Multi-Device)**
    - Open Soundlink on both devices. On the same Wi-Fi or USB connection, devices appear automatically: tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
+   - The first time, a six-digit code appears on both screens. If it is the same, tap **Allow** on the phone.
    - Over VPN (such as Tailscale) or another subnet, enter the IP shown on screen once; Soundlink remembers it for quick reconnection.
+   - Keep both devices up to date. Versions since 0.9 do not connect to 0.8 or older, and the device list says which side needs the update.
 
 ---
 
@@ -61,7 +64,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 
 Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2/SSE2 and `aarch64` NEON) with **zero third-party Cargo crates** and **zero Java/Kotlin**.
 
-- **Core (`crates/soundlink-core`)**: `#![no_std]` SIMD DSP/VAD kernels, 512-pt FFT 22-band Bark MCRA spectral voice denoiser + 2.5 ms keyboard transient suppressor, 4:1 IMA ADPCM codec, 20-byte zero-copy UDP protocol with keyed PIN MAC, lock-free SPSC jitter ring, shared design tokens, UI components + spring motion engine, and static KO/EN localization.
+- **Core (`crates/soundlink-core`)**: `#![no_std]` SIMD DSP/VAD kernels, 512-pt FFT 22-band Bark MCRA spectral voice denoiser + 2.5 ms keyboard transient suppressor, 4:1 IMA ADPCM codec, UDP protocol encrypted with X25519 and ChaCha20-Poly1305 (written here, checked against the test vectors of the RFCs), lock-free SPSC jitter ring, shared design tokens, UI components + spring motion engine, and static KO/EN localization.
 - **Windows (`crates/soundlink-pc`)**: Persistent DIB backbuffer + corner-only SDF renderer with adaptive 1 ms active timer, Per-Monitor DPI V2, lock-free 4-channel real-time WASAPI `IAudioClient3` mixer + MMCSS `"Pro Audio"`, `GetAdaptersAddresses` IPv4 enumeration, `HKCU\...\Run` startup integration, and pure-Rust COFF `.rsrc` icon embedding.
 - **Android (`crates/soundlink-mobile`)**: `ANativeActivity`, microphone foreground service with native methods only, `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
 - **Android service class (`crates/soundlink-dex`)**: Android starts a service by its class name, so the APK needs one class. This build tool writes it as a `classes.dex` of less than 1 KB. The class has no logic, and all its methods are implemented in `soundlink-mobile`.

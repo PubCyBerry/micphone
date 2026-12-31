@@ -13,12 +13,15 @@ use std::time::{Duration, Instant};
 
 use soundlink_core::adpcm;
 use soundlink_core::protocol::{
-    build_packet, clip_device_name, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
-    DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
+    build_packet, clip_device_name, parse_packet, PacketType, ParseError, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
+    DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, FLAG_PAIRING, HEADER_SIZE, MAX_SAMPLES_PER_PACKET,
+    MAX_UDP_PACKET_SIZE,
 };
 use soundlink_core::ringbuf::LockFreeJitterBuffer;
+use soundlink_core::secure::{self, COMMITMENT_SIZE};
 
 use crate::config::{normalize_device_name, SavedPeer};
+use crate::link::{links, Opened};
 use crate::net_if::LocalInterface;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -112,6 +115,8 @@ pub struct DiscoveredPhone {
     pub transport: &'static str,
     pub app_ready: bool,
     pub saved: bool,
+    /// Runs a release that this one cannot talk to.
+    pub outdated: bool,
     pub last_seen_ms: u64,
 }
 
@@ -159,6 +164,7 @@ pub fn seed_saved_peers(saved: &[SavedPeer]) {
                 transport: classify_transport(peer.ip),
                 app_ready: false,
                 saved: true,
+                outdated: false,
                 last_seen_ms: 0,
             });
         }
@@ -194,6 +200,10 @@ pub fn classify_transport(ip: Ipv4Addr) -> &'static str {
 }
 
 fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
+    note_phone(ip, name_bytes, false);
+}
+
+fn note_phone(ip: Ipv4Addr, name_bytes: &[u8], outdated: bool) {
     let name = normalize_device_name(&String::from_utf8_lossy(name_bytes));
     if !name.is_empty() {
         let ip_u32 = u32::from(ip);
@@ -207,15 +217,17 @@ fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
         if !name.is_empty() {
             d.name = name;
         }
-        d.app_ready = true;
+        d.app_ready = !outdated;
+        d.outdated = outdated;
         d.last_seen_ms = now;
     } else {
         reg.push(DiscoveredPhone {
             name,
             ip,
             transport: classify_transport(ip),
-            app_ready: true,
+            app_ready: !outdated,
             saved: false,
+            outdated,
             last_seen_ms: now,
         });
     }
@@ -375,23 +387,28 @@ pub fn toggle_source_mute(ip: Ipv4Addr) {
 
 pub fn disconnect_source_by_ip(ip: Ipv4Addr) {
     let ip_u32 = u32::from(ip);
-    let pin = STATE.pin.load(Ordering::Relaxed);
-    for s in &SOURCES {
-        if s.ip.load(Ordering::Relaxed) == ip_u32 {
-            let cport = s.port.load(Ordering::Relaxed);
-            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-                let mut buf = [0u8; 32];
-                let n = build_packet(PacketType::Bye, 0, SAMPLE_RATE, 0, 0, monotonic_us_u32(), pin, &[], &mut buf);
-                if n > 0 {
-                    if cport > 0 {
-                        let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, cport));
-                    }
-                    let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, DISCOVERY_UDP_PORT));
-                }
+    let Some(slot) = SOURCES.iter().find(|s| s.ip.load(Ordering::Relaxed) == ip_u32) else { return };
+    let to = SocketAddrV4::new(ip, slot.port.load(Ordering::Relaxed));
+    let mut links = links();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        // Nothing confirms it, so a second one covers a lost packet.
+        for _ in 0..2 {
+            let mut buf = [0u8; 64];
+            let n = build_packet(PacketType::Bye, 0, SAMPLE_RATE, 0, 0, monotonic_us_u32(), &[], &mut buf);
+            let n = links.seal(ip, &mut buf, n);
+            if n > 0 {
+                let _ = sock.send_to(&buf[..n], to);
             }
-            s.clear();
-            break;
         }
+    }
+    links.forget(ip);
+    slot.clear();
+}
+
+/// Applies a new PIN. Connected phones have to prove that they know it.
+pub fn set_pin(pin: u32) {
+    if STATE.pin.swap(pin, Ordering::Relaxed) != pin {
+        links().forget_all();
     }
 }
 
@@ -403,28 +420,19 @@ pub fn disconnect_all_sources() {
     STATE.last_peak_permille.store(0, Ordering::Relaxed);
 }
 
-/// Sends a direct IP `ConnectInvite` packet to invite a phone/tablet at `target_ip` to stream to this PC.
-pub fn send_connect_invite(target_ip: Ipv4Addr) {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return;
-    };
-    let port = STATE.port.load(Ordering::Relaxed);
-    let pin = STATE.pin.load(Ordering::Relaxed);
-    let mut buf = [0u8; 128];
-    let n = build_packet(
-        PacketType::ConnectInvite,
-        0,
-        SAMPLE_RATE,
-        port,
-        1,
-        monotonic_us_u32(),
-        pin,
-        local_name().as_bytes(),
-        &mut buf,
-    );
-    if n > 0 {
-        let _ = sock.send_to(&buf[..n], SocketAddrV4::new(target_ip, DISCOVERY_UDP_PORT));
-    }
+/// Asks the phone at `target_ip` to stream to this PC. `quiet` hides that it does not answer.
+pub fn send_connect_invite(target_ip: Ipv4Addr, quiet: bool) {
+    links().invite(target_ip, quiet, monotonic_ms());
+}
+
+fn send_due_invite(sock: &UdpSocket, port: u16) {
+    let Some((ip, commitment)) = links().next_invite(monotonic_ms()) else { return };
+    let name = local_name();
+    let mut payload = commitment.to_vec();
+    payload.extend_from_slice(name.as_bytes());
+    let mut buf = [0u8; HEADER_SIZE + COMMITMENT_SIZE + 64];
+    let n = build_packet(PacketType::ConnectInvite, 0, SAMPLE_RATE, port, 1, monotonic_us_u32(), &payload, &mut buf);
+    let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, DISCOVERY_UDP_PORT));
 }
 
 #[inline]
@@ -458,7 +466,7 @@ fn resample_into_48k(
     out_len
 }
 
-fn broadcast_beacons(sock: &UdpSocket, port: u16, pin: u32, seq: u32) {
+fn broadcast_beacons(sock: &UdpSocket, port: u16, seq: u32) {
     let mut pkt = [0u8; 128];
     let n = build_packet(
         PacketType::PcBeacon,
@@ -467,7 +475,6 @@ fn broadcast_beacons(sock: &UdpSocket, port: u16, pin: u32, seq: u32) {
         port,
         seq,
         monotonic_us_u32(),
-        pin,
         local_name().as_bytes(),
         &mut pkt,
     );
@@ -539,9 +546,14 @@ pub fn run_udp_receiver() -> Result<(), String> {
     configure_win10_realtime_udp_socket(&sock);
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    serve(&sock, port);
+    Ok(())
+}
 
+/// Handles packets until the app ends.
+fn serve(sock: &UdpSocket, port: u16) {
     let mut rx_buf = [0u8; MAX_UDP_PACKET_SIZE + 64];
-    let mut tx_buf = [0u8; 128];
+    let mut tx_buf = [0u8; 256];
     let mut pcm_scratch = [0i16; MAX_SAMPLES_PER_PACKET];
     let mut resampled_scratch = [0i16; MAX_SAMPLES_PER_PACKET * 3];
     let mut last_beacon_ms: u64 = 0;
@@ -553,10 +565,10 @@ pub fn run_udp_receiver() -> Result<(), String> {
         let interval = if list_connected_sources().is_empty() { 2500 } else { 4000 };
         if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= interval {
             last_beacon_ms = now.max(1);
-            let pin = STATE.pin.load(Ordering::Relaxed);
-            broadcast_beacons(&sock, port, pin, beacon_seq);
+            broadcast_beacons(sock, port, beacon_seq);
             beacon_seq = beacon_seq.wrapping_add(1);
         }
+        send_due_invite(sock, port);
 
         let (len, src_addr) = match sock.recv_from(&mut rx_buf) {
             Ok(v) => v,
@@ -580,69 +592,60 @@ pub fn run_udp_receiver() -> Result<(), String> {
             Err(_) => continue,
         };
 
-        let expected_pin = STATE.pin.load(Ordering::Relaxed);
-        let (hdr, payload) = match parse_packet(&rx_buf[..len], expected_pin) {
+        let SocketAddr::V4(src_v4) = src_addr else { continue };
+        let ip = *src_v4.ip();
+        let packet = &mut rx_buf[..len];
+        let (hdr, payload) = match parse_packet(packet) {
             Ok(parsed) => parsed,
+            Err(ParseError::OtherVersion) => {
+                note_phone(ip, &[], true);
+                continue;
+            }
             Err(_) => continue,
         };
-
-        let src_v4 = match src_addr {
-            SocketAddr::V4(v4) => v4,
-            SocketAddr::V6(_) => continue,
-        };
-        let ip = *src_v4.ip();
-
-        match hdr.pkt_type {
-            PacketType::DiscoverReq => {
-                note_phone_ready(ip, payload);
-                let n = build_packet(
-                    PacketType::DiscoverResp,
-                    0,
-                    SAMPLE_RATE,
-                    port,
-                    hdr.seq,
-                    monotonic_us_u32(),
-                    expected_pin,
-                    local_name().as_bytes(),
-                    &mut tx_buf,
-                );
-                if n > 0 {
-                    let _ = sock.send_to(&tx_buf[..n], src_addr);
+        if !hdr.pkt_type.is_sealed() {
+            match hdr.pkt_type {
+                PacketType::PhoneReady => note_phone_ready(ip, payload),
+                PacketType::PairRequest => {
+                    note_phone_ready(ip, payload);
+                    links().invite_on_request(ip, now);
                 }
-                continue;
+                PacketType::Hello => {
+                    note_phone_ready(ip, secure::hello_name(payload));
+                    let (name, pin) = (local_name(), STATE.pin.load(Ordering::Relaxed));
+                    let mut links = links();
+                    if let Some(welcome) = links.greet(ip, hdr.flags & FLAG_PAIRING != 0, payload, &name, pin, now) {
+                        let ts = hdr.timestamp_us;
+                        let n = build_packet(PacketType::Welcome, 0, SAMPLE_RATE, 0, hdr.seq, ts, welcome, &mut tx_buf);
+                        let _ = sock.send_to(&tx_buf[..n], src_addr);
+                    }
+                }
+                _ => {}
             }
-            PacketType::PhoneReady => {
-                note_phone_ready(ip, payload);
-                continue;
-            }
-            _ => {}
+            continue;
         }
+
+        let (hdr, first) = match links().open(ip, packet) {
+            Opened::Packet { header, first } => (header, first),
+            Opened::Refuse(proof) => {
+                let n = build_packet(PacketType::Refused, 0, SAMPLE_RATE, 0, hdr.seq, 0, &proof, &mut tx_buf);
+                let _ = sock.send_to(&tx_buf[..n], src_addr);
+                continue;
+            }
+            Opened::Nothing => continue,
+        };
+        let payload = secure::payload(packet);
 
         let slot_idx = acquire_slot_for(ip, now);
         let slot = &SOURCES[slot_idx];
         slot.port.store(src_v4.port(), Ordering::Relaxed);
         slot.last_seen_ms.store(now, Ordering::Relaxed);
+        if first {
+            slot.ring.reset_counters_and_stream();
+        }
 
         match hdr.pkt_type {
-            PacketType::Hello => {
-                note_phone_ready(ip, payload);
-                slot.ring.reset_counters_and_stream();
-                let n = build_packet(
-                    PacketType::Welcome,
-                    0,
-                    SAMPLE_RATE,
-                    0,
-                    hdr.seq,
-                    hdr.timestamp_us,
-                    expected_pin,
-                    local_name().as_bytes(),
-                    &mut tx_buf,
-                );
-                if n > 0 {
-                    let _ = sock.send_to(&tx_buf[..n], src_addr);
-                }
-            }
-            PacketType::Ping => {
+            PacketType::Ping | PacketType::Confirm => {
                 if hdr.sample_count > 0 {
                     slot.rtt_us.store((hdr.sample_count as u32) * 100, Ordering::Relaxed);
                 }
@@ -660,10 +663,10 @@ pub fn run_udp_receiver() -> Result<(), String> {
                     0,
                     hdr.seq,
                     hdr.timestamp_us,
-                    expected_pin,
                     &[],
                     &mut tx_buf,
                 );
+                let n = links().seal(ip, &mut tx_buf, n);
                 if n > 0 {
                     let _ = sock.send_to(&tx_buf[..n], src_addr);
                 }
@@ -678,6 +681,7 @@ pub fn run_udp_receiver() -> Result<(), String> {
                 slot.peak_permille.store(0, Ordering::Relaxed);
             }
             PacketType::Bye => {
+                links().forget(ip);
                 slot.clear();
             }
             PacketType::AudioPcm16 => {
@@ -725,8 +729,6 @@ pub fn run_udp_receiver() -> Result<(), String> {
             _ => {}
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -760,5 +762,66 @@ pub mod tests {
         note_phone_ready(ip, &[]);
         assert_eq!(name_of(), "거실 마이크");
         SOURCES[slot].clear();
+    }
+
+    #[test]
+    fn a_phone_connects_sends_sound_and_is_disconnected() {
+        use soundlink_core::protocol::build_pcm16_packet;
+        use soundlink_core::secure::{payload, Greeting, Identity};
+
+        let _state = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let ip = Ipv4Addr::LOCALHOST;
+        let (server, phone) = (UdpSocket::bind((ip, 0)).unwrap(), UdpSocket::bind((ip, 0)).unwrap());
+        let to = server.local_addr().unwrap();
+        for sock in [&server, &phone] {
+            sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        }
+        STATE.running.store(true, Ordering::Relaxed);
+        let serving = std::thread::spawn(move || serve(&server, to.port()));
+        let recv = || {
+            let mut buf = [0; 256];
+            let (len, _) = phone.recv_from(&mut buf).expect("the PC answers");
+            buf[..len].to_vec()
+        };
+        let connected = || list_connected_sources().iter().any(|c| c.ip == ip);
+
+        let me = Identity::new([7; 32]);
+        let greeting = Greeting::new(&me, [8; 32], "Pixel 10");
+        let mut buf = [0; MAX_UDP_PACKET_SIZE];
+        let n = build_packet(PacketType::Hello, 0, SAMPLE_RATE, 0, 1, 0, greeting.hello(), &mut buf);
+        phone.send_to(&buf[..n], to).unwrap();
+        let welcome = recv();
+        assert!(!connected(), "the phone has proven nothing yet");
+        let mut session = greeting.finish(&me, parse_packet(&welcome).unwrap().1, 0).unwrap().session;
+
+        let n = build_packet(PacketType::Confirm, 0, SAMPLE_RATE, 0, 2, 1234, &[], &mut buf);
+        let n = session.seal(&mut buf, n);
+        phone.send_to(&buf[..n], to).unwrap();
+        let pong = session.open(&mut recv()).unwrap();
+        assert_eq!((pong.pkt_type, pong.timestamp_us), (PacketType::Pong, 1234));
+        assert!(connected());
+
+        let slot = SOURCES.iter().find(|s| s.ip.load(Ordering::Relaxed) == u32::from(ip)).unwrap();
+        let send_sound = |session: &mut secure::Session, readable: bool| {
+            let mut buf = [0; MAX_UDP_PACKET_SIZE];
+            let n = build_pcm16_packet(0, SAMPLE_RATE, 3, 0, &[1000; 480], &mut buf);
+            let n = if readable { session.seal(&mut buf, n) } else { n };
+            phone.send_to(&buf[..n], to).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        send_sound(&mut session, false);
+        assert_eq!(slot.ring.buffered_samples(), 0, "sound without encryption is not played");
+        send_sound(&mut session, true);
+        assert_eq!(slot.ring.buffered_samples(), 480);
+
+        disconnect_source_by_ip(ip);
+        let mut bye = recv();
+        assert_eq!(session.open(&mut bye).unwrap().pkt_type, PacketType::Bye);
+        assert!(payload(&bye).is_empty() && !connected());
+        send_sound(&mut session, true);
+        assert!(!connected(), "it has to connect again");
+
+        STATE.running.store(false, Ordering::Relaxed);
+        serving.join().unwrap();
     }
 }

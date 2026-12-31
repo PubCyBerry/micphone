@@ -23,8 +23,8 @@ use super::*;
 
 use crate::ttf::CachedGlyph;
 use crate::{
-    active_targets_internal, list_discovered_pcs_internal, model_name, send_bye_to_pc_internal, set_muted_internal,
-    start_engine_multi, stop_discovery_internal, stop_engine, take_pending_invite_internal,
+    drop_pc_internal, list_discovered_pcs_internal, model_name, set_muted_internal, start_discovery_internal,
+    start_engine_multi, stop_discovery_internal, stop_engine,
 };
 
 // ============================================================================
@@ -1126,12 +1126,15 @@ enum AppCmd {
     Close = 13,
     TaskRemoved = 14,
     Resumed = 15,
+    AllowPc = 16,
+    DenyPc = 17,
 }
 
 impl AppCmd {
     /// Commands that the notification sends as the number of its intent action.
     fn from_notification(n: u8) -> Option<Self> {
-        [AppCmd::ToggleStream, AppCmd::ToggleMute, AppCmd::Close].into_iter().find(|c| *c as u8 == n)
+        use AppCmd::*;
+        [ToggleStream, ToggleMute, Close, AllowPc, DenyPc].into_iter().find(|c| *c as u8 == n)
     }
 }
 
@@ -1272,14 +1275,18 @@ fn apply_mobile_slider(ui: &mut AppUiModel, which: DragSlider, x: i32) {
 
 unsafe fn start_stream_with_ui(ui: &mut AppUiModel) {
     if ui.active_pcs.is_empty() {
-        let found = ui.discovered_pcs.first().map(|d| (d.ip, d.port));
-        if let Some((ip, port)) = found.or(ui.saved_pcs.last().map(|s| (s.ip, s.port))) {
-            ui.activate_pc(ip, port);
+        let online = ui.discovered_pcs.iter().map(|d| (d.ip, d.port));
+        let candidates: Vec<_> = online.chain(ui.saved_pcs.iter().rev().map(|s| (s.ip, s.port))).collect();
+        let known = candidates.iter().find(|(ip, _)| ui.key_of(*ip).is_some());
+        if let Some(&(ip, port)) = known.or(candidates.first()) {
+            ui.start_when_paired = true;
+            ui.choose_pc(ip, port);
         }
     }
     if ui.active_pcs.is_empty() {
         return;
     }
+    ui.start_when_paired = false;
     if !os_has_permission(MIC_PERMISSION) {
         os_request_permissions(&[MIC_PERMISSION]);
         return;
@@ -1290,8 +1297,27 @@ unsafe fn start_stream_with_ui(ui: &mut AppUiModel) {
     set_dtx_enabled_internal(ui.dtx_enabled);
     set_uncompressed_internal(ui.stream_cfg.uncompressed);
     set_denoise_internal(ui.denoise_level, ui.keyboard_suppress);
-    if start_engine_multi(&ui.active_pcs, ui.pin_u32(), ui.stream_cfg).is_err() {
+    if start_engine_multi(&ui.targets(), ui.stream_cfg).is_err() {
         os_set_wakelock(false);
+    }
+}
+
+/// Chooses a PC that is registered now, and starts the microphone if that is what it is for.
+unsafe fn welcome_pc(ui: &mut AppUiModel, pc: link::Registered) {
+    ui.register_pc(&pc.target, &pc.name);
+    let start = core::mem::take(&mut ui.start_when_paired) || !pc.by_user;
+    if SHARED.running.load(Ordering::Relaxed) {
+        link::set_targets(&ui.targets());
+    } else if start {
+        start_stream_with_ui(ui);
+    }
+}
+
+unsafe fn answer_pairing(ui: &mut AppUiModel, allow: bool) {
+    match link::answer(allow) {
+        Some(pc) => welcome_pc(ui, pc),
+        None if !allow => ui.start_when_paired = false,
+        None => {}
     }
 }
 
@@ -1310,16 +1336,9 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
     let tr = ui.tr();
     match act {
         TouchAction::Tab(t) => {
-            if ui.tab != t {
-                ui.anim.page.enter(t.index() - ui.tab.index());
-                ui.tab = t;
-                ui.anim.tab_pill.set_target(t.index());
-                ui.anim.help = [Spring::nav(0.0); HELP_CARDS];
-                ui.scroll_y = 0.0;
-                ui.scroll_vel = 0.0;
-                if t == MobileTab::Settings {
-                    ui.battery_ok = os_is_battery_unrestricted();
-                }
+            ui.open_tab(t);
+            if t == MobileTab::Settings {
+                ui.battery_ok = os_is_battery_unrestricted();
             }
         }
         TouchAction::ToggleHelp(card) => {
@@ -1331,7 +1350,7 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
                 stop_stream();
             } else {
                 start_stream_with_ui(ui);
-                if !SHARED.running.load(Ordering::Relaxed) && ui.active_pcs.is_empty() {
+                if !SHARED.running.load(Ordering::Relaxed) && ui.active_pcs.is_empty() && !ui.start_when_paired {
                     ui.begin_edit(Field::Address);
                 }
             }
@@ -1346,17 +1365,13 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
             if was_active {
                 ui.active_pcs.retain(|(aip, _)| *aip != ip);
                 if SHARED.running.load(Ordering::Relaxed) {
-                    send_bye_to_pc_internal(ip, port, ui.pin_u32());
-                    set_active_targets_internal(&ui.active_pcs);
+                    drop_pc_internal(ip);
                     if ui.active_pcs.is_empty() {
                         stop_stream();
                     }
                 }
             } else {
-                ui.activate_pc(ip, port);
-                if SHARED.running.load(Ordering::Relaxed) {
-                    set_active_targets_internal(&ui.active_pcs);
-                }
+                ui.choose_pc(ip, port);
             }
             ui.save();
         }
@@ -1415,6 +1430,7 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
         TouchAction::ToggleAutoAccept => {
             ui.auto_accept_pc = !ui.auto_accept_pc;
             ui.anim.sw_autoaccept.set_target(if ui.auto_accept_pc { 1.0 } else { 0.0 });
+            link::ACCEPT_INVITES.store(ui.auto_accept_pc, Ordering::Relaxed);
             ui.save();
         }
         TouchAction::ToggleWakeLock => {
@@ -1424,6 +1440,17 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
                 os_set_wakelock(ui.use_wakelock);
             }
             ui.save();
+        }
+        TouchAction::AnswerPairing(allow) => answer_pairing(ui, allow),
+        TouchAction::ForgetPcs => {
+            if ui.saved_pcs.iter().any(|pc| pc.key.is_some()) {
+                stop_stream();
+                ui.saved_pcs.clear();
+                ui.active_pcs.clear();
+                ui.share_known_keys();
+                ui.save();
+                ui.show_toast(tr.mob_toast_forgot);
+            }
         }
         TouchAction::BeginEdit(field) => ui.begin_edit(field),
         TouchAction::EndEdit => ui.finish_edit(),
@@ -1466,6 +1493,8 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
         device_name: os_device_name(),
         font: Some(TtfFont::from_external(rasterize_android_skia_glyph)),
     };
+    // Android leaves this folder out of its backups.
+    link::load_identity(&handles.data_dir.with_file_name("no_backup"));
     let mut ui = AppUiModel::load(handles.data_dir.clone(), os);
     ui.announce_name();
     ui.refresh_palette();
@@ -1479,7 +1508,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
         ui.save();
     }
 
-    start_discovery_internal(ui.pin_u32());
+    start_discovery_internal();
 
     let mut cur_win: *mut ANativeWindow = null_mut();
     let mut cur_input: *mut AInputQueue = null_mut();
@@ -1490,7 +1519,9 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     loop {
         if ui.auto_start_on_launch && !ui.did_auto_start {
             ui.did_auto_start = true;
-            if !ui.active_pcs.is_empty() {
+            // PCs saved by 0.8 and earlier have to be registered once.
+            let is_new = !ui.saved_pcs.is_empty() && ui.saved_pcs.iter().all(|pc| pc.key.is_none());
+            if !ui.active_pcs.is_empty() || is_new {
                 start_stream_with_ui(&mut ui);
                 dirty = true;
             }
@@ -1538,7 +1569,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         ui.battery_ok = os_is_battery_unrestricted();
                         ui.anim.last_tick = Instant::now();
                         ui.anim.page.enter(0.0);
-                        start_discovery_internal(ui.pin_u32());
+                        start_discovery_internal();
                         ui.refresh_palette();
                         dirty = true;
                     }
@@ -1613,6 +1644,10 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                     }
                     x if x == AppCmd::ToggleMute as u8 => {
                         set_muted_internal(!SHARED.muted.load(Ordering::Relaxed));
+                        dirty = true;
+                    }
+                    x if x == AppCmd::AllowPc as u8 || x == AppCmd::DenyPc as u8 => {
+                        answer_pairing(&mut ui, x == AppCmd::AllowPc as u8);
                         dirty = true;
                     }
                     // A running microphone outlives both, see `sync_service`.
@@ -1742,7 +1777,9 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
         // Poll multi-PC discovery list & incoming invites
         let fresh_pcs = list_discovered_pcs_internal();
         if fresh_pcs.len() != ui.discovered_pcs.len()
-            || fresh_pcs.iter().zip(ui.discovered_pcs.iter()).any(|(a, b)| a.ip != b.ip || a.port != b.port || a.name != b.name)
+            || fresh_pcs.iter().zip(ui.discovered_pcs.iter()).any(|(a, b)| {
+                (a.ip, a.port, a.outdated, &a.name) != (b.ip, b.port, b.outdated, &b.name)
+            })
         {
             ui.discovered_pcs = fresh_pcs;
             let mut renamed = false;
@@ -1756,30 +1793,41 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                 ui.save();
             }
             if ui.active_pcs.is_empty() {
-                if let Some(first) = ui.discovered_pcs.first().cloned() {
-                    ui.activate_pc(first.ip, first.port);
+                let known = ui.discovered_pcs.iter().find(|d| ui.key_of(d.ip).is_some());
+                if let Some((ip, port)) = known.map(|d| (d.ip, d.port)) {
+                    ui.activate_pc(ip, port);
                 }
             }
             dirty = true;
         }
 
-        if let Some((ip, port, pc_name)) = take_pending_invite_internal() {
-            ui.upsert_saved_pc(ip, port, &pc_name);
-            ui.activate_pc(ip, port);
-            ui.save();
-            if ui.auto_accept_pc {
-                if SHARED.running.load(Ordering::Relaxed) {
-                    set_active_targets_internal(&ui.active_pcs);
-                } else {
-                    start_stream_with_ui(&mut ui);
+        for event in link::take_events() {
+            let tr = ui.tr();
+            match event {
+                link::Event::Found(pc) => welcome_pc(&mut ui, pc),
+                link::Event::NoAnswer => {
+                    ui.start_when_paired = false;
+                    ui.show_toast(tr.toast_no_answer);
+                }
+                link::Event::PinDiffers => {
+                    ui.start_when_paired = false;
+                    ui.show_toast(tr.toast_pin_differs);
+                }
+                link::Event::OtherPc(ip, port) => {
+                    ui.active_pcs.retain(|(active, _)| *active != ip);
+                    ui.start_when_paired = true;
+                    link::request_pairing(ip, port);
+                    ui.show_toast(tr.mob_toast_other_pc);
                 }
             }
             dirty = true;
         }
+        dirty |= ui.follow_pairing();
+        mic_service::ask(ui.prompt.as_ref().filter(|_| !visible && ui.anim.pairing.target == 1.0), ui.lang());
 
         // Keep active_pcs synced if a specific PC sent Bye while streaming
         if SHARED.running.load(Ordering::Relaxed) {
-            let live_t = active_targets_internal();
+            let live_t = link::targets();
             if live_t != ui.active_pcs {
                 ui.active_pcs = live_t;
                 dirty = true;

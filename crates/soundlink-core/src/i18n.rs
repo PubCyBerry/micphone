@@ -84,6 +84,8 @@ pub struct Strings {
     pub pc_badge_ready: &'static str,
     pub pc_badge_saved: &'static str,
     pub pc_badge_recent: &'static str,
+    pub pc_badge_outdated: &'static str,
+    pub pair_code: &'static str,
     pub pc_mode_muted: &'static str,
     pub pc_tray_open: &'static str,
 
@@ -133,6 +135,10 @@ pub struct Strings {
     pub toast_invited: &'static str,
     pub toast_shortcut_saved: &'static str,
     pub toast_shortcut_taken: &'static str,
+    pub toast_pair_wait: &'static str,
+    pub toast_pair_denied: &'static str,
+    pub toast_no_answer: &'static str,
+    pub toast_pin_differs: &'static str,
 
     // Mobile Connect tab
     pub mob_standby: &'static str,
@@ -181,7 +187,16 @@ pub struct Strings {
     pub mob_toast_unmuted: &'static str,
     pub mob_toast_pin_saved: &'static str,
     pub mob_toast_pin_off: &'static str,
-    pub mob_toast_addr_saved: &'static str,
+    pub mob_known_pcs: &'static str,
+    pub mob_forget: &'static str,
+    pub mob_toast_forgot: &'static str,
+    pub mob_toast_other_pc: &'static str,
+    pub pair_title: &'static str,
+    pub pair_hint: &'static str,
+    pub pair_asking: &'static str,
+    pub pair_allow: &'static str,
+    pub pair_deny: &'static str,
+    pub notify_pair_channel: &'static str,
     pub notify_channel: &'static str,
     pub notify_waiting: &'static str,
     pub notify_close: &'static str,
@@ -216,6 +231,7 @@ pub struct Strings {
     pub about_allow_pc: &'static str,
     pub about_screen_off: &'static str,
     pub about_battery: &'static str,
+    pub about_known_pcs: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -253,6 +269,8 @@ pub const EN: Strings = Strings {
     pc_badge_ready: "Ready",
     pc_badge_saved: "Saved",
     pc_badge_recent: "Recent",
+    pc_badge_outdated: "Needs an update",
+    pair_code: "Code",
     pc_mode_muted: "Muted",
     pc_tray_open: "Open Soundlink",
 
@@ -299,6 +317,10 @@ pub const EN: Strings = Strings {
     toast_invited: "Connection invite sent",
     toast_shortcut_saved: "Saved the mute shortcut",
     toast_shortcut_taken: "Another app already uses these keys",
+    toast_pair_wait: "Allow this PC on the phone if it shows the same code",
+    toast_pair_denied: "The phone declined the connection",
+    toast_no_answer: "The device does not answer",
+    toast_pin_differs: "The devices have different PINs",
 
     mob_standby: "Standby",
     mob_connecting: "Connecting",
@@ -344,7 +366,16 @@ pub const EN: Strings = Strings {
     mob_toast_unmuted: "Microphone unmuted",
     mob_toast_pin_saved: "Security PIN saved",
     mob_toast_pin_off: "Security PIN turned off",
-    mob_toast_addr_saved: "Saved computer address",
+    mob_known_pcs: "Known PCs",
+    mob_forget: "Forget all",
+    mob_toast_forgot: "New connections need your approval again",
+    mob_toast_other_pc: "Another PC answers at this address",
+    pair_title: "Connection request",
+    pair_hint: "Allow it if the PC shows the same code",
+    pair_asking: "Asking the PC",
+    pair_allow: "Allow",
+    pair_deny: "Decline",
+    notify_pair_channel: "Connection requests",
     notify_channel: "Microphone status",
     notify_waiting: "Waiting for a PC to connect",
     notify_close: "Close",
@@ -375,9 +406,10 @@ pub const EN: Strings = Strings {
     about_silence: "Stops sending while you are silent.\nHas no effect with a 5 ms frame buffer.",
     about_gain: "Loudness of the microphone.\n100% is the original level.",
     about_auto_start: "Starts the microphone when the app opens.\nNeeds a chosen computer.",
-    about_allow_pc: "Connect on the PC starts the microphone.",
+    about_allow_pc: "Known PCs can start the microphone.\nNew PCs need your approval first.",
     about_screen_off: "Keeps sending while the screen is off.",
     about_battery: "Keeps Android from pausing the app.",
+    about_known_pcs: "They connect without asking again.\nForget them to be asked again.",
 };
 
 pub const KO: Strings = Strings {
@@ -415,6 +447,8 @@ pub const KO: Strings = Strings {
     pc_badge_ready: "준비됨",
     pc_badge_saved: "저장됨",
     pc_badge_recent: "최근",
+    pc_badge_outdated: "업데이트 필요",
+    pair_code: "확인 코드",
     pc_mode_muted: "음소거",
     pc_tray_open: "Soundlink 열기",
 
@@ -461,6 +495,10 @@ pub const KO: Strings = Strings {
     toast_invited: "연결 요청을 보냈습니다",
     toast_shortcut_saved: "음소거 단축키를 저장했습니다",
     toast_shortcut_taken: "다른 프로그램이 쓰고 있는 키입니다",
+    toast_pair_wait: "핸드폰에 같은 코드가 보이면 허용을 누르세요",
+    toast_pair_denied: "핸드폰에서 연결을 거부했습니다",
+    toast_no_answer: "기기가 응답하지 않습니다",
+    toast_pin_differs: "두 기기의 PIN이 다릅니다",
 
     mob_standby: "대기",
     mob_connecting: "연결 중",
@@ -506,7 +544,16 @@ pub const KO: Strings = Strings {
     mob_toast_unmuted: "음소거를 해제했습니다",
     mob_toast_pin_saved: "보안 PIN을 저장했습니다",
     mob_toast_pin_off: "보안 PIN을 해제했습니다",
-    mob_toast_addr_saved: "컴퓨터 주소를 저장했습니다",
+    mob_known_pcs: "등록된 PC",
+    mob_forget: "모두 해제",
+    mob_toast_forgot: "다음에 연결할 때 다시 물어봅니다",
+    mob_toast_other_pc: "이 주소에서 다른 PC가 응답합니다",
+    pair_title: "연결 요청",
+    pair_hint: "PC에 같은 코드가 보이면 허용하세요",
+    pair_asking: "연결 요청 중",
+    pair_allow: "허용",
+    pair_deny: "거부",
+    notify_pair_channel: "연결 요청",
     notify_channel: "마이크 상태",
     notify_waiting: "PC의 연결을 기다립니다",
     notify_close: "종료",
@@ -537,9 +584,10 @@ pub const KO: Strings = Strings {
     about_silence: "말하지 않을 때는 전송을 멈춥니다.\n프레임 버퍼가 5 ms이면 작동하지 않습니다.",
     about_gain: "마이크 소리의 크기입니다.\n100%가 원래 크기입니다.",
     about_auto_start: "앱을 열면 마이크를 바로 시작합니다.\n선택해 둔 컴퓨터가 있어야 합니다.",
-    about_allow_pc: "PC에서 연결을 누르면 마이크를 시작합니다.",
+    about_allow_pc: "등록된 PC에서 연결하면 마이크를 시작합니다.\n처음 연결하는 PC는 먼저 물어봅니다.",
     about_screen_off: "화면이 꺼져도 소리를 계속 보냅니다.",
     about_battery: "Android가 앱을 멈추지 않게 합니다.",
+    about_known_pcs: "다시 묻지 않고 연결하는 PC입니다.\n해제하면 다음에 연결할 때 다시 물어봅니다.",
 };
 
 #[inline]
@@ -585,6 +633,7 @@ mod tests {
             s.about_allow_pc,
             s.about_screen_off,
             s.about_battery,
+            s.about_known_pcs,
         ];
         // The narrowest column is 266 dp wide with 12 dp text. Hangul is twice as wide as Latin.
         let width = |line: &str| line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();

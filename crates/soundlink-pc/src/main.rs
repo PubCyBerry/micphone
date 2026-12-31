@@ -5,6 +5,7 @@
 
 mod config;
 mod gui_win32;
+mod link;
 mod net;
 mod net_if;
 mod shortcut;
@@ -431,7 +432,7 @@ fn main() {
         if let Ok(ip) = cfg.last_phone_ip.parse::<Ipv4Addr>() {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(350));
-                send_connect_invite(ip);
+                send_connect_invite(ip, true);
             });
         }
     }
@@ -454,8 +455,16 @@ fn main() {
         println!("  Target Jitter Buffer:   {} ms", cfg.target_buffer_ms);
         println!("============================================================");
 
+        let mut shown = None;
         while STATE.running.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(2));
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(250));
+                let pairing = link::links().pairing();
+                if let Some((ip, link::Pairing::Waiting(code))) = pairing.filter(|p| Some(*p) != shown) {
+                    println!("[PAIR] {ip} shows a code. Allow this PC there if it is {code:06}.");
+                }
+                shown = pairing;
+            }
             let active = list_connected_sources();
             if !active.is_empty() {
                 let dropped = total_dropped_packets();

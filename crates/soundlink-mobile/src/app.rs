@@ -23,17 +23,19 @@ use soundlink_core::icons::{transport_icon, Icon};
 use soundlink_core::motion::{
     selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, PULSE_RATE,
 };
+use soundlink_core::crypto::Key;
 use soundlink_core::protocol::{is_device_name_char, DEFAULT_UDP_PORT, MAX_DEVICE_NAME_BYTES};
 
 #[cfg(test)]
 use soundlink_uicheck as seen;
 
 use crate::font_renderer::{FrameCanvas, UiRect};
+use crate::link::{self, Prompt, Target};
 use crate::ttf::TtfFont;
 use crate::{
-    clean_device_name, read_telemetry_internal, set_active_targets_internal, set_denoise_internal,
-    set_dtx_enabled_internal, set_gain_and_gate_internal, set_local_name, set_uncompressed_internal,
-    start_discovery_internal, DiscoveredPc, StreamConfig, MAX_PC_TARGETS, SHARED,
+    clean_device_name, read_telemetry_internal, set_denoise_internal, set_dtx_enabled_internal,
+    set_gain_and_gate_internal, set_local_name, set_pin_internal, set_uncompressed_internal, DiscoveredPc, StreamConfig,
+    MAX_PC_TARGETS, SHARED,
 };
 
 #[cfg(target_os = "android")]
@@ -194,6 +196,9 @@ enum TouchAction {
     SetLangPref(LangPref),
     RequestBatteryUnrestricted,
     ToggleHelp(HelpCard),
+    /// Whether the PC that asks may connect.
+    AnswerPairing(bool),
+    ForgetPcs,
 }
 
 /// Cards that explain their options.
@@ -239,6 +244,8 @@ struct MobileMotion {
     sw_wakelock: Spring,
     sw_battery: Spring,
     help: [Spring; HELP_CARDS],
+    /// The card with a connection request.
+    pairing: Spring,
 }
 
 #[derive(Clone)]
@@ -247,6 +254,8 @@ struct SavedPc {
     port: u16,
     /// Empty until the PC has announced a name.
     name: String,
+    /// `None` until the user has allowed the PC.
+    key: Option<Key>,
 }
 
 struct PcEntry {
@@ -254,6 +263,8 @@ struct PcEntry {
     port: u16,
     name: String,
     online: bool,
+    /// Shown instead of the address.
+    note: Option<&'static str>,
 }
 
 struct AppUiModel {
@@ -285,8 +296,15 @@ struct AppUiModel {
 
     pin_input: String,
     saved_pcs: Vec<SavedPc>,
+    /// Chosen PCs. All of them are registered.
     active_pcs: Vec<(Ipv4Addr, u16)>,
     discovered_pcs: Vec<DiscoveredPc>,
+    /// The connection request on the screen, kept while its card closes.
+    prompt: Option<Prompt>,
+    /// Address of the PC the user has asked for.
+    asking: Option<Ipv4Addr>,
+    /// The microphone was waiting for the PC to be registered.
+    start_when_paired: bool,
 
     stream_cfg: StreamConfig,
     denoise_level: u8,
@@ -329,6 +347,16 @@ fn parse_ip_port(raw: &str) -> Option<(Ipv4Addr, u16)> {
         let ip = s.parse::<Ipv4Addr>().ok()?;
         Some((ip, DEFAULT_UDP_PORT))
     }
+}
+
+fn key_from_hex(hex: &str) -> Option<Key> {
+    let digits = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<Vec<u8>>>()?;
+    digits.chunks(2).map(|d| d[0] << 4 | d.get(1).unwrap_or(&0)).collect::<Vec<u8>>().try_into().ok()
+}
+
+/// Six digits in the groups that both screens show.
+fn code_text(code: u32) -> String {
+    format!("{:03} {:03}", code / 1000, code % 1000)
 }
 
 fn link_state() -> LinkState {
@@ -438,18 +466,14 @@ impl AppUiModel {
             Field::Pin => {
                 if edit.text != self.pin_input {
                     self.pin_input = edit.text;
-                    start_discovery_internal(self.pin_u32());
+                    set_pin_internal(self.pin_u32());
                     self.show_toast(if self.pin_u32() > 0 { tr.mob_toast_pin_saved } else { tr.mob_toast_pin_off });
                 }
             }
             Field::Address => match parse_ip_port(&edit.text) {
                 Some((ip, port)) => {
                     self.upsert_saved_pc(ip, port, "");
-                    self.activate_pc(ip, port);
-                    if SHARED.running.load(Ordering::Relaxed) {
-                        set_active_targets_internal(&self.active_pcs);
-                    }
-                    self.show_toast(tr.mob_toast_addr_saved);
+                    self.choose_pc(ip, port);
                 }
                 None if edit.text.is_empty() => return,
                 None => self.show_toast(tr.toast_invalid_ip),
@@ -473,7 +497,78 @@ impl AppUiModel {
             if self.saved_pcs.len() >= 6 {
                 self.saved_pcs.remove(0);
             }
-            self.saved_pcs.push(SavedPc { ip, port, name: name.to_string() });
+            self.saved_pcs.push(SavedPc { ip, port, name: name.to_string(), key: None });
+        }
+    }
+
+    /// Remembers a PC the user has allowed. It may have moved to another address since.
+    fn register_pc(&mut self, target: &Target, name: &str) {
+        let moved = |pc: &SavedPc| pc.key == Some(target.key) && pc.ip != target.ip;
+        if let Some(old) = self.saved_pcs.iter().find(|pc| moved(pc)).map(|pc| pc.ip) {
+            self.active_pcs.retain(|(ip, _)| *ip != old);
+            self.saved_pcs.retain(|pc| pc.ip != old);
+        }
+        self.upsert_saved_pc(target.ip, target.port, name);
+        if let Some(pc) = self.saved_pcs.iter_mut().find(|pc| pc.ip == target.ip) {
+            pc.key = Some(target.key);
+        }
+        self.activate_pc(target.ip, target.port);
+        self.share_known_keys();
+        self.save();
+    }
+
+    fn share_known_keys(&self) {
+        link::set_trusted(self.saved_pcs.iter().filter_map(|pc| pc.key).collect());
+    }
+
+    fn key_of(&self, ip: Ipv4Addr) -> Option<Key> {
+        self.saved_pcs.iter().find(|pc| pc.ip == ip)?.key
+    }
+
+    /// The chosen PCs with the keys that the engine expects from them.
+    fn targets(&self) -> Vec<Target> {
+        let known = |&(ip, port): &(Ipv4Addr, u16)| Some(Target { ip, port, key: self.key_of(ip)? });
+        self.active_pcs.iter().filter_map(known).collect()
+    }
+
+    /// Adds the PC to the chosen ones. One that is not registered yet is asked to show a code first.
+    fn choose_pc(&mut self, ip: Ipv4Addr, port: u16) {
+        if self.key_of(ip).is_none() {
+            link::request_pairing(ip, port);
+            self.show_toast(self.tr().toast_invited);
+            return;
+        }
+        self.activate_pc(ip, port);
+        if SHARED.running.load(Ordering::Relaxed) {
+            link::set_targets(&self.targets());
+        }
+    }
+
+    /// Takes over the state of a registration. Returns whether anything visible changed.
+    fn follow_pairing(&mut self) -> bool {
+        let (prompt, asking) = (link::prompt(), link::asking());
+        let is_new = prompt.is_some() && prompt != self.prompt;
+        let open = prompt.is_some() as u8 as f32;
+        let changed = is_new || self.anim.pairing.target != open || self.asking != asking;
+        if is_new {
+            self.prompt = prompt;
+            self.finish_edit();
+            self.open_tab(MobileTab::Connect);
+            self.scroll_y = 0.0;
+        }
+        self.anim.pairing.set_target(open);
+        self.asking = asking;
+        changed
+    }
+
+    fn open_tab(&mut self, tab: MobileTab) {
+        if self.tab != tab {
+            self.anim.page.enter(tab.index() - self.tab.index());
+            self.tab = tab;
+            self.anim.tab_pill.set_target(tab.index());
+            self.anim.help = [Spring::nav(0.0); HELP_CARDS];
+            self.scroll_y = 0.0;
+            self.scroll_vel = 0.0;
         }
     }
 
@@ -507,7 +602,13 @@ impl AppUiModel {
         let mut out: Vec<PcEntry> = Vec::new();
         for (ip, port, online) in live.chain(saved).chain(active) {
             if !out.iter().any(|p| p.ip == ip) {
-                out.push(PcEntry { ip, port, name: self.pc_name(ip).unwrap_or_default(), online });
+                let outdated = self.discovered_pcs.iter().any(|d| d.ip == ip && d.outdated);
+                let note = match () {
+                    _ if self.asking == Some(ip) => Some(self.tr().pair_asking),
+                    _ if outdated => Some(self.tr().pc_badge_outdated),
+                    _ => None,
+                };
+                out.push(PcEntry { ip, port, name: self.pc_name(ip).unwrap_or_default(), online, note });
             }
         }
         out.truncate(MAX_PC_ROWS);
@@ -548,20 +649,21 @@ impl AppUiModel {
                                         active_pcs.push((ip, port));
                                     }
                                     if !saved_pcs.iter().any(|x| x.ip == ip) {
-                                        saved_pcs.push(SavedPc { ip, port, name: String::new() });
+                                        saved_pcs.push(SavedPc { ip, port, name: String::new(), key: None });
                                     }
                                 }
                             }
                         }
                         "saved_pcs" => {
                             for part in v.split(',') {
-                                let (addr, name) = part.split_once('|').unwrap_or((part, ""));
-                                let Some((ip, port)) = parse_ip_port(addr) else { continue; };
-                                let name = clean_device_name(name);
+                                let mut parts = part.split('|');
+                                let Some((ip, port)) = parts.next().and_then(parse_ip_port) else { continue; };
+                                let name = clean_device_name(parts.next().unwrap_or(""));
+                                let key = parts.next().and_then(key_from_hex);
                                 if let Some(pc) = saved_pcs.iter_mut().find(|x| x.ip == ip) {
-                                    pc.name = name;
+                                    (pc.name, pc.key) = (name, key);
                                 } else if saved_pcs.len() < 6 {
-                                    saved_pcs.push(SavedPc { ip, port, name });
+                                    saved_pcs.push(SavedPc { ip, port, name, key });
                                 }
                             }
                         }
@@ -593,6 +695,9 @@ impl AppUiModel {
             }
         }
         stream_cfg = stream_cfg.sanitized();
+        // PCs chosen in 0.8 and earlier have no key yet.
+        active_pcs.retain(|(ip, _)| saved_pcs.iter().any(|pc| pc.ip == *ip && pc.key.is_some()));
+        link::ACCEPT_INVITES.store(auto_accept_pc, Ordering::Relaxed);
         set_gain_and_gate_internal(gain_pct, gate_peak);
         set_dtx_enabled_internal(dtx_enabled);
         set_uncompressed_internal(stream_cfg.uncompressed);
@@ -634,9 +739,10 @@ impl AppUiModel {
             sw_wakelock: switch(use_wakelock),
             sw_battery: switch(false),
             help: [Spring::nav(0.0); HELP_CARDS],
+            pairing: Spring::nav(0.0),
         };
 
-        Self {
+        let ui = Self {
             os_lang: os.lang,
             lang_pref,
             theme,
@@ -663,6 +769,9 @@ impl AppUiModel {
             saved_pcs,
             active_pcs,
             discovered_pcs: Vec::new(),
+            prompt: None,
+            asking: None,
+            start_when_paired: false,
             stream_cfg,
             denoise_level,
             keyboard_suppress,
@@ -687,12 +796,17 @@ impl AppUiModel {
             connected_since_ms: 0,
             toast_msg: String::new(),
             anim,
-        }
+        };
+        set_pin_internal(ui.pin_u32());
+        ui.share_known_keys();
+        ui
     }
 
     fn save(&self) {
         let active_str: Vec<String> = self.active_pcs.iter().map(|(ip, p)| format!("{ip}:{p}")).collect();
-        let saved_str: Vec<String> = self.saved_pcs.iter().map(|s| format!("{}:{}|{}", s.ip, s.port, s.name)).collect();
+        let hex = |key: Option<Key>| key.iter().flatten().map(|b| format!("{b:02x}")).collect::<String>();
+        let saved = |s: &SavedPc| format!("{}:{}|{}|{}", s.ip, s.port, s.name, hex(s.key));
+        let saved_str: Vec<String> = self.saved_pcs.iter().map(saved).collect();
         let data = format!(
             "device_name={}\nlang={}\ntheme={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\nnotify_asked={}\n",
             self.device_name,
@@ -763,6 +877,7 @@ impl AppUiModel {
             &mut a.sw_autoaccept,
             &mut a.sw_wakelock,
             &mut a.sw_battery,
+            &mut a.pairing,
         ] {
             moving |= spring.step(dt);
         }
@@ -1256,6 +1371,7 @@ impl Painter<'_, '_> {
     /// Draws the tab from logical y 0 and returns where it ends.
     fn connect_tab(&mut self) -> i32 {
         let (tr, th) = (self.tr, self.th);
+        self.pairing_card();
         self.microphone_card();
 
         let list = 248 + space::CARD_GAP;
@@ -1326,6 +1442,47 @@ impl Painter<'_, '_> {
             self.text(rc, &ip.to_string(), FS_SUB, true, th.text_primary, Align::Left);
         }
         y + 100
+    }
+
+    /// Asks whether a new PC may connect. Moves everything below it down as it unfolds.
+    fn pairing_card(&mut self) {
+        const H: i32 = 190;
+        let t = self.ui.anim.pairing.value.clamp(0.0, 1.0);
+        let Some(prompt) = self.ui.prompt.clone().filter(|_| t > 0.0) else { return };
+        let (tr, th) = (self.tr, self.th);
+        let height = (self.dp(H + space::CARD_GAP) as f32 * t).round() as i32;
+        let clip = (self.cv.clip_y0, self.cv.clip_y1);
+        self.cv.set_clip_y(clip.0, (self.oy + height).clamp(clip.0, clip.1));
+        self.group(self.rc(0, 0, 360, H), th.canvas, t, |p| {
+            p.card(0, H, 0, tr.pair_title);
+            let rc = p.rc(COL_L, 48, COL_R, 48 + PC_H);
+            p.fill(rc, th.accent_soft, th.accent_border, radius::SM);
+            p.pc_icon(48, th.accent);
+            let code = code_text(prompt.code);
+            let code_w = p.text_width(&code, FS_TITLE, true);
+            let rc = UiRect::new(rc.x1 - p.dp(12) - code_w, rc.y0, rc.x1 - p.dp(12), rc.y1);
+            p.text(rc, &code, FS_TITLE, true, th.accent_text, Align::Right);
+            let name_x1 = rc.x0 - p.dp(12);
+            let ip = prompt.ip.to_string();
+            let name = if prompt.name.is_empty() { &ip } else { &prompt.name };
+            let rc = UiRect { x1: name_x1, ..p.rc(COL_L + 42, 54, COL_R, 76) };
+            p.text(rc, name, FS_BODY, true, th.text_primary, Align::Left);
+            let rc = p.rc(COL_L + 42, 76, COL_L + 56, 94);
+            p.icon(rc, icon_size::SUB, transport_icon(transport_kind(prompt.ip).unwrap_or("Wi-Fi")), th.accent_text);
+            let rc = UiRect { x1: name_x1, ..p.rc(COL_L + 61, 76, COL_R, 94) };
+            p.text(rc, &ip, FS_SUB, false, th.accent_text, Align::Left);
+            let rc = p.rc(COL_L, 106, COL_R, 124);
+            p.text(rc, tr.pair_hint, FS_SUB, false, th.text_secondary, Align::Left);
+
+            let deny = TouchAction::AnswerPairing(false);
+            let (rc, look) = (p.rc(COL_L, 134, 176, 174), p.look(Tone::Neutral, deny));
+            p.button(rc, look, 1.0, Icon::Close, tr.pair_deny, FS_BODY, deny);
+            let allow = TouchAction::AnswerPairing(true);
+            let (rc, look) = (p.rc(184, 134, COL_R, 174), p.look(Tone::Primary, allow));
+            p.button(rc, look, 1.0, Icon::Check, tr.pair_allow, FS_BODY, allow);
+        });
+        self.cv.set_clip_y(clip.0, clip.1);
+        self.oy += height;
     }
 
     /// Microphone button, status, level and controls. All of it follows `anim.stage`.
@@ -1431,6 +1588,7 @@ impl Painter<'_, '_> {
 
         let ip = pc.ip.to_string();
         let (title, sub) = match (pc.name.is_empty(), pc.online) {
+            (named, _) if pc.note.is_some() => (if named { &ip } else { &pc.name }.as_str(), pc.note.unwrap_or("")),
             (false, _) => (pc.name.as_str(), ip.as_str()),
             (true, true) => (ip.as_str(), self.tr.pc_badge_ready),
             (true, false) => (ip.as_str(), self.tr.pc_badge_saved),
@@ -1578,8 +1736,9 @@ impl Painter<'_, '_> {
         let topics = [
             topic(Icon::PinLock, tr.pc_pin_opt, tr.about_pin),
             topic(Icon::Battery, tr.mob_battery, tr.about_battery),
+            topic(Icon::Shield, tr.mob_known_pcs, tr.about_known_pcs),
         ];
-        let help = self.help_card(y, y + 148, tr.mob_sec_bg, HelpCard::Security, &topics);
+        let help = self.help_card(y, y + 196, tr.mob_sec_bg, HelpCard::Security, &topics);
         let pin_on = (self.ui.pin_u32() > 0) as u8 as f32;
         let on = pin_on.max(self.ui.anim.focus.get(Field::Pin));
         self.row(y + 44, true, topics[0], on, SEG_W, Some(TouchAction::BeginEdit(Field::Pin)));
@@ -1588,9 +1747,16 @@ impl Painter<'_, '_> {
         self.field(rc, Field::Pin, &pin, tr.label_off, FS_SUB);
         self.about(y + 92, &topics[0], help);
         let battery = [(self.ui.anim.sw_battery.value, TouchAction::RequestBatteryUnrestricted)];
-        self.toggle_rows(y + 92, &topics[1..], &battery, help);
+        self.toggle_rows(y + 92, &topics[1..2], &battery, help);
+        let known = self.ui.saved_pcs.iter().filter(|pc| pc.key.is_some()).count();
+        let (label, on) = (format!("{} ({known})", tr.mob_forget), (known > 0) as u8 as f32);
+        self.row(y + 140, false, topics[2], on, 112, None);
+        let act = TouchAction::ForgetPcs;
+        let (rc, look) = (self.rc(COL_R - 112, y + 147, COL_R, y + 181), self.look(Tone::Neutral, act));
+        self.button(rc, look, 0.4 + 0.6 * on, Icon::Close, &label, FS_SUB, act);
+        self.about(y + 188, &topics[2], help);
 
-        let y = y + 148;
+        let y = y + 196;
         let rc = self.rc(COL_L, y + 10, COL_R, y + 32);
         self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), FS_SUB, false, th.text_tertiary, Align::Center);
         y + 32

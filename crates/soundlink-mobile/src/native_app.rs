@@ -1914,8 +1914,9 @@ const COL_2: i32 = COL_L + 30;
 const ROW_H: i32 = 48;
 const SEG_W: i32 = 174;
 const SLIDER_KNOB_R: i32 = 9;
-/// Distance between entries of the computer list.
-const PC_PITCH: i32 = 60;
+/// Rows of the computer list. The last one takes an address, the others are computers.
+const PC_H: i32 = 52;
+const PC_PITCH: i32 = PC_H + space::CONTROL_GAP;
 const MAX_PC_ROWS: usize = 6;
 
 const FS_TITLE: i32 = 20;
@@ -2104,11 +2105,16 @@ impl Painter<'_, '_> {
         travel
     }
 
-    /// Text field that opens the system keyboard. Long text moves left so that the caret stays visible.
     fn field(&mut self, rc: UiRect, field: Field, value: &str, placeholder: &str, size: i32) {
+        let inner = UiRect::new(rc.x0 + self.dp(12), rc.y0, rc.x1 - self.dp(10), rc.y1);
+        self.field_in(rc, inner, field, value, placeholder, size);
+    }
+
+    /// Text field that opens the system keyboard, with its text in `inner`. Long text moves left so that
+    /// the caret stays visible.
+    fn field_in(&mut self, rc: UiRect, inner: UiRect, field: Field, value: &str, placeholder: &str, size: i32) {
         let th = self.th;
         self.fill(rc, th.well, th.border.lerp(th.accent, self.ui.anim.focus.get(field)), radius::SM);
-        let inner = UiRect::new(rc.x0 + self.dp(12), rc.y0, rc.x1 - self.dp(10), rc.y1);
         let edit = self.ui.edit.as_ref().filter(|e| e.field == field).cloned();
         let mut shown = value.to_string();
         if let Some(edit) = edit {
@@ -2264,8 +2270,10 @@ impl Painter<'_, '_> {
         let (th, w, h, y0) = (self.th, self.cv.width, self.cv.height, self.oy);
         self.cv.fill_rect(UiRect::new(0, y0, w, h), th.chrome);
         self.cv.fill_rect(UiRect::new(0, y0, w, y0 + 2), th.border);
-        let col_w = self.dp(CARD_R - CARD_L) / 3;
-        let slot = |x: i32, dp: &Self| UiRect::new(dp.dp(CARD_L) + x + dp.dp(4), y0 + dp.dp(8), dp.dp(CARD_L) + x + col_w - dp.dp(4), y0 + dp.dp(58));
+        // The outer slots end at the card edges.
+        let gap = self.dp(space::CONTROL_GAP);
+        let col_w = (self.dp(CARD_R) - self.dp(CARD_L) + gap) / 3;
+        let slot = |x: i32, dp: &Self| UiRect::new(dp.dp(CARD_L) + x, y0 + dp.dp(8), dp.dp(CARD_L) + x + col_w - gap, y0 + dp.dp(58));
         let pill = self.ui.anim.tab_pill.value;
         let rc = slot((pill * col_w as f32).round() as i32, self);
         self.fill(rc, th.accent_soft, th.accent_border, radius::LG);
@@ -2300,7 +2308,8 @@ impl Painter<'_, '_> {
         let rows = self.ui.anim.pcs.len();
         let hint = (1.0 - rows).clamp(0.0, 1.0);
         let extra = ((rows * PC_PITCH as f32 + hint * 32.0) * self.unit()).round() as i32;
-        self.card(list, field_y + 56, extra, tr.mob_target_pc);
+        let end = field_y + PC_H + space::CARD_PAD;
+        self.card(list, end, extra, tr.mob_target_pc);
 
         // "N connected" belongs to the microphone state, so it comes and goes with it.
         let active = self.ui.active_pcs.len();
@@ -2322,24 +2331,26 @@ impl Painter<'_, '_> {
             let (row, opacity, on) = self.ui.anim.pcs.row(pc.ip).unwrap_or((i as f32, 0.0, 0.0));
             let top = self.oy;
             self.oy += (row * PC_PITCH as f32 * self.unit()).round() as i32;
-            let rc = self.rc(COL_L, field_y, COL_R, field_y + 52);
+            let rc = self.rc(COL_L, field_y, COL_R, field_y + PC_H);
             self.group(rc, th.surface, opacity, |p| p.pc_row(field_y, &pc, on));
             self.oy = top;
         }
         self.cv.set_clip_y(clip.0, clip.1);
 
         self.oy += extra;
-        let rc = self.rc(COL_L, field_y, COL_R - 48, field_y + 40);
-        self.field(rc, Field::Address, "", tr.mob_ip_placeholder, FS_BODY);
+        let rc = self.rc(COL_L, field_y, COL_R, field_y + PC_H);
+        let inner = self.rc(COL_L + 42, field_y, COL_R - 48, field_y + PC_H);
+        self.field_in(rc, inner, Field::Address, "", tr.mob_ip_placeholder, FS_BODY);
+        self.pc_icon(field_y, th.text_tertiary);
         let focus = self.ui.anim.focus.get(Field::Address);
         let (done, opacity) = swap(focus);
         let act = if done { TouchAction::EndEdit } else { TouchAction::BeginEdit(Field::Address) };
         let look = self.mix(Tone::Neutral, Tone::Primary, focus, act);
-        let rc = self.rc(COL_R - 40, field_y, COL_R, field_y + 40);
+        let rc = self.pc_control(field_y);
         self.button(rc, look, opacity, if done { Icon::Check } else { Icon::Plus }, "", FS_BODY, act);
 
         // This device
-        let y = field_y + 56 + space::CARD_GAP;
+        let y = end + space::CARD_GAP;
         self.card(y, y + 100, 0, tr.mob_this_phone_ip);
         let ips: Vec<_> = self.ui.phone_ips.iter().take(2).copied().collect();
         if ips.is_empty() {
@@ -2436,6 +2447,16 @@ impl Painter<'_, '_> {
         self.button(rc, look, opacity, icon, &label, FS_SUB, act);
     }
 
+    fn pc_icon(&mut self, y: i32, color: Rgb) {
+        let rc = self.rc(COL_L + 10, y, COL_L + 32, y + PC_H);
+        self.icon(rc, icon_size::ENTRY, Icon::Monitor, color);
+    }
+
+    /// Where every row of the computer list has its button.
+    fn pc_control(&self, y: i32) -> UiRect {
+        self.rc(COL_R - 40, y + 10, COL_R - 8, y + PC_H - 10)
+    }
+
     /// Entry of the computer list. `on` runs to 1 as the computer is chosen: blue while idle, green on air.
     fn pc_row(&mut self, y: i32, pc: &PcEntry, on: f32) {
         let th = self.th;
@@ -2443,12 +2464,11 @@ impl Painter<'_, '_> {
         let press = self.ui.anim.press.get(act);
         let stage = self.ui.anim.stage;
         let chosen = |idle: Rgb, live: Rgb| stage.blend(|s| if s.is_linked() { live } else { idle });
-        let rc = self.rc(COL_L, y, COL_R, y + 52);
+        let rc = self.rc(COL_L, y, COL_R, y + PC_H);
         self.fill(rc, th.well.lerp(th.subtle, press), th.border.lerp(chosen(th.accent_border, th.live_border), on), radius::SM);
         self.zone(rc, act);
-        let rc = self.rc(COL_L + 10, y, COL_L + 32, y + 52);
         let idle = if pc.online { th.accent } else { th.text_tertiary };
-        self.icon(rc, icon_size::ENTRY, Icon::Monitor, idle.lerp(chosen(th.accent, th.live), on));
+        self.pc_icon(y, idle.lerp(chosen(th.accent, th.live), on));
 
         let ip = pc.ip.to_string();
         let (title, sub) = match (pc.name.is_empty(), pc.online) {
@@ -2464,13 +2484,13 @@ impl Painter<'_, '_> {
         let rc = self.rc(COL_L + 61, y + 28, COL_R - 48, y + 46);
         self.text(rc, sub, FS_SUB, false, sub_color, Align::Left);
 
-        let rc = self.rc(COL_R - 40, y + 10, COL_R - 8, y + 42);
+        let rc = self.pc_control(y);
         let fill = th.subtle.lerp(chosen(th.accent, th.live), on);
         self.fill(rc, fill, th.border.lerp(chosen(th.accent, th.live), on), radius::SM);
         let (check, opacity) = swap(on);
-        let (icon, ink) = if check { (Icon::Check, chosen(th.accent_on, th.live_on)) } else { (Icon::Plus, th.text_secondary) };
+        let (icon, ink) = if check { (Icon::Check, chosen(th.accent_on, th.live_on)) } else { (Icon::Plus, th.text_primary) };
         let inner = rc.inset(self.dp(3));
-        self.group(inner, fill, opacity, |p| p.icon(rc, icon_size::ROW, icon, ink));
+        self.group(inner, fill, opacity, |p| p.icon(rc, icon_size::BUTTON, icon, ink));
     }
 
     fn audio_tab(&mut self) -> i32 {

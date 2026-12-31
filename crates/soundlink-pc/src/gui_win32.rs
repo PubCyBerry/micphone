@@ -172,6 +172,10 @@ const ROW_H: i32 = 40;
 const SEG_W: i32 = 228;
 const SLIDER_KNOB_R: i32 = 8;
 const HEADER_H: i32 = 60;
+/// Rows of the device list. The first one takes an address, the others are devices.
+const ENTRY_Y: i32 = 396;
+const ENTRY_H: i32 = 48;
+const ENTRY_PITCH: i32 = ENTRY_H + space::CONTROL_GAP;
 const MAX_ENTRIES: usize = 3;
 const BUFFER_PRESETS: [u32; 3] = [10, 25, 60];
 
@@ -1577,12 +1581,16 @@ impl Painter<'_, '_> {
         travel
     }
 
-    /// Text field. Long text moves left so that the caret stays visible.
     unsafe fn field(&mut self, rc: Rect, which: TextField, value: &str, placeholder: &str) {
+        let inner = Rect::new(rc.x0 + self.s(12), rc.y0, rc.x1 - self.s(10), rc.y1);
+        self.field_in(rc, inner, which, value, placeholder);
+    }
+
+    /// Text field with its text in `inner`. Long text moves left so that the caret stays visible.
+    unsafe fn field_in(&mut self, rc: Rect, inner: Rect, which: TextField, value: &str, placeholder: &str) {
         let th = self.th;
         let border = th.border.lerp(th.border_hover, self.ui.anim.hover.get(HitAction::FocusField(which)));
         self.fill(rc, th.well, border.lerp(th.accent, self.ui.anim.focus.get(which)), radius::SM);
-        let inner = Rect::new(rc.x0 + self.s(12), rc.y0, rc.x1 - self.s(10), rc.y1);
         let mut shown = value.to_string();
         if self.ui.focus == which {
             shown += &self.ui.composition;
@@ -1604,7 +1612,7 @@ impl Painter<'_, '_> {
         } else {
             self.text(inner, &shown, Font::Body, th.text_primary, DT_LEFT);
         }
-        self.zone(rc, HitAction::FocusField(which));
+        self.zone(Rect { x1: inner.x1 + self.s(10), ..rc }, HitAction::FocusField(which));
     }
 }
 
@@ -1740,9 +1748,11 @@ impl Painter<'_, '_> {
         self.zone(rc, HitAction::RefreshDevices);
 
         let ip_input = self.ui.ip_input.clone();
-        let rc = self.rc(COL_L, 398, COL_R - 96, 432);
-        self.field(rc, TextField::ConnectIp, &ip_input, tr.pc_ip_placeholder);
-        let rc = self.rc(COL_R - 88, 398, COL_R, 432);
+        let rc = self.rc(COL_L, ENTRY_Y, COL_R, ENTRY_Y + ENTRY_H);
+        let inner = self.rc(COL_2, ENTRY_Y, COL_R - 98, ENTRY_Y + ENTRY_H);
+        self.field_in(rc, inner, TextField::ConnectIp, &ip_input, tr.pc_ip_placeholder);
+        self.entry_icon(ENTRY_Y, th.text_tertiary);
+        let rc = self.entry_controls(ENTRY_Y);
         let act = HitAction::ConnectManualIp;
         self.button(rc, self.look(Tone::Primary, act), 1.0, None, tr.btn_connect, act);
 
@@ -1750,17 +1760,18 @@ impl Painter<'_, '_> {
             let Some((row, opacity, on)) = self.ui.anim.entries.row(entry.ip) else { continue };
             let muted = self.ui.anim.muted_entries.row(entry.ip).map_or(0.0, |(_, _, on)| on);
             let top = self.dy;
-            self.dy += (row * 60.0 * self.unit()).round() as i32;
-            let rc = self.rc(COL_L, 444, COL_R, 444 + 48);
-            self.group(rc, th.surface, opacity, |p| p.device_row(444, &entry, on, muted));
+            self.dy += (row * ENTRY_PITCH as f32 * self.unit()).round() as i32;
+            let y = ENTRY_Y + ENTRY_PITCH;
+            let rc = self.rc(COL_L, y, COL_R, y + ENTRY_H);
+            self.group(rc, th.surface, opacity, |p| p.device_row(y, &entry, on, muted));
             self.dy = top;
         }
         let hint = 1.0 - self.ui.anim.entries.len();
-        let rc = self.rc(COL_L, 496, COL_R, 542);
+        let rc = self.rc(COL_L, 508, COL_R, 554);
         self.group(rc, th.surface, hint, |p| {
-            let rc = p.rc(COL_L, 496, COL_R, 520);
+            let rc = p.rc(COL_L, 508, COL_R, 532);
             p.text(rc, tr.pc_listening_lan, Font::Body, th.text_secondary, DT_CENTER);
-            let rc = p.rc(COL_L, 520, COL_R, 542);
+            let rc = p.rc(COL_L, 532, COL_R, 554);
             p.text(rc, tr.pc_add_device_hint, Font::Sub, th.text_tertiary, DT_CENTER);
         });
     }
@@ -1815,15 +1826,24 @@ impl Painter<'_, '_> {
         self.text(rc, &badge, Font::Sub, th.text_secondary, DT_CENTER);
     }
 
+    fn entry_icon(&mut self, y: i32, color: Rgb) {
+        let rc = self.rc(COL_L + 5, y, COL_L + 35, y + ENTRY_H);
+        self.icon(rc, icon_size::ENTRY, Icon::Phone, color);
+    }
+
+    /// Where every row of the device list has its buttons.
+    fn entry_controls(&self, y: i32) -> Rect {
+        self.rc(COL_R - 88, y + 8, COL_R - 8, y + ENTRY_H - 8)
+    }
+
     /// Entry of the device list. `on` runs to 1 as the device connects and `muted` as it is muted.
     unsafe fn device_row(&mut self, y: i32, entry: &DeviceEntry, on: f32, muted: f32) {
         let (tr, th) = (self.tr, self.th);
         let state = |live: Rgb, warn: Rgb| live.lerp(warn, muted);
-        let rc = self.rc(COL_L, y, COL_R, y + 48);
+        let rc = self.rc(COL_L, y, COL_R, y + ENTRY_H);
         self.fill(rc, th.well, th.border.lerp(state(th.live_border, th.warn_border), on), radius::SM);
-        let rc = self.rc(COL_L + 5, y, COL_L + 35, y + 48);
         let idle = if entry.ready { th.accent } else { th.text_tertiary };
-        self.icon(rc, icon_size::ENTRY, Icon::Phone, idle.lerp(state(th.live, th.warn), on));
+        self.entry_icon(y, idle.lerp(state(th.live, th.warn), on));
         let rc = self.rc(COL_2, y + 5, COL_R - 96, y + 25);
         self.text(rc, &peer_title(&entry.name, entry.ip), Font::Bold, th.text_primary, DT_LEFT);
         let idle = if entry.ready { th.accent_text } else { th.text_secondary };
@@ -1834,7 +1854,7 @@ impl Painter<'_, '_> {
         self.text(rc, &entry.status, Font::Sub, sub_color, DT_LEFT);
 
         // The controls of the new state fade in while the colors move over.
-        let rc = self.rc(COL_R - 88, y + 8, COL_R - 8, y + 40);
+        let rc = self.entry_controls(y);
         self.group(rc, th.well, if entry.connected { on } else { 1.0 - on }, |p| {
             if entry.connected {
                 let rc = p.rc(COL_R - 80, y + 8, COL_R - 48, y + 40);
@@ -1897,17 +1917,17 @@ impl Painter<'_, '_> {
 
         // Loopback test
         self.card(522, 628, tr.pc_mic_test);
-        let rc = self.rc(COL_L, 578, COL_L + 148, 612);
+        let rc = self.rc(COL_L, 580, COL_L + 148, 612);
         let act = HitAction::RunLoopbackProbe;
         self.button(rc, self.look(Tone::Primary, act), 1.0, Some(Icon::Play), tr.pc_run_test, act);
-        let rc = self.rc(COL_L + 156, 578, COL_L + 190, 612);
+        let rc = self.rc(COL_L + 156, 580, COL_L + 188, 612);
         self.icon_button(rc, Tone::Neutral, Icon::Sliders, HitAction::OpenSoundCpl);
         let (msg, color) = if self.ui.probe_status.is_empty() {
             (tr.pc_test_hint.to_string(), th.text_tertiary)
         } else {
             (self.ui.probe_status.clone(), if self.ui.probe_ok { th.live_text } else { th.warn })
         };
-        let rc = self.rc(COL_L + 202, 578, COL_R, 612);
+        let rc = self.rc(COL_L + 200, 580, COL_R, 612);
         self.text(rc, &msg, Font::Sub, color, DT_LEFT);
     }
 

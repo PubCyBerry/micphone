@@ -78,12 +78,12 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "[4/4] Signing pure-native APK (v2 + v3)..."
 $keystore = if ($env:ANDROID_KEYSTORE_PATH) { $env:ANDROID_KEYSTORE_PATH } else { "$repoRoot\android\community-signing.jks" }
-$ksPass = if ($env:ANDROID_KEYSTORE_PASS) { $env:ANDROID_KEYSTORE_PASS } else { "micphone123" }
+$ksPass = if ($env:ANDROID_KEYSTORE_PASS) { $env:ANDROID_KEYSTORE_PASS } else { "soundlink" }
 if (-not (Test-Path $keystore)) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     & keytool -genkeypair -keystore $keystore -storepass $ksPass -keypass $ksPass `
-        -alias micphone -keyalg RSA -keysize 2048 -validity 10000 `
+        -alias soundlink -keyalg RSA -keysize 2048 -validity 10000 `
         -dname "CN=Soundlink, OU=Audio, O=Soundlink, L=Seoul, S=Seoul, C=KR" *> $null
     $ErrorActionPreference = $prevEap
 }

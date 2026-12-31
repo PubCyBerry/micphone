@@ -10,3 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 soundlink-core = { path = "../soundlink-core" }
+
+[build-dependencies]
+soundlink-core = { path = "../soundlink-core" }

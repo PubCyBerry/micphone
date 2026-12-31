@@ -1,7 +1,6 @@
 //! Zero-dependency pure-Rust compile-time Windows `.ico` COFF `.rsrc` generator.
 //!
-//! Generates the official 2-color Soundlink "Mobius Flow" icon (#11100F Warm Carbon +
-//! #F08C3A Studio Amber) using 4x4 supersampled SDF anti-aliasing at 256, 48, 32, and 16 px,
+//! Rasterizes the shared Soundlink brand badge (`soundlink_core::icons`) with 4x4 supersampling
 //! and links it directly into the Windows PE `.rsrc` section (Explorer, Start Menu, Taskbar,
 //! Titlebar, and System Tray) without requiring `windres`, `rc.exe`, or any external crate.
 
@@ -9,13 +8,10 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const BG_R: f32 = 17.0;
-const BG_G: f32 = 16.0;
-const BG_B: f32 = 15.0;
+use soundlink_core::icons::{brand_badge_sdf, brand_mark_sdf, BRAND_BG, BRAND_BOX, BRAND_FG};
 
-const FG_R: f32 = 240.0;
-const FG_G: f32 = 140.0;
-const FG_B: f32 = 58.0;
+/// Small (16), taskbar (24) and large (32) icons at 100 to 200 % scaling, plus Explorer sizes.
+const SIZES: [u32; 10] = [256, 64, 48, 40, 36, 32, 30, 24, 20, 16];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -28,11 +24,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
 
-    let sizes: [u32; 4] = [256, 48, 32, 16];
-    let dibs: Vec<(u32, Vec<u8>)> = sizes
-        .iter()
-        .map(|&sz| (sz, build_icon_dib(sz, sz <= 20)))
-        .collect();
+    let dibs: Vec<(u32, Vec<u8>)> = SIZES.iter().map(|&sz| (sz, build_icon_dib(sz))).collect();
 
     let coff = build_rsrc_coff(&dibs);
     let obj_path = out_dir.join("soundlink_icon.obj");
@@ -42,78 +34,8 @@ fn main() {
     println!("cargo:rustc-link-arg={}", obj_path.display());
 }
 
-#[inline]
-fn sdf_round_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-#[inline]
-fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax;
-    let pay = py - ay;
-    let bax = bx - ax;
-    let bay = by - ay;
-    let denom = (bax * bax + bay * bay).max(1e-6);
-    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
-    let dx = pax - bax * h;
-    let dy = pay - bay * h;
-    (dx * dx + dy * dy).sqrt()
-}
-
-/// Exact SDF of a circular arc with round caps centered at (cx, cy), radius `rad`,
-/// spanning clockwise from `a0_deg` to `a1_deg` in Y-down screen coordinates.
-fn sdf_arc(px: f32, py: f32, cx: f32, cy: f32, rad: f32, a0_deg: f32, a1_deg: f32, half_w: f32) -> f32 {
-    let dx = px - cx;
-    let dy = py - cy;
-    let mut ang = dy.atan2(dx).to_degrees();
-    let mid = 0.5 * (a0_deg + a1_deg);
-    let half_span = 0.5 * (a1_deg - a0_deg);
-    while ang - mid > 180.0 {
-        ang -= 360.0;
-    }
-    while ang - mid < -180.0 {
-        ang += 360.0;
-    }
-    let d_centerline = if (ang - mid).abs() <= half_span {
-        ((dx * dx + dy * dy).sqrt() - rad).abs()
-    } else {
-        let r0 = a0_deg.to_radians();
-        let r1 = a1_deg.to_radians();
-        let d0 = ((px - (cx + rad * r0.cos())).powi(2) + (py - (cy + rad * r0.sin())).powi(2)).sqrt();
-        let d1 = ((px - (cx + rad * r1.cos())).powi(2) + (py - (cy + rad * r1.sin())).powi(2)).sqrt();
-        d0.min(d1)
-    };
-    d_centerline - half_w
-}
-
-/// Half of the 180-degree symmetric Soundlink "Mobius Flow" ribbon in rotated `(u, v)` space.
-fn mobius_half_sdf(u: f32, v: f32, hw: f32, hw_outer: f32) -> f32 {
-    let mut d = sdf_segment(u, v, -11.5, -4.5, -6.5, -13.0) - hw;
-    d = d.min(sdf_segment(u, v, -6.5, -13.0, 14.0, -13.0) - hw);
-    d = d.min(sdf_arc(u, v, 14.0, 0.0, 13.0, -90.0, 45.0, hw));
-    d = d.min(sdf_arc(u, v, 14.0, 0.0, 23.8, -112.0, -18.0, hw_outer));
-    d
-}
-
-/// Soundlink "Mobius Flow" foreground SDF in [0..108] normalized icon space.
-fn mobius_flow_fg_sdf(x: f32, y: f32, compact: bool) -> f32 {
-    let dx = x - 54.0;
-    let dy = y - 54.0;
-    let s = 0.70710678f32;
-    let scale = if compact { 0.88 } else { 0.96 };
-    let u = (dx - dy) * s * scale;
-    let v = (dx + dy) * s * scale;
-    let hw = if compact { 5.0 } else { 4.5 };
-    let hw_outer = if compact { 2.9 } else { 2.5 };
-    mobius_half_sdf(u, v, hw, hw_outer).min(mobius_half_sdf(-u, -v, hw, hw_outer))
-}
-
-/// Rasterize Concept C into a Win32 DIB (`BITMAPINFOHEADER` + bottom-up BGRA + bottom-up 1bpp AND mask).
-fn build_icon_dib(size: u32, compact: bool) -> Vec<u8> {
+/// Rasterize the brand badge into a Win32 DIB (`BITMAPINFOHEADER` + bottom-up BGRA + bottom-up 1bpp AND mask).
+fn build_icon_dib(size: u32) -> Vec<u8> {
     let sz = size as usize;
     let bgra_bytes = sz * sz * 4;
     let mask_stride = ((sz + 31) / 32) * 4;
@@ -140,10 +62,7 @@ fn build_icon_dib(size: u32, compact: bool) -> Vec<u8> {
     // 4x4 stratified supersampling per output pixel for studio-grade edges at every DPI
     const SS: usize = 4;
     let inv_ss2 = 1.0 / ((SS * SS) as f32);
-    let scale = 108.0 / (size as f32);
-    let pad = if compact { 2.0 } else { 4.0 };
-    let badge_h = 54.0 - pad;
-    let badge_r = badge_h * 0.44; // sleek Win11 rounded square
+    let scale = BRAND_BOX / (size as f32);
 
     for y in 0..sz {
         // DIB rows are bottom-up
@@ -161,19 +80,12 @@ fn build_icon_dib(size: u32, compact: bool) -> Vec<u8> {
                 let uy = ((y as f32) + ((sy as f32) + 0.5) / (SS as f32)) * scale;
                 for sx in 0..SS {
                     let ux = ((x as f32) + ((sx as f32) + 0.5) / (SS as f32)) * scale;
-                    let d_bg = sdf_round_box(ux, uy, 54.0, 54.0, badge_h, badge_h, badge_r);
-                    if d_bg <= 0.0 {
-                        let d_fg = mobius_flow_fg_sdf(ux, uy, compact);
+                    if brand_badge_sdf(ux, uy) <= 0.0 {
+                        let color = if brand_mark_sdf(ux, uy) <= 0.0 { BRAND_FG } else { BRAND_BG };
                         sum_a += 1.0;
-                        if d_fg <= 0.0 {
-                            sum_r += FG_R;
-                            sum_g += FG_G;
-                            sum_b += FG_B;
-                        } else {
-                            sum_r += BG_R;
-                            sum_g += BG_G;
-                            sum_b += BG_B;
-                        }
+                        sum_r += color.r as f32;
+                        sum_g += color.g as f32;
+                        sum_b += color.b as f32;
                     }
                 }
             }

@@ -322,17 +322,6 @@ pub struct Spring {
 
 impl Spring {
     #[inline]
-    pub const fn micro(initial: f32) -> Self {
-        Self {
-            value: initial,
-            target: initial,
-            velocity: 0.0,
-            stiffness: 380.0,
-            damping: 36.0,
-        }
-    }
-
-    #[inline]
     pub const fn control(initial: f32) -> Self {
         Self {
             value: initial,

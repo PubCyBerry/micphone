@@ -34,7 +34,6 @@ pub enum Icon {
     Moon,
     VoiceDsp,
     Keyboard,
-    Keypad,
     TrayDock,
     WindowClose,
     AutoStart,
@@ -43,7 +42,6 @@ pub enum Icon {
     ScreenOff,
     Theme,
     Globe,
-    Edit,
     PinLock,
     Battery,
     Power,
@@ -253,10 +251,6 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
                 .min(key(15.8))
                 .min(line((8.8, 14.0), (15.2, 14.0)))
         }
-        Icon::Keypad => {
-            let near = |v: f32| ((v - 6.8) / 5.2 + 0.5).clamp(0.0, 2.99) as i32 as f32 * 5.2 + 6.8;
-            disc(x, y, (near(x), near(y)), 1.45)
-        }
         Icon::TrayDock => path(&[(5.0, 14.5), (5.0, 18.5), (19.0, 18.5), (19.0, 14.5)])
             .min(line((12.0, 4.8), (12.0, 14.2)))
             .min(path(&[(8.5, 10.8), (12.0, 14.4), (15.5, 10.8)])),
@@ -292,15 +286,6 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
                 .min(seg(x, y, (5.2, 12.0), (18.8, 12.0), 0.75))
                 .min(meridian.max(disc(x, y, (12.0, 12.0), 7.2)))
         }
-        Icon::Edit => path(&[
-            (5.0, 19.0),
-            (6.0, 14.8),
-            (15.6, 5.2),
-            (18.8, 8.4),
-            (9.2, 18.0),
-            (5.0, 19.0),
-        ])
-        .min(line((13.4, 7.4), (16.6, 10.6))),
         Icon::PinLock => frame((12.0, 14.2), (5.8, 4.6), 1.4)
             .min(const { Arc::new(12.0, 8.8, 3.5, -180.0, 0.0, STROKE) }.sdf(x, y))
             .min(disc(x, y, (12.0, 14.2), 1.25)),
@@ -374,11 +359,11 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 39] = [
+    const ALL: [Icon; 37] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
-        Icon::VoiceDsp, Icon::Keyboard, Icon::Keypad, Icon::TrayDock, Icon::WindowClose, Icon::AutoStart,
-        Icon::Reconnect, Icon::Refresh, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::Edit, Icon::PinLock,
+        Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::AutoStart,
+        Icon::Reconnect, Icon::Refresh, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
         Icon::Previous, Icon::Next, Icon::Wifi,
         Icon::Usb, Icon::Shield,

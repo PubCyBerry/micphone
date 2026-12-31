@@ -922,6 +922,8 @@ impl Painter<'_, '_> {
         let mut rc = self.rc(CARD_L, y0, CARD_R, y1);
         rc.y1 += extra;
         self.fill(rc, self.th.surface, self.th.border, radius::LG);
+        #[cfg(test)]
+        seen::card(rc);
         if !title.is_empty() {
             let rc = self.rc(COL_L, y0 + 12, COL_R, y0 + 40);
             self.text(rc, title, FS_H2, true, self.th.text_primary, Align::Left);
@@ -983,7 +985,7 @@ impl Painter<'_, '_> {
     fn button(&mut self, rc: UiRect, look: Look, opacity: f32, icon: Icon, label: &str, size: i32, act: TouchAction) {
         self.fill(rc, look.fill, look.border, radius::SM);
         #[cfg(test)]
-        seen::control(rc);
+        seen::button(rc);
         let inner = rc.inset(self.dp(3));
         self.group(inner, look.fill, opacity, |p| {
             let text_w = if label.is_empty() { 0 } else { p.text_width(label, size, true) };

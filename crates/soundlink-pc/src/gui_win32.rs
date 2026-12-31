@@ -1568,6 +1568,8 @@ impl Painter<'_, '_> {
     unsafe fn card(&mut self, y0: i32, y1: i32, title: &str) {
         let rc = self.rc(CARD_L, y0, CARD_R, y1);
         self.fill(rc, self.th.surface, self.th.border, radius::LG);
+        #[cfg(test)]
+        seen::card(rc);
         if !title.is_empty() {
             let rc = self.rc(COL_L, y0 + 12, COL_R, y0 + 40);
             self.text(rc, title, Font::H2, self.th.text_primary, DT_LEFT);
@@ -1611,7 +1613,7 @@ impl Painter<'_, '_> {
     unsafe fn button(&mut self, rc: Rect, look: Look, opacity: f32, icon: Option<Icon>, label: &str, act: HitAction) {
         self.fill(rc, look.fill, look.border, radius::SM);
         #[cfg(test)]
-        seen::control(rc);
+        seen::button(rc);
         let inner = rc.inset(self.s(3));
         self.group(inner, look.fill, opacity, |p| {
             p.icon_label(rc, icon, icon_size::BUTTON, label, Font::Bold, look.ink);

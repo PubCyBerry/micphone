@@ -175,6 +175,9 @@ pub struct Strings {
     pub mob_toast_pin_saved: &'static str,
     pub mob_toast_pin_off: &'static str,
     pub mob_toast_addr_saved: &'static str,
+    pub notify_channel: &'static str,
+    pub notify_waiting: &'static str,
+    pub notify_close: &'static str,
 
     // What the options do: one or two sentences, one per line
     pub pc_sound_settings: &'static str,
@@ -327,6 +330,9 @@ pub const EN: Strings = Strings {
     mob_toast_pin_saved: "Security PIN saved",
     mob_toast_pin_off: "Security PIN turned off",
     mob_toast_addr_saved: "Saved computer address",
+    notify_channel: "Microphone status",
+    notify_waiting: "Waiting for a PC to connect",
+    notify_close: "Close",
 
     pc_sound_settings: "Sound Settings",
     about_virtual_mic: "Apps like Discord can use it as a mic.",
@@ -478,6 +484,9 @@ pub const KO: Strings = Strings {
     mob_toast_pin_saved: "보안 PIN을 저장했습니다",
     mob_toast_pin_off: "보안 PIN을 해제했습니다",
     mob_toast_addr_saved: "컴퓨터 주소를 저장했습니다",
+    notify_channel: "마이크 상태",
+    notify_waiting: "PC의 연결을 기다립니다",
+    notify_close: "종료",
 
     pc_sound_settings: "소리 설정",
     about_virtual_mic: "Discord 같은 앱의 마이크로 쓸 수 있습니다.",

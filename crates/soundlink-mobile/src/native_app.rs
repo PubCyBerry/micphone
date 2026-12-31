@@ -6,7 +6,7 @@
 //! - Multi-PC simulcast toggle list (`1 Phone -> up to 4 PCs`), Audio Quality (`16/24/48 kHz`),
 //!   Uncompressed PCM16 toggle, Latency (`5/10/20 ms`), Ambient Noise Removal, and Keyboard Sound Suppression
 //! - Native Android Skia glyph cache via `libjnigraphics.so` (full Korean + Latin + real 600 SemiBold)
-//! - Zero Java, zero Kotlin, zero `classes.dex` (`android:hasCode="false"`)
+//! - Zero Java, zero Kotlin. The foreground service class comes from `soundlink-dex` and has only native methods
 
 #![cfg(target_os = "android")]
 #![allow(non_camel_case_types, non_snake_case)]
@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+mod mic_service;
 
 use soundlink_core::components::{self, LinkState, Look, Tone, Topic};
 use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
@@ -715,42 +717,36 @@ fn current_activity_global() -> Option<(usize, jobject)> {
     if act.is_null() { None } else { Some((br.vm, act)) }
 }
 
-unsafe fn os_ensure_mic_permission() -> bool {
+const MIC_PERMISSION: &[u8] = b"android.permission.RECORD_AUDIO\0";
+const NOTIFICATION_PERMISSION: &[u8] = b"android.permission.POST_NOTIFICATIONS\0";
+
+unsafe fn os_has_permission(name: &[u8]) -> bool {
     let Some((vm, act)) = current_activity_global() else { return false; };
     let Some(env) = attach_jni(vm as *mut JavaVM) else { return false; };
-    let act_cls = jni_find_class(env, b"android/app/Activity\0");
-    if act_cls.is_null() { return false; }
+    let arg = jni_new_str(env, name);
+    let state = jni_get_int(env, act, b"checkSelfPermission\0", b"(Ljava/lang/String;)I\0", &[jvalue { l: arg }]);
+    jni_del_local(env, arg);
+    state == 0
+}
 
-    let check_m = jni_get_method(env, act_cls, b"checkSelfPermission\0", b"(Ljava/lang/String;)I\0");
-    let req_m = jni_get_method(env, act_cls, b"requestPermissions\0", b"([Ljava/lang/String;I)V\0");
-    let perm_str = jni_new_str(env, b"android.permission.RECORD_AUDIO\0");
-    if check_m.is_null() || perm_str.is_null() {
-        jni_del_local(env, act_cls);
-        return false;
+/// Asks for the permissions in `names` that are missing. The dialog needs the app on screen.
+unsafe fn os_request_permissions(names: &[&[u8]]) {
+    let missing: Vec<&[u8]> = names.iter().copied().filter(|n| !os_has_permission(n)).collect();
+    let Some((vm, act)) = current_activity_global() else { return; };
+    let Some(env) = attach_jni(vm as *mut JavaVM) else { return; };
+    if missing.is_empty() || !jni_push_frame(env) {
+        return;
     }
-
     let fns = *env;
-    let call_int_a: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) -> i32 = core::mem::transmute(*fns.add(51));
-    let arg_check = [jvalue { l: perm_str }];
-    let granted = call_int_a(env, act, check_m, arg_check.as_ptr()) == 0;
-    let _ = jni_clear_exc(env);
-
-    if !granted && !req_m.is_null() {
-        let str_cls = jni_find_class(env, b"java/lang/String\0");
-        if !str_cls.is_null() {
-            let new_arr: unsafe extern "C" fn(*mut JNIEnv, i32, jclass, jobject) -> jobjectArray = core::mem::transmute(*fns.add(172));
-            let arr = new_arr(env, 1, str_cls, perm_str);
-            if !arr.is_null() {
-                let args_req = [jvalue { l: arr }, jvalue { i: 101 }];
-                jni_call_void(env, act, req_m, args_req.as_ptr());
-                jni_del_local(env, arr);
-            }
-            jni_del_local(env, str_cls);
-        }
+    let new_array: unsafe extern "C" fn(*mut JNIEnv, i32, jclass, jobject) -> jobjectArray =
+        core::mem::transmute(*fns.add(172));
+    let set_item: unsafe extern "C" fn(*mut JNIEnv, jobjectArray, i32, jobject) = core::mem::transmute(*fns.add(174));
+    let array = new_array(env, missing.len() as i32, jni_find_class(env, b"java/lang/String\0"), null_mut());
+    for (i, name) in missing.iter().enumerate() {
+        set_item(env, array, i as i32, jni_new_str(env, name));
     }
-    jni_del_local(env, perm_str);
-    jni_del_local(env, act_cls);
-    granted
+    jni_run(env, act, b"requestPermissions\0", b"([Ljava/lang/String;I)V\0", &[jvalue { l: array }, jvalue { i: 101 }]);
+    jni_pop_frame(env);
 }
 
 unsafe fn os_set_wakelock(acquire: bool) {
@@ -1230,6 +1226,20 @@ enum AppCmd {
     InputLost = 7,
     Redraw = 8,
     ConfigChanged = 9,
+    /// Something changed outside the UI thread. The event loop looks at all shared state when it wakes.
+    Wake = 10,
+    ToggleStream = 11,
+    ToggleMute = 12,
+    Close = 13,
+    TaskRemoved = 14,
+    Resumed = 15,
+}
+
+impl AppCmd {
+    /// Commands that the notification sends as the number of its intent action.
+    fn from_notification(n: u8) -> Option<Self> {
+        [AppCmd::ToggleStream, AppCmd::ToggleMute, AppCmd::Close].into_iter().find(|c| *c as u8 == n)
+    }
 }
 
 struct BridgeHandles {
@@ -1242,6 +1252,13 @@ struct BridgeHandles {
 }
 
 static HANDLES: OnceLock<BridgeHandles> = OnceLock::new();
+/// Set when Android creates the activity again while the process lives on.
+static ACTIVITY_RECREATED: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the UI thread, which sleeps without a timeout while the app is not on screen.
+pub(crate) fn wake_ui() {
+    post_cmd(AppCmd::Wake);
+}
 
 fn post_cmd(cmd: AppCmd) {
     if let Some(h) = HANDLES.get() {
@@ -1435,6 +1452,12 @@ struct AppUiModel {
     config_file: PathBuf,
     font: Option<TtfFont>,
     did_auto_start: bool,
+    notifications_asked: bool,
+    notifications_allowed: bool,
+    /// The user closed the notification. Opening the app or starting the microphone brings it back.
+    service_closed: bool,
+    service_retry: Instant,
+    connected_since_ms: i64,
     toast_msg: String,
     anim: MobileMotion,
 }
@@ -1618,6 +1641,49 @@ impl AppUiModel {
         }
     }
 
+    /// Keeps the service and its notification in step with the microphone. While nothing is sent, the
+    /// service stays for connections from a PC, and after a stop outside the app for a new start.
+    unsafe fn sync_service(&mut self, visible: bool) {
+        let (running, on) = (SHARED.running.load(Ordering::Relaxed), mic_service::is_on());
+        self.service_closed &= !running;
+        if !running && (self.service_closed || !(self.auto_accept_pc || on && !visible)) {
+            if on {
+                mic_service::hide();
+            }
+            return;
+        }
+        let now = Instant::now();
+        if !on && (!visible || now < self.service_retry || !os_has_permission(MIC_PERMISSION)) {
+            return;
+        }
+        // Pauses in speech are not worth a new notification.
+        let state = match link_state() {
+            LinkState::Quiet => LinkState::Live,
+            state => state,
+        };
+        if !running || !SHARED.server_alive.load(Ordering::Relaxed) {
+            self.connected_since_ms = 0;
+        } else if self.connected_since_ms == 0 {
+            let unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            self.connected_since_ms = unix.map_or(0, |t| t.as_millis() as i64);
+        }
+        let names = self.active_pcs.iter().map(|(ip, _)| self.pc_name(*ip).unwrap_or_else(|| ip.to_string()));
+        let detail = match state {
+            LinkState::Idle if self.auto_accept_pc => self.tr().notify_waiting.to_string(),
+            _ => names.collect::<Vec<_>>().join(", "),
+        };
+        mic_service::show(mic_service::Status {
+            state,
+            detail,
+            since_ms: self.connected_since_ms,
+            lang: self.lang(),
+            allowed: self.notifications_allowed,
+        });
+        if !mic_service::is_on() {
+            self.service_retry = now + Duration::from_secs(1);
+        }
+    }
+
     fn is_pc_active(&self, ip: Ipv4Addr) -> bool {
         self.active_pcs.iter().any(|(aip, _)| *aip == ip)
     }
@@ -1656,6 +1722,7 @@ impl AppUiModel {
         let mut auto_start_on_launch = false;
         let mut auto_accept_pc = true;
         let mut use_wakelock = true;
+        let mut notifications_asked = false;
 
         if let Ok(txt) = std::fs::read_to_string(&config_file) {
             for line in txt.lines() {
@@ -1709,6 +1776,7 @@ impl AppUiModel {
                         "autostart" => auto_start_on_launch = v == "1",
                         "auto" => auto_accept_pc = v == "1",
                         "wakelock" => use_wakelock = v == "1",
+                        "notify_asked" => notifications_asked = v == "1",
                         _ => {}
                     }
                 }
@@ -1805,6 +1873,11 @@ impl AppUiModel {
             config_file,
             font,
             did_auto_start: false,
+            notifications_asked,
+            notifications_allowed: false,
+            service_closed: false,
+            service_retry: Instant::now(),
+            connected_since_ms: 0,
             toast_msg: String::new(),
             anim,
         }
@@ -1814,7 +1887,7 @@ impl AppUiModel {
         let active_str: Vec<String> = self.active_pcs.iter().map(|(ip, p)| format!("{ip}:{p}")).collect();
         let saved_str: Vec<String> = self.saved_pcs.iter().map(|s| format!("{}:{}|{}", s.ip, s.port, s.name)).collect();
         let data = format!(
-            "device_name={}\nlang={}\ntheme={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\n",
+            "device_name={}\nlang={}\ntheme={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\nnotify_asked={}\n",
             self.device_name,
             self.lang_pref.as_str(),
             self.theme.as_str(),
@@ -1832,7 +1905,8 @@ impl AppUiModel {
             if self.dtx_enabled { 1 } else { 0 },
             if self.auto_start_on_launch { 1 } else { 0 },
             if self.auto_accept_pc { 1 } else { 0 },
-            if self.use_wakelock { 1 } else { 0 }
+            if self.use_wakelock { 1 } else { 0 },
+            self.notifications_asked as u8
         );
         let _ = std::fs::write(&self.config_file, data);
     }
@@ -2728,7 +2802,8 @@ unsafe fn start_stream_with_ui(ui: &mut AppUiModel) {
     if ui.active_pcs.is_empty() {
         return;
     }
-    if !os_ensure_mic_permission() {
+    if !os_has_permission(MIC_PERMISSION) {
+        os_request_permissions(&[MIC_PERMISSION]);
         return;
     }
     if ui.use_wakelock {
@@ -2740,6 +2815,11 @@ unsafe fn start_stream_with_ui(ui: &mut AppUiModel) {
     if start_engine_multi(&ui.active_pcs, ui.pin_u32(), ui.stream_cfg).is_err() {
         os_set_wakelock(false);
     }
+}
+
+unsafe fn stop_stream() {
+    stop_engine();
+    os_set_wakelock(false);
 }
 
 unsafe fn restart_if_streaming(ui: &mut AppUiModel) {
@@ -2770,8 +2850,7 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
         }
         TouchAction::ToggleStream => {
             if SHARED.running.load(Ordering::Relaxed) {
-                stop_engine();
-                os_set_wakelock(false);
+                stop_stream();
             } else {
                 start_stream_with_ui(ui);
                 if !SHARED.running.load(Ordering::Relaxed) && ui.active_pcs.is_empty() {
@@ -2792,8 +2871,7 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
                     send_bye_to_pc_internal(ip, port, ui.pin_u32());
                     set_active_targets_internal(&ui.active_pcs);
                     if ui.active_pcs.is_empty() {
-                        stop_engine();
-                        os_set_wakelock(false);
+                        stop_stream();
                     }
                 }
             } else {
@@ -2909,7 +2987,13 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     ui.refresh_palette();
     ui.phone_ips = detect_phone_ips();
     ui.battery_ok = os_is_battery_unrestricted();
-    let _ = os_ensure_mic_permission();
+    if ui.notifications_asked {
+        os_request_permissions(&[MIC_PERMISSION]);
+    } else {
+        os_request_permissions(&[MIC_PERMISSION, NOTIFICATION_PERMISSION]);
+        ui.notifications_asked = true;
+        ui.save();
+    }
 
     start_discovery_internal(ui.pin_u32());
 
@@ -2962,6 +3046,10 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                 match cmd_byte {
                     x if x == AppCmd::Start as u8 => {
                         visible = true;
+                        ui.service_closed = false;
+                        if ACTIVITY_RECREATED.swap(false, Ordering::Relaxed) {
+                            ui.did_auto_start = SHARED.running.load(Ordering::Relaxed);
+                        }
                         ui.phone_ips = detect_phone_ips();
                         ui.battery_ok = os_is_battery_unrestricted();
                         ui.anim.last_tick = Instant::now();
@@ -2973,15 +3061,9 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                     x if x == AppCmd::Stop as u8 => {
                         visible = false;
                         ui.finish_edit();
-                        if !SHARED.running.load(Ordering::Relaxed) {
-                            stop_discovery_internal();
-                        }
                     }
                     x if x == AppCmd::Destroy as u8 => {
                         visible = false;
-                        if !SHARED.running.load(Ordering::Relaxed) {
-                            stop_discovery_internal();
-                        }
                         if !cur_input.is_null() {
                             AInputQueue_detachLooper(cur_input);
                             cur_input = null_mut();
@@ -3027,13 +3109,31 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         }
                         signal_sync_ack();
                     }
+                    // Also after a permission dialog, which only pauses the activity.
+                    x if x == AppCmd::Resumed as u8 => {
+                        ui.notifications_allowed = os_has_permission(NOTIFICATION_PERMISSION);
+                    }
                     x if x == AppCmd::Redraw as u8 => dirty = true,
                     x if x == AppCmd::ConfigChanged as u8 => {
                         ui.os_dark = OS_DARK.load(Ordering::Relaxed);
                         ui.refresh_palette();
                         dirty = true;
                     }
-                    _ => {}
+                    x if x == AppCmd::ToggleStream as u8 => {
+                        if SHARED.running.load(Ordering::Relaxed) {
+                            stop_stream();
+                        } else {
+                            start_stream_with_ui(&mut ui);
+                        }
+                        dirty = true;
+                    }
+                    x if x == AppCmd::ToggleMute as u8 => {
+                        set_muted_internal(!SHARED.muted.load(Ordering::Relaxed));
+                        dirty = true;
+                    }
+                    // A running microphone outlives both, see `sync_service`.
+                    x if x == AppCmd::Close as u8 || x == AppCmd::TaskRemoved as u8 => ui.service_closed = true,
+                    _ => dirty = true,
                 }
             }
         } else if ident == IDENT_INPUT && !cur_input.is_null() {
@@ -3204,8 +3304,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
 
         let (_, _, remote_stop, restart_req, _, _, _) = read_telemetry_internal();
         if remote_stop && SHARED.running.load(Ordering::Relaxed) {
-            stop_engine();
-            os_set_wakelock(false);
+            stop_stream();
             dirty = true;
         } else if restart_req && SHARED.running.load(Ordering::Relaxed) {
             // Auto-recover from Bluetooth/headphone audio route disconnect!
@@ -3213,6 +3312,11 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             thread::sleep(Duration::from_millis(120));
             start_stream_with_ui(&mut ui);
             dirty = true;
+        }
+
+        ui.sync_service(visible);
+        if ident == IDENT_PIPE && !visible && !mic_service::is_on() {
+            stop_discovery_internal();
         }
 
         if visible && !cur_win.is_null() {
@@ -3235,6 +3339,10 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
 // ============================================================================
 
 unsafe extern "C" fn cb_on_start(_act: *mut ANativeActivity) { post_cmd(AppCmd::Start); }
+unsafe extern "C" fn cb_on_resume(_act: *mut ANativeActivity) {
+    post_cmd(AppCmd::Resumed);
+}
+
 unsafe extern "C" fn cb_on_stop(_act: *mut ANativeActivity) { post_cmd(AppCmd::Stop); }
 unsafe extern "C" fn cb_on_destroy(_act: *mut ANativeActivity) { post_cmd_and_wait(AppCmd::Destroy); }
 unsafe extern "C" fn cb_on_config_changed(act: *mut ANativeActivity) {
@@ -3299,11 +3407,13 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         });
     }
 
+    mic_service::register((*activity).env, (*activity).clazz);
     install_main_task_queue();
     OS_DARK.store(read_os_dark(activity), Ordering::Relaxed);
 
     let cb = &mut *(*activity).callbacks;
     cb.onStart = Some(cb_on_start);
+    cb.onResume = Some(cb_on_resume);
     cb.onStop = Some(cb_on_stop);
     cb.onConfigurationChanged = Some(cb_on_config_changed);
     cb.onDestroy = Some(cb_on_destroy);
@@ -3334,6 +3444,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
                 .ok();
         }
     } else {
+        ACTIVITY_RECREATED.store(true, Ordering::Relaxed);
         post_cmd(AppCmd::Start);
     }
 }

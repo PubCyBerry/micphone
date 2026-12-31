@@ -5,6 +5,7 @@ members = [
     "crates/soundlink-pc",
     "crates/soundlink-mobile",
     "crates/soundlink-dex",
+    "crates/soundlink-uicheck",
 ]
 
 [workspace.package]
@@ -18,3 +19,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 overflow-checks = false
+
+# The layout tests draw every screen, which is slow without optimization.
+[profile.test]
+opt-level = 1

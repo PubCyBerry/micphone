@@ -76,6 +76,9 @@ fn settings_file(product: &str) -> PathBuf {
 }
 
 fn config_path() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("soundlink-test-settings.ini");
+    }
     settings_file("Soundlink")
 }
 

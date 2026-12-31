@@ -1,0 +1,9 @@
+[package]
+name = "soundlink-uicheck"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+description = "Records what a screen draws and reports overlaps, cut text and edges that do not line up. Tests only"
+
+[dependencies]
+soundlink-core = { path = "../soundlink-core" }

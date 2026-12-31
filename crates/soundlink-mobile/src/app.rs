@@ -13,6 +13,8 @@ use std::time::Instant;
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(test)]
+mod layout_test;
 
 use soundlink_core::components::{self, LinkState, Look, Tone, Topic};
 use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
@@ -22,6 +24,9 @@ use soundlink_core::motion::{
     selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, PULSE_RATE,
 };
 use soundlink_core::protocol::{is_device_name_char, DEFAULT_UDP_PORT, MAX_DEVICE_NAME_BYTES};
+
+#[cfg(test)]
+use soundlink_uicheck as seen;
 
 use crate::font_renderer::{FrameCanvas, UiRect};
 use crate::ttf::TtfFont;
@@ -806,7 +811,7 @@ const COL_R: i32 = CARD_R - space::CARD_PAD;
 /// Second column: labels next to a row icon.
 const COL_2: i32 = COL_L + 30;
 const ROW_H: i32 = 48;
-const SEG_W: i32 = 174;
+const SEG_W: i32 = 168;
 const SLIDER_KNOB_R: i32 = 9;
 /// Line height of the descriptions below the rows.
 const HELP_LINE: i32 = 17;
@@ -866,12 +871,16 @@ impl Painter<'_, '_> {
     }
 
     fn fill(&mut self, rc: UiRect, fill: Rgb, border: Rgb, rad: i32) {
+        #[cfg(test)]
+        seen::shape(rc);
         let rad = self.dp(rad) as f32;
         self.cv.fill_round_card_alpha(rc, fill, border, rad, 1.0);
     }
 
     fn icon(&mut self, rc: UiRect, size: i32, icon: Icon, color: Rgb) {
         let size = self.dp(size);
+        #[cfg(test)]
+        seen::icon(rc, size);
         let (x, y) = ((rc.x0 + rc.x1 - size) / 2, (rc.y0 + rc.y1 - size) / 2);
         let half = size as f32 * 0.5;
         self.cv.draw_icon(x as f32 + half, y as f32 + half, size as f32, icon, color);
@@ -885,6 +894,12 @@ impl Painter<'_, '_> {
     /// Single line, vertically centered in `rc`, shortened with an ellipsis when it does not fit.
     fn text(&mut self, rc: UiRect, text: &str, size: i32, bold: bool, color: Rgb, align: Align) {
         let mut width = self.text_width(text, size, bold);
+        #[cfg(test)]
+        seen::text(rc, text, width, self.dp(size), match align {
+            Align::Left => seen::Align::Left,
+            Align::Center => seen::Align::Center,
+            Align::Right => seen::Align::Right,
+        });
         let mut shown = text.to_string();
         if width > rc.w() {
             while width > rc.w() && shown.pop().is_some() {
@@ -967,6 +982,8 @@ impl Painter<'_, '_> {
     /// Button whose icon and label are centered together and fade together.
     fn button(&mut self, rc: UiRect, look: Look, opacity: f32, icon: Icon, label: &str, size: i32, act: TouchAction) {
         self.fill(rc, look.fill, look.border, radius::SM);
+        #[cfg(test)]
+        seen::control(rc);
         let inner = rc.inset(self.dp(3));
         self.group(inner, look.fill, opacity, |p| {
             let text_w = if label.is_empty() { 0 } else { p.text_width(label, size, true) };
@@ -1009,6 +1026,8 @@ impl Painter<'_, '_> {
     fn toggle_row(&mut self, y: i32, first: bool, topic: Topic, pos: f32, act: TouchAction) {
         self.row(y, first, topic, pos, 48, Some(act));
         let rc = self.rc(COL_R - 48, y + 11, COL_R, y + ROW_H - 11);
+        #[cfg(test)]
+        seen::shape(rc);
         components::toggle(self.cv, rc, pos, 0.0, &self.th);
     }
 
@@ -1037,6 +1056,11 @@ impl Painter<'_, '_> {
         self.text(rc, value, FS_BODY, true, self.th.text_tertiary.lerp(self.th.accent_text, on), Align::Right);
         let travel = self.rc(COL_L + SLIDER_KNOB_R, y + 38, COL_R - SLIDER_KNOB_R, y + 70);
         let knob_r = self.dp(SLIDER_KNOB_R) as f32;
+        #[cfg(test)]
+        {
+            let (mid, r) = ((travel.y0 + travel.y1) / 2, knob_r as i32);
+            seen::shape(UiRect::new(travel.x0 - r, mid - r, travel.x1 + r, mid + r));
+        }
         components::slider(self.cv, travel, frac, knob_r, self.ui.anim.grip.get(which), &self.th);
         let rc = self.rc(COL_L, y + 38, COL_R, y + 70);
         self.zone(rc, TouchAction::Drag(which));
@@ -1139,6 +1163,8 @@ impl Painter<'_, '_> {
         self.cv.fill_rect(UiRect::new(0, 0, w, bottom), th.chrome);
         self.cv.fill_rect(UiRect::new(0, bottom - 2, w, bottom), th.border);
         let badge = self.rc(CARD_L, 10, CARD_L + 36, 46);
+        #[cfg(test)]
+        seen::shape(badge);
         self.cv.draw_brand_badge(badge);
         let rc = self.rc(CARD_L + 46, 10, CARD_R - 100, 46);
         self.text(rc, "Soundlink", FS_TITLE, true, th.text_primary, Align::Left);
@@ -1166,6 +1192,8 @@ impl Painter<'_, '_> {
         self.fill(pill, look.fill, look.border, radius::FULL);
         let x = pill.x0 + self.dp(12);
         let r = dot_w as f32 * 0.5;
+        #[cfg(test)]
+        seen::icon(UiRect::new(x, pill.y0, x + dot_w, pill.y1), dot_w);
         self.cv.fill_circle_alpha(x as f32 + r, (pill.y0 + pill.y1) as f32 * 0.5, r, look.ink, 1.0);
         let rc = UiRect::new(x + dot_w + gap, pill.y0 + self.dp(4), pill.x1 - self.dp(10), pill.y1 - self.dp(4));
         let opacity = opacity.min(self.ui.anim.page.chrome_opacity());
@@ -1184,6 +1212,8 @@ impl Painter<'_, '_> {
         }
         let slide = ((1.0 - t) * self.dp(48) as f32).round() as i32;
         let rc = self.rc(CARD_L, -46, CARD_R, -10).offset(0, slide);
+        #[cfg(test)]
+        seen::layer();
         self.fill(rc, self.th.accent_soft, self.th.accent_border, radius::SM);
         let msg = self.ui.toast_msg.clone();
         self.text(rc, &msg, FS_SUB, true, self.th.text_primary, Align::Center);
@@ -1320,6 +1350,8 @@ impl Painter<'_, '_> {
             LinkState::Muted => Icon::MicMuted,
             _ => Icon::Stop,
         });
+        #[cfg(test)]
+        seen::shape(self.rc(180 - 56, 72 - 56, 180 + 56, 72 + 56));
         let half = (r * unit * 0.66) as i32;
         let icon_rc = UiRect::new(cx as i32 - half, cy as i32 - half, cx as i32 + half, cy as i32 + half);
         self.group(icon_rc, fill, opacity, |p| {
@@ -1345,6 +1377,8 @@ impl Painter<'_, '_> {
         self.group(rc, th.surface, opacity, |p| p.text(rc, &status, FS_BODY, true, color, Align::Center));
 
         let rc = self.rc(COL_L, 162, COL_R, 182);
+        #[cfg(test)]
+        seen::shape(rc);
         components::level_meter(self.cv, rc, 30, &self.ui.anim.meter, unit, &th);
 
         let act = TouchAction::ToggleStream;

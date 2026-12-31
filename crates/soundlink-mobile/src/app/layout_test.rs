@@ -1,0 +1,165 @@
+//! Draws every screen of the app in every language and at several widths, and checks the layout.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use soundlink_uicheck::{record, save, Rules};
+
+use super::*;
+use crate::tests::TEST_MUTEX;
+use crate::ttf::CachedGlyph;
+
+const LONG_NAME: &str = "Studio PC with a name that never ends 작업실 컴퓨터";
+
+type Scene = (&'static str, fn(&mut AppUiModel));
+
+const SCENES: [Scene; 14] = [
+    ("connect-empty", |ui| {
+        ui.saved_pcs.clear();
+        ui.phone_ips.clear();
+    }),
+    ("connect-idle", |_| {}),
+    ("connect-waiting", |ui| ui.go_live(1)),
+    ("connect-live", |ui| {
+        ui.go_live(1);
+        SHARED.server_alive.store(true, Ordering::Relaxed);
+    }),
+    ("connect-many", |ui| {
+        ui.phone_ips.truncate(1);
+        ui.go_live(4);
+        SHARED.server_alive.store(true, Ordering::Relaxed);
+    }),
+    ("connect-muted", |ui| {
+        ui.go_live(2);
+        SHARED.server_alive.store(true, Ordering::Relaxed);
+        SHARED.muted.store(true, Ordering::Relaxed);
+    }),
+    ("connect-typing", |ui| ui.type_into(Field::Address, "192.168.100.100:48765")),
+    ("audio", |ui| ui.tab = MobileTab::Audio),
+    ("audio-help", |ui| {
+        ui.tab = MobileTab::Audio;
+        ui.show_help(&[HelpCard::Quality, HelpCard::Processing, HelpCard::Input]);
+        (ui.gain_pct, ui.gate_peak) = (300, 1500);
+    }),
+    ("settings", |ui| ui.tab = MobileTab::Settings),
+    ("settings-help", |ui| {
+        ui.tab = MobileTab::Settings;
+        ui.show_help(&[HelpCard::General, HelpCard::Security]);
+    }),
+    ("settings-name", |ui| {
+        ui.tab = MobileTab::Settings;
+        ui.pin_input = "99999999".into();
+        ui.type_into(Field::Name, LONG_NAME);
+    }),
+    ("toast-pin", |ui| ui.show_toast(ui.tr().mob_toast_pin_off)),
+    ("toast-address", |ui| ui.show_toast(ui.tr().mob_toast_addr_saved)),
+];
+
+/// The typeface of the Windows app, 5% wider: phones use other fonts, some of which are wider.
+fn glyph(ch: char, px: u16, bold: bool) -> Option<CachedGlyph> {
+    static FONTS: OnceLock<[Mutex<TtfFont>; 2]> = OnceLock::new();
+    let load = |name| {
+        let path = format!("{}/../soundlink-pc/assets/fonts/SoundlinkSans-{name}.ttf", env!("CARGO_MANIFEST_DIR"));
+        Mutex::new(TtfFont::from_bytes(std::fs::read(path).unwrap()).unwrap())
+    };
+    let font = &FONTS.get_or_init(|| [load("Regular"), load("SemiBold")])[bold as usize];
+    let mut glyph = font.lock().unwrap_or_else(|e| e.into_inner()).get_glyph(ch, px, false).clone();
+    glyph.advance += (glyph.advance + 10) / 20;
+    Some(glyph)
+}
+
+impl AppUiModel {
+    fn fixture(lang: LangPref, theme: ThemeMode) -> Self {
+        let font = Some(TtfFont::from_external(glyph));
+        let os = SystemInfo { lang: Lang::En, dark: false, device_name: "Pixel 10".into(), font };
+        let mut ui = Self::load(std::env::temp_dir().join("soundlink-no-settings"), os);
+        (ui.lang_pref, ui.theme) = (lang, theme);
+        ui.anim.theme = ThemeFade::new(theme.colors(false));
+        ui.anim.mode_pill = Spring::control(theme as u8 as f32);
+        ui.anim.lang_pill = Spring::control(if lang == LangPref::Ko { 1.0 } else { 2.0 });
+        ui.phone_ips = vec![("Wi-Fi", Ipv4Addr::new(192, 168, 100, 100)), ("VPN", Ipv4Addr::new(100, 100, 100, 100))];
+        for (n, name) in [(10, "Studio PC"), (11, LONG_NAME), (12, ""), (13, "Laptop")] {
+            ui.upsert_saved_pc(Ipv4Addr::new(192, 168, 0, n), DEFAULT_UDP_PORT, name);
+        }
+        ui
+    }
+
+    /// Sends to the first `count` computers.
+    fn go_live(&mut self, count: usize) {
+        for pc in self.saved_pcs.clone().into_iter().take(count) {
+            self.activate_pc(pc.ip, pc.port);
+        }
+        SHARED.running.store(true, Ordering::Relaxed);
+        SHARED.rtt_tenths_ms.store(1234, Ordering::Relaxed);
+        SHARED.peak_permille.store(1000, Ordering::Relaxed);
+    }
+
+    fn show_help(&mut self, cards: &[HelpCard]) {
+        for card in cards {
+            self.anim.help[*card as usize] = Spring::nav(1.0);
+        }
+    }
+
+    fn type_into(&mut self, field: Field, text: &str) {
+        let caret = text.encode_utf16().count();
+        self.edit = Some(TextEdit { field, text: text.into(), caret, keyboard_px: 1, keyboard_seen: true, since: Instant::now() });
+    }
+
+    fn settle(&mut self, frames: usize) {
+        for _ in 0..frames {
+            self.anim.last_tick = Instant::now() - Duration::from_millis(33);
+            self.step_animations();
+        }
+    }
+}
+
+fn reset_state() {
+    for flag in [&SHARED.running, &SHARED.muted, &SHARED.server_alive, &SHARED.dtx_active] {
+        flag.store(false, Ordering::Relaxed);
+    }
+    SHARED.rtt_tenths_ms.store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn every_screen_is_tidy() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut problems = Vec::new();
+    for (w, theme) in [(720, ThemeMode::Dark), (1080, ThemeMode::Light), (1440, ThemeMode::Dark)] {
+        // High enough for every screen without scrolling.
+        let h = w * 4;
+        let mut px = vec![0u32; (w * h) as usize];
+        for (lang, code) in [(LangPref::Ko, "ko"), (LangPref::En, "en")] {
+            for (scene, set_up) in SCENES {
+                reset_state();
+                let mut ui = AppUiModel::fixture(lang, theme);
+                set_up(&mut ui);
+                ui.anim.tab_pill = Spring::nav(ui.tab.index());
+                let mut cv = FrameCanvas { pixels: &mut px, width: w, height: h, stride: w, clip_y0: 0, clip_y1: h };
+                // The width of the status chip is known after the first frame.
+                ui.settle(120);
+                ui.draw(&mut cv);
+                if !ui.toast_msg.is_empty() {
+                    ui.anim.toast.show();
+                }
+                ui.settle(30);
+                let seen = record(|| ui.draw(&mut cv));
+                assert!(seen.len() > 20, "{scene} draws only {} items", seen.len());
+                assert_eq!(ui.max_scroll, 0.0, "{scene} does not fit on the test screen");
+                let rules = Rules {
+                    unit: w as f32 / 360.0,
+                    window: UiRect::new(0, 0, w, h),
+                    card_pad: space::CARD_PAD,
+                    may_cut: &[LONG_NAME],
+                };
+                problems.extend(seen.problems(&rules).into_iter().map(|p| format!("{scene} {code} {w} px: {p}")));
+                if w == 1080 {
+                    // The app draws red first, BMP files hold blue first.
+                    let bgr: Vec<u32> = px.iter().map(|p| p & 0xff00_ff00 | (p & 0xff) << 16 | p >> 16 & 0xff).collect();
+                    save(&format!("mobile-{scene}-{code}"), &bgr, w, h);
+                }
+            }
+        }
+    }
+    reset_state();
+    assert!(problems.is_empty(), "{} problems\n{}", problems.len(), problems.join("\n"));
+}

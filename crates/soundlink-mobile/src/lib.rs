@@ -1045,7 +1045,7 @@ pub(crate) fn take_pending_invite_internal() -> Option<(Ipv4Addr, u16, String)> 
 mod tests {
     use super::*;
 
-    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+    pub static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
     fn processor_dtx_suppresses_silent_packets() {

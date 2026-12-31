@@ -57,6 +57,7 @@ pub enum Icon {
     Wifi,
     Usb,
     Shield,
+    Help,
 }
 
 #[inline]
@@ -312,6 +313,10 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
         Icon::Usb => line((12.0, 4.8), (12.0, 18.0))
             .min(path(&[(7.8, 9.6), (7.8, 11.4), (12.0, 14.6), (16.2, 11.4), (16.2, 9.6)]))
             .min(disc(x, y, (12.0, 18.4), 1.7)),
+        Icon::Help => ring(x, y, (12.0, 12.0), 7.8)
+            .min(const { Arc::new(12.0, 10.2, 2.3, -175.0, 65.0, STROKE) }.sdf(x, y))
+            .min(line((12.0, 12.7), (12.0, 13.2)))
+            .min(disc(x, y, (12.0, 15.9), 1.2)),
         Icon::Shield => path(&[
             (12.0, 4.4),
             (18.2, 6.9),
@@ -363,7 +368,7 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 39] = [
+    const ALL: [Icon; 40] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
         Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::Minimize, Icon::Close,
@@ -371,7 +376,7 @@ mod tests {
         Icon::Reconnect, Icon::Refresh, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
         Icon::Previous, Icon::Next, Icon::Wifi,
-        Icon::Usb, Icon::Shield,
+        Icon::Usb, Icon::Shield, Icon::Help,
     ];
 
     #[test]

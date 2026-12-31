@@ -859,6 +859,11 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             let mut period = 0i64;
             let _ = ((*(*audio_client).lpVtbl).GetDevicePeriod)(audio_client, &mut period, null_mut());
             let period = if low_latency_period > 0 { low_latency_period } else { (period * 48 / 10_000) as u32 };
+            // Windows asks for the next period as soon as it has taken one, which leaves a whole period to write
+            // it. More only adds delay. Some devices take two periods at once, so `fill` grows when it was too low.
+            let short = use_event && period > 0 && STATE.use_iaudioclient3.load(Ordering::Relaxed);
+            let mut fill = if short { buf_frames.min(period + period / 4) } else { buf_frames };
+            let mut started = false;
             let mut next_measure_ms = 0;
 
             reset_all_source_rings();
@@ -879,7 +884,11 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                     // Device invalidated / sleep-resume recovery: break cleanly & reopen
                     break;
                 }
-                let avail = (buf_frames.saturating_sub(padding) as usize).min(mono_scratch.len());
+                if started && padding == 0 {
+                    fill = buf_frames.min(fill + period / 2);
+                }
+                started = true;
+                let avail = (fill.saturating_sub(padding) as usize).min(mono_scratch.len());
                 if avail == 0 {
                     continue;
                 }

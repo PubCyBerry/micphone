@@ -691,11 +691,13 @@ pub fn start_engine_multi(targets: &[Target], cfg: StreamConfig) -> Result<(), i
         }
 
         let req_sr = cfg.sample_rate as i32;
-        let frames_cb = ((cfg.sample_rate * cfg.frame_ms) / 1000) as i32;
+        // With voice processing, phones deliver 20 ms at once. Asking for less gets it earlier.
+        let callback_ms = if cfg.voice_dsp && cfg.frame_ms == 10 { 5 } else { cfg.frame_ms };
+        let frames_cb = ((cfg.sample_rate * callback_ms) / 1000) as i32;
         let perf = match cfg.frame_ms {
-            5 => aaudio::AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
             20 => aaudio::AAUDIO_PERFORMANCE_MODE_POWER_SAVING,
-            _ => aaudio::AAUDIO_PERFORMANCE_MODE_NONE,
+            // Not every phone has this together with voice processing. It falls back by itself.
+            _ => aaudio::AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
         };
         let preset = if cfg.voice_dsp {
             aaudio::AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION

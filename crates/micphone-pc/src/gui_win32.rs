@@ -1614,10 +1614,16 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
                 _ => tr.pc_mode_connected,
             };
             let khz = c.sample_rate / 1000;
-            if c.rtt_ms > 0.0 {
-                format!("{} | {} ({}) | {} kHz {} | {:.1} ms", c.name, c.ip, c.transport, khz, mode_lbl, c.rtt_ms)
+            let ip_s = c.ip.to_string();
+            let dev_tag = if c.name.contains(&ip_s) {
+                format!("{} ({})", c.name, c.transport)
             } else {
-                format!("{} | {} ({}) | {} kHz {}", c.name, c.ip, c.transport, khz, mode_lbl)
+                format!("{} | {} ({})", c.name, ip_s, c.transport)
+            };
+            if c.rtt_ms > 0.0 {
+                format!("{dev_tag} | {} kHz {} | {:.1} ms", khz, mode_lbl, c.rtt_ms)
+            } else {
+                format!("{dev_tag} | {} kHz {}", khz, mode_lbl)
             }
         } else {
             let names: Vec<&str> = connected.iter().map(|c| c.name.as_str()).collect();
@@ -1781,7 +1787,13 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         } else {
             format!("{} | {} kHz", tr.btn_active, khz)
         };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(28), row.top + s(6), row.right - s(172), row.top + s(26)), &format!("{} | {} ({})", c.name, c.ip, c.transport), DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
+        let ip_s = c.ip.to_string();
+        let row_title = if c.name.contains(&ip_s) {
+            format!("{} ({})", c.name, c.transport)
+        } else {
+            format!("{} | {} ({})", c.name, ip_s, c.transport)
+        };
+        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(28), row.top + s(6), row.right - s(172), row.top + s(26)), &row_title, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
         draw_str(hdc, FONT_SUB, if c.muted { palette::WARN } else { palette::LIVE_TEXT }, RECT::new(row.left + s(28), row.top + s(26), row.right - s(172), row.bottom - s(4)), &sub, DT_SINGLELINE | DT_LEFT);
 
         // Per-device Mute button
@@ -1828,7 +1840,13 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         cv.round_rect_alpha(row, palette::WELL, palette::BORDER, s(radius::MD) as f32, alpha);
 
         let badge = if p.app_ready { tr.pc_badge_ready } else if p.saved { tr.pc_badge_saved } else { tr.pc_badge_recent };
-        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(14), row.top + s(6), row.right - s(106), row.top + s(26)), &format!("{} | {} ({})", p.name, p.ip, p.transport), DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
+        let ip_s = p.ip.to_string();
+        let peer_title = if p.name.contains(&ip_s) {
+            format!("{} ({})", p.name, p.transport)
+        } else {
+            format!("{} | {} ({})", p.name, ip_s, p.transport)
+        };
+        draw_str(hdc, FONT_BOLD, txt_pri, RECT::new(row.left + s(14), row.top + s(6), row.right - s(106), row.top + s(26)), &peer_title, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
         draw_str(hdc, FONT_SUB, if p.app_ready { palette::LIVE_TEXT } else { txt_sec }, RECT::new(row.left + s(14), row.top + s(26), row.right - s(106), row.bottom - s(4)), badge, DT_SINGLELINE | DT_LEFT);
 
         let cbtn = RECT::new(row.right - s(94), row.top + s(9), row.right - s(10), row.bottom - s(9));

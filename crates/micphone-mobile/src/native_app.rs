@@ -1721,7 +1721,12 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                         palette::TEXT_TERTIARY
                     };
                     cv.fill_circle_alpha((row.x0 + dp(15)) as f32, ((row.y0 + row.y1) / 2) as f32, dp(4) as f32, dot_c, alpha);
-                    let label = format!("{name} | {ip}");
+                    let ip_s = ip.to_string();
+                    let label = if name.contains(&ip_s) {
+                        name.clone()
+                    } else {
+                        format!("{name} | {ip_s}")
+                    };
                     cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, row, dp(28), dp(74), &label, fs_body, selected, palette::TEXT_PRIMARY, alpha);
 
                     let pill_rc = UiRect::new(row.x1 - dp(66), row.y0 + dp(8), row.x1 - dp(8), row.y1 - dp(8));

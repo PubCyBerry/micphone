@@ -11,6 +11,7 @@
 
 #[cfg(test)]
 mod layout_test;
+mod osd;
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -23,7 +24,7 @@ use std::time::Instant;
 use soundlink_core::components::{self, Canvas, LinkState, Look, Rect, Tone, Topic};
 use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
 use soundlink_core::icons::{
-    brand_badge_sdf, brand_mark_sdf, icon_sdf, transport_icon, Icon, BRAND_BG, BRAND_BOX, BRAND_FG,
+    brand_badge_sdf, brand_mark_sdf, icon_sdf, transport_icon, Icon, BRAND_BG, BRAND_BOX, BRAND_FG, BRAND_MUTED,
 };
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 use soundlink_core::motion::{
@@ -44,6 +45,7 @@ use crate::net::{
     DiscoveredPhone, STATE,
 };
 use crate::net_if::{query_local_network, HostNetworkInfo};
+use crate::shortcut::{modifier_of, modifiers_label, Shortcut, VK_BACK, VK_DELETE, VK_ESCAPE};
 use crate::wasapi::{probe_virtual_loopback, WasapiEndpoint};
 
 type HWND = *mut c_void;
@@ -82,6 +84,15 @@ const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_TIMER: u32 = 0x0113;
 const WM_CHAR: u32 = 0x0102;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_SYSCHAR: u32 = 0x0106;
+const WM_HOTKEY: u32 = 0x0312;
+const VK_PROCESSKEY: usize = 0xE5;
+const MAPVK_VSC_TO_VK: u32 = 1;
+const MOD_NOREPEAT: u32 = 0x4000;
+const HOTKEY_MUTE: i32 = 1;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
@@ -176,6 +187,8 @@ const COL_R: i32 = CARD_R - space::CARD_PAD;
 const COL_2: i32 = COL_L + 40;
 const ROW_H: i32 = 40;
 const SEG_W: i32 = 228;
+/// Addresses of this computer that fit on their card.
+const MAX_ADDRESSES: usize = 3;
 /// Column of the descriptions that take the place of the controls.
 const HELP_W: i32 = 336;
 const HELP_LINE: i32 = 16;
@@ -254,6 +267,15 @@ struct NOTIFYICONDATAW {
     uCallbackMessage: u32,
     hIcon: HICON,
     szTip: [u16; 128],
+}
+
+#[repr(C)]
+struct ICONINFO {
+    fIcon: i32,
+    xHotspot: u32,
+    yHotspot: u32,
+    hbmMask: HBITMAP,
+    hbmColor: HBITMAP,
 }
 
 #[repr(C)]
@@ -349,6 +371,12 @@ extern "system" {
     fn GetClipboardData(uFormat: u32) -> *mut c_void;
     fn CloseClipboard() -> i32;
     fn GetKeyState(nVirtKey: i32) -> i16;
+    fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+    fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(hWnd: HWND, id: i32) -> i32;
+    fn GetForegroundWindow() -> HWND;
+    fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
+    fn DestroyIcon(hIcon: HICON) -> i32;
     fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
     fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
     fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
@@ -491,65 +519,64 @@ struct BackBuffer {
     h: i32,
 }
 
-static mut BACKBUF: BackBuffer = BackBuffer {
-    mem_dc: null_mut(),
-    dib: null_mut(),
-    old_obj: null_mut(),
-    bits_ptr: null_mut(),
-    w: 0,
-    h: 0,
-};
+static mut BACKBUF: BackBuffer = BackBuffer::EMPTY;
 
-unsafe fn destroy_backbuffer() {
-    if !BACKBUF.mem_dc.is_null() {
-        if !BACKBUF.old_obj.is_null() {
-            SelectObject(BACKBUF.mem_dc, BACKBUF.old_obj);
-        }
-        if !BACKBUF.dib.is_null() {
-            DeleteObject(BACKBUF.dib as HGDIOBJ);
-        }
-        DeleteDC(BACKBUF.mem_dc);
-    }
-    BACKBUF = BackBuffer { mem_dc: null_mut(), dib: null_mut(), old_obj: null_mut(), bits_ptr: null_mut(), w: 0, h: 0 };
-}
+impl BackBuffer {
+    const EMPTY: Self =
+        Self { mem_dc: null_mut(), dib: null_mut(), old_obj: null_mut(), bits_ptr: null_mut(), w: 0, h: 0 };
 
-unsafe fn ensure_backbuffer(hdc: HDC, w: i32, h: i32) -> bool {
-    if !BACKBUF.mem_dc.is_null() && !BACKBUF.bits_ptr.is_null() && BACKBUF.w == w && BACKBUF.h == h {
-        return true;
-    }
-    destroy_backbuffer();
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [0],
-    };
-    let mem_dc = CreateCompatibleDC(hdc);
-    if mem_dc.is_null() {
-        return false;
-    }
-    let mut bits_ptr: *mut c_void = null_mut();
-    let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
-    if dib.is_null() || bits_ptr.is_null() {
-        if !dib.is_null() {
-            DeleteObject(dib as HGDIOBJ);
+    unsafe fn destroy(&mut self) {
+        if !self.mem_dc.is_null() {
+            if !self.old_obj.is_null() {
+                SelectObject(self.mem_dc, self.old_obj);
+            }
+            if !self.dib.is_null() {
+                DeleteObject(self.dib as HGDIOBJ);
+            }
+            DeleteDC(self.mem_dc);
         }
-        DeleteDC(mem_dc);
-        return false;
+        *self = Self::EMPTY;
     }
-    let old_obj = SelectObject(mem_dc, dib as HGDIOBJ);
-    BACKBUF = BackBuffer { mem_dc, dib, old_obj, bits_ptr: bits_ptr as *mut u32, w, h };
-    true
+
+    /// Makes the bitmap `w` x `h` pixels large. Its contents are undefined after a change.
+    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
+        if !self.mem_dc.is_null() && !self.bits_ptr.is_null() && self.w == w && self.h == h {
+            return true;
+        }
+        self.destroy();
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [0],
+        };
+        let mem_dc = CreateCompatibleDC(hdc);
+        if mem_dc.is_null() {
+            return false;
+        }
+        let mut bits_ptr: *mut c_void = null_mut();
+        let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
+        if dib.is_null() || bits_ptr.is_null() {
+            if !dib.is_null() {
+                DeleteObject(dib as HGDIOBJ);
+            }
+            DeleteDC(mem_dc);
+            return false;
+        }
+        let old_obj = SelectObject(mem_dc, dib as HGDIOBJ);
+        *self = Self { mem_dc, dib, old_obj, bits_ptr: bits_ptr as *mut u32, w, h };
+        true
+    }
 }
 
 // ============================================================================
@@ -812,6 +839,7 @@ impl Canvas for DibCanvas<'_> {
 enum Tab {
     Player,
     Audio,
+    Network,
     Settings,
 }
 
@@ -820,7 +848,8 @@ impl Tab {
         match self {
             Tab::Player => 0.0,
             Tab::Audio => 1.0,
-            Tab::Settings => 2.0,
+            Tab::Network => 2.0,
+            Tab::Settings => 3.0,
         }
     }
 }
@@ -832,6 +861,8 @@ enum TextField {
     UdpPort,
     SecurityPin,
     DeviceName,
+    /// Takes a key combination instead of text.
+    Shortcut,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -915,7 +946,7 @@ struct MotionState {
     hover: Levels<HitAction, 8>,
     press: Levels<HitAction, 4>,
     grip: Levels<DragSlider, 3>,
-    focus: Levels<TextField, 4>,
+    focus: Levels<TextField, 5>,
     copied: Levels<Ipv4Addr, 2>,
     toast: ToastMotion,
     meter: LevelMeter,
@@ -1040,6 +1071,10 @@ struct UiState {
     caret_pos: POINT,
     drop_ime_result: bool,
     high_surrogate: u16,
+    /// Modifier keys held down while the shortcut field waits for a combination.
+    held_mods: u32,
+    /// Another program already has the shortcut.
+    shortcut_taken: bool,
     vol_rect: Rect,
     buf_rect: Rect,
     gate_rect: Rect,
@@ -1083,6 +1118,8 @@ impl UiState {
             caret_pos: POINT { x: 0, y: 0 },
             drop_ime_result: false,
             high_surrogate: 0,
+            held_mods: 0,
+            shortcut_taken: false,
             vol_rect: Rect::new(0, 0, 0, 0),
             buf_rect: Rect::new(0, 0, 0, 0),
             gate_rect: Rect::new(0, 0, 0, 0),
@@ -1686,6 +1723,16 @@ impl Painter<'_, '_> {
         });
     }
 
+    /// Text field filling the control column of the row at `y`. The whole row leads to the field.
+    unsafe fn field_row(&mut self, y: i32, first: bool, topic: Topic, on: f32, side: Side, which: TextField, value: &str, placeholder: &str) {
+        self.row(y, first, topic, on, SEG_W, Some(HitAction::FocusField(which)), side);
+        let rc = self.rc(COL_R - HELP_W, y + 4, COL_R, y + ROW_H - 4);
+        self.side(side, rc, topic.about, |p| {
+            let rc = p.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
+            p.field(rc, which, value, placeholder);
+        });
+    }
+
     /// Row of a settings list: divider, icon in the first column, label in the second. The whole row is
     /// one target when it has an action. `on` runs from 0 to 1 together with the control, whose width in
     /// logical pixels is `control_w`.
@@ -1817,6 +1864,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     p.group(rc, th.canvas, page.opacity(), |p| match p.ui.tab {
         Tab::Player => p.player_tab(),
         Tab::Audio => p.audio_tab(),
+        Tab::Network => p.network_tab(),
         Tab::Settings => p.settings_tab(),
     });
     p.dx = 0;
@@ -1844,8 +1892,13 @@ impl Painter<'_, '_> {
         self.icon_button(rc, Tone::Ghost, Icon::Minimize, minimize);
 
         let (pill, relabel) = (self.ui.anim.tab_pill.value, self.ui.anim.page.chrome_opacity());
-        let rc = self.rc(CARD_R - 80 - 234, 13, CARD_R - 80, 47);
-        let tabs = [(Tab::Player, tr.tab_connect), (Tab::Audio, tr.tab_audio), (Tab::Settings, tr.tab_settings)];
+        let rc = self.rc(CARD_R - 80 - 312, 13, CARD_R - 80, 47);
+        let tabs = [
+            (Tab::Player, tr.tab_connect),
+            (Tab::Audio, tr.tab_audio),
+            (Tab::Network, tr.pc_net_sec),
+            (Tab::Settings, tr.tab_settings),
+        ];
         let tabs = tabs.map(|(tab, label)| (None, label, HitAction::SwitchTab(tab)));
         self.group(rc, th.chrome, relabel, |p| p.segmented(rc, Font::Bold, pill, 1.0, &tabs));
     }
@@ -2150,7 +2203,7 @@ impl Painter<'_, '_> {
     }
 
     unsafe fn settings_tab(&mut self) {
-        let (tr, th) = (self.tr, self.th);
+        let tr = self.tr;
 
         // General
         let side = self.help_card(74, 406, tr.pc_general, HelpCard::General);
@@ -2158,25 +2211,30 @@ impl Painter<'_, '_> {
         let rc = self.rc(COL_R - 32, 86, COL_R, 114);
         self.icon_button(rc, Tone::Danger, Icon::Power, HitAction::QuitApp);
 
-        let name_field = HitAction::FocusField(TextField::DeviceName);
-        self.row(118, true, topic(Icon::Monitor, tr.pc_device_name, tr.about_name), 1.0, SEG_W, Some(name_field), side);
         let (name, host) = (self.ui.name_input.clone(), self.ui.net_info.hostname.clone());
-        let rc = self.rc(COL_R - HELP_W, 122, COL_R, 154);
-        self.side(side, rc, tr.about_name, |p| {
-            let rc = p.rc(COL_R - SEG_W, 122, COL_R, 154);
-            p.field(rc, TextField::DeviceName, &name, &host);
-        });
+        self.field_row(118, true, topic(Icon::Monitor, tr.pc_device_name, tr.about_name), 1.0, side, TextField::DeviceName, &name, &host);
 
         let a = &self.ui.anim;
         let toggles = [
             (topic(Icon::AutoStart, tr.pc_startup, tr.about_startup), a.sw_boot.value, HitAction::ToggleStartOnBoot),
             (topic(Icon::TrayDock, tr.pc_start_min, tr.about_start_min), a.sw_min.value, HitAction::ToggleStartMinimized),
             (topic(Icon::WindowClose, tr.pc_tray_close, tr.about_tray_close), a.sw_tray_close.value, HitAction::ToggleTrayOnClose),
-            (topic(Icon::Reconnect, tr.pc_auto_reconn, tr.about_reconnect), a.sw_reconnect.value, HitAction::ToggleAutoReconnect),
         ];
         for (i, (topic, pos, act)) in toggles.into_iter().enumerate() {
             self.toggle_row(158 + i as i32 * ROW_H, false, topic, pos, act, side);
         }
+
+        let focused = self.ui.focus == TextField::Shortcut;
+        let (value, placeholder) = match self.ui.cfg.mute_shortcut {
+            _ if focused => (modifiers_label(self.ui.held_mods), tr.pc_press_keys),
+            Some(keys) if self.ui.shortcut_taken => (format!("{keys} | {}", tr.pc_shortcut_taken), ""),
+            Some(keys) => (keys.to_string(), ""),
+            None => (String::new(), tr.label_off),
+        };
+        let on = (focused || self.ui.cfg.mute_shortcut.is_some()) as u8 as f32;
+        let shortcut = topic(Icon::MicMuted, tr.pc_mute_shortcut, tr.about_shortcut);
+        self.field_row(278, false, shortcut, on, side, TextField::Shortcut, &value, placeholder);
+
         let pill = self.ui.anim.mode_pill.value;
         self.segmented_row(318, false, topic(Icon::Theme, tr.theme_section, ""), 1.0, side, pill, [
             (tr.lang_auto, HitAction::SetTheme(ThemeMode::Auto)),
@@ -2189,35 +2247,39 @@ impl Painter<'_, '_> {
             (tr.lang_ko, HitAction::SetLangPref(LangPref::Ko)),
             (tr.lang_en, HitAction::SetLangPref(LangPref::En)),
         ]);
+    }
 
-        // Network: two equal columns shared by the fields and the adapter rows
-        let side = self.help_card(418, 628, tr.pc_net_sec, HelpCard::Network);
-        const HALF: i32 = (COL_R - COL_L - space::CONTROL_GAP) / 2;
-        const RIGHT: i32 = COL_R - HALF;
+    unsafe fn network_tab(&mut self) {
+        let (tr, th) = (self.tr, self.th);
+        let topic = |icon, label, about| Topic { icon, label, about };
+
+        let side = self.help_card(74, 246, tr.pc_net_sec, HelpCard::Network);
+        let pos = self.ui.anim.sw_reconnect.value;
+        let reconnect = topic(Icon::Reconnect, tr.pc_auto_reconn, tr.about_reconnect);
+        self.toggle_row(118, true, reconnect, pos, HitAction::ToggleAutoReconnect, side);
         let (port, pin) = (self.ui.port_input.clone(), self.ui.pin_input.clone());
-        for (x, label, field, value, placeholder, about) in [
-            (COL_L, tr.pc_port, TextField::UdpPort, port, "48765", tr.about_port),
-            (RIGHT, tr.pc_pin_opt, TextField::SecurityPin, pin, tr.label_off, tr.about_pin),
-        ] {
-            let rc = self.rc(x, 460, x + HALF, 478);
-            self.text(rc, label, Font::Sub, th.text_secondary, DT_LEFT);
-            if !side.help {
-                self.zone(rc, HitAction::FocusField(field));
-            }
-            let rc = self.rc(x, 480, x + HALF, 512);
-            self.side(side, rc, about, |p| p.field(rc, field, &value, placeholder));
-        }
+        self.field_row(158, false, topic(Icon::Hash, tr.pc_port, tr.about_port), 1.0, side, TextField::UdpPort, &port, "48765");
+        let on = !pin.is_empty() as u8 as f32;
+        self.field_row(198, false, topic(Icon::PinLock, tr.pc_pin_opt, tr.about_pin), on, side, TextField::SecurityPin, &pin, tr.label_off);
 
+        // Addresses of this computer
+        let interfaces: Vec<_> = self.ui.net_info.interfaces.iter().take(MAX_ADDRESSES).cloned().collect();
+        let rows = interfaces.len().max(1) as i32;
+        self.card(258, 302 + rows * 48 + 8, tr.mob_this_phone_ip);
+        if interfaces.is_empty() {
+            let rc = self.rc(COL_L, 302, COL_R, 342);
+            self.text(rc, tr.mob_no_network, Font::Body, th.text_secondary, DT_LEFT);
+        }
         let port = STATE.port.load(Ordering::Relaxed);
-        for (i, iface) in self.ui.net_info.interfaces.clone().iter().take(2).enumerate() {
-            let y = 524 + i as i32 * 48;
+        for (i, iface) in interfaces.iter().enumerate() {
+            let y = 302 + i as i32 * 48;
             let rc = self.rc(COL_L, y, COL_R, y + ROW_H);
             self.fill(rc, th.well, th.border, radius::SM);
             let rc = self.rc(COL_L + 5, y, COL_L + 35, y + ROW_H);
             self.icon(rc, icon_size::ROW, transport_icon(iface.kind), th.accent);
-            let rc = self.rc(COL_2, y, COL_L + HALF, y + ROW_H);
+            let rc = self.rc(COL_2, y, COL_R - SEG_W - 8, y + ROW_H);
             self.text(rc, &format!("{}:{port}", iface.ip), Font::Bold, th.text_primary, DT_LEFT);
-            let rc = self.rc(RIGHT, y, COL_R - 48, y + ROW_H);
+            let rc = self.rc(COL_R - SEG_W, y, COL_R - 48, y + ROW_H);
             self.text(rc, &iface.adapter_name, Font::Sub, th.text_secondary, DT_LEFT);
             let act = HitAction::CopyAdapterIp(iface.ip);
             let copied = self.ui.anim.copied.get(iface.ip);
@@ -2296,7 +2358,7 @@ fn commit_text_field(ui: &mut UiState) {
                 ui.show_toast(tr.toast_name_saved);
             }
         }
-        TextField::ConnectIp | TextField::None => {}
+        TextField::ConnectIp | TextField::Shortcut | TextField::None => {}
     }
     ui.reset_fields();
 }
@@ -2322,13 +2384,60 @@ unsafe fn leave_text_field(hwnd: HWND, ui: &mut UiState) {
         return;
     }
     commit_text_field(ui);
+    let took_keys = ui.focus == TextField::Shortcut;
     ui.focus = TextField::None;
+    if took_keys {
+        register_shortcut(hwnd, ui);
+    }
     ui.composition.clear();
     // The commit above already took the text, so the result string must not arrive again.
     ui.drop_ime_result = Imm::with(hwnd, |imm, himc| !imm.composition(himc).is_empty()).unwrap_or(false);
     if ui.drop_ime_result {
         PostMessageW(hwnd, WM_FINISH_IME, 0, 0);
     }
+}
+
+/// Asks Windows for the shortcut, which fails when another program already has it.
+unsafe fn register_shortcut(hwnd: HWND, ui: &mut UiState) -> bool {
+    UnregisterHotKey(hwnd, HOTKEY_MUTE);
+    let taken = ui.cfg.mute_shortcut.is_some_and(|s| RegisterHotKey(hwnd, HOTKEY_MUTE, s.mods | MOD_NOREPEAT, s.key) == 0);
+    ui.shortcut_taken = taken;
+    !taken
+}
+
+/// Handles a key while the shortcut field waits. Returns whether the field changed.
+unsafe fn take_shortcut_key(hwnd: HWND, ui: &mut UiState, key: u32, down: bool) -> bool {
+    if let Some(bit) = modifier_of(key) {
+        ui.held_mods = if down { ui.held_mods | bit } else { ui.held_mods & !bit };
+        return true;
+    }
+    let tr = ui.tr();
+    let chosen = match key {
+        _ if !down => return false,
+        VK_ESCAPE => ui.cfg.mute_shortcut,
+        VK_BACK | VK_DELETE if ui.held_mods == 0 => None,
+        _ => match Shortcut::new(ui.held_mods, key) {
+            Some(shortcut) => Some(shortcut),
+            None => return false,
+        },
+    };
+    let before = core::mem::replace(&mut ui.cfg.mute_shortcut, chosen);
+    ui.focus = TextField::None;
+    if !register_shortcut(hwnd, ui) && chosen != before {
+        ui.cfg.mute_shortcut = before;
+        register_shortcut(hwnd, ui);
+        ui.show_toast(tr.toast_shortcut_taken);
+    } else if chosen != before {
+        ui.cfg.save();
+        ui.show_toast(tr.toast_shortcut_saved);
+    }
+    true
+}
+
+unsafe fn toggle_mute(hwnd: HWND, ui: &mut UiState) {
+    let next = !STATE.master_muted.load(Ordering::Relaxed);
+    STATE.master_muted.store(next, Ordering::Relaxed);
+    update_tray(hwnd, ui);
 }
 
 unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
@@ -2352,6 +2461,11 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
         }
         Some(HitAction::FocusField(f)) => {
             ui.focus = f;
+            if f == TextField::Shortcut {
+                // The keys go to the field, not to the action they stand for.
+                UnregisterHotKey(hwnd, HOTKEY_MUTE);
+                ui.held_mods = 0;
+            }
             ui.anim.caret_phase = 0.0;
             ui.pressed_action = None;
             sync_timer_rate(hwnd, &mut ui, true);
@@ -2457,21 +2571,19 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             }
         }
         HitAction::ToggleMute => {
-            let next = !STATE.master_muted.load(Ordering::Relaxed);
-            STATE.master_muted.store(next, Ordering::Relaxed);
-            update_tray_tooltip(hwnd, &mut ui);
+            toggle_mute(hwnd, &mut ui);
         }
         HitAction::DisconnectAll => {
             disconnect_all_sources();
             ui.connected_cache.clear();
-            update_tray_tooltip(hwnd, &mut ui);
+            update_tray(hwnd, &mut ui);
         }
         HitAction::ToggleSourceMute(ip) => {
             toggle_source_mute(ip);
         }
         HitAction::DisconnectSource(ip) => {
             disconnect_source_by_ip(ip);
-            update_tray_tooltip(hwnd, &mut ui);
+            update_tray(hwnd, &mut ui);
         }
         HitAction::ConnectManualIp => {
             connect_manual_ip(&mut ui);
@@ -2631,15 +2743,60 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
 // Always-Resident System Tray (Auto-Restore on Explorer Restart + Live Tooltip)
 // ============================================================================
 
+/// The app icon in gray, which the tray shows while the sound is muted.
+unsafe fn muted_icon(size: i32) -> HICON {
+    static mut CACHE: (i32, HICON) = (0, null_mut());
+    if CACHE.0 == size {
+        return CACHE.1;
+    }
+    if !CACHE.1.is_null() {
+        DestroyIcon(CACHE.1);
+    }
+    let (mut color, mut mask) = (BackBuffer::EMPTY, BackBuffer::EMPTY);
+    let mut icon = null_mut();
+    if color.ensure(null_mut(), size, size) && mask.ensure(null_mut(), size, size) {
+        let px = core::slice::from_raw_parts_mut(color.bits_ptr, (size * size) as usize);
+        rasterize_badge(px, size as usize, BRAND_MUTED);
+        core::ptr::write_bytes(mask.bits_ptr, 0, (size * size) as usize);
+        GdiFlush();
+        icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask.dib, hbmColor: color.dib });
+    }
+    color.destroy();
+    mask.destroy();
+    CACHE = (size, icon);
+    icon
+}
+
+/// Draws the brand badge on `bg` with transparent corners, 4 x 4 samples per pixel like the icon file.
+fn rasterize_badge(px: &mut [u32], size: usize, bg: Rgb) {
+    const SS: usize = 4;
+    let scale = BRAND_BOX / size as f32;
+    for (i, p) in px.iter_mut().enumerate() {
+        let (mut inside, mut mark) = (0u32, 0u32);
+        for s in 0..SS * SS {
+            let at = |cell: usize, sub: usize| (cell as f32 + (sub as f32 + 0.5) / SS as f32) * scale;
+            let (x, y) = (at(i % size, s % SS), at(i / size, s / SS));
+            if brand_badge_sdf(x, y) <= 0.0 {
+                inside += 1;
+                mark += (brand_mark_sdf(x, y) <= 0.0) as u32;
+            }
+        }
+        let color = bg.lerp(BRAND_FG, mark as f32 / inside.max(1) as f32);
+        *p = color.bgra() & 0x00FF_FFFF | (inside * 255 / (SS * SS) as u32) << 24;
+    }
+}
+
 unsafe fn build_tray_data(hwnd: HWND, tip_text: &str) -> NOTIFYICONDATAW {
     let hinst = GetModuleHandleW(null());
+    let size = icon_px(SM_CXSMICON, query_window_dpi(hwnd));
+    let muted = STATE.master_muted.load(Ordering::Relaxed).then(|| muted_icon(size)).filter(|i| !i.is_null());
     let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
     nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = load_app_icon(hinst, icon_px(SM_CXSMICON, query_window_dpi(hwnd)));
+    nid.hIcon = muted.unwrap_or_else(|| load_app_icon(hinst, size));
     let tip = wide(tip_text);
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -2651,7 +2808,7 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
-unsafe fn update_tray_tooltip(hwnd: HWND, ui: &mut UiState) {
+unsafe fn update_tray(hwnd: HWND, ui: &mut UiState) {
     let n = ui.connected_cache.len() as u32;
     let muted = STATE.master_muted.load(Ordering::Relaxed);
     let sig = (n << 2) | ((muted as u32) << 1) | (ui.lang() == Lang::Ko) as u32;
@@ -2741,7 +2898,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         add_tray_icon(hwnd);
         if let Ok(mut g) = UI.get().unwrap().lock() {
             g.anim.last_tray_sig = u32::MAX;
-            update_tray_tooltip(hwnd, &mut g);
+            update_tray(hwnd, &mut g);
         }
         return 0;
     }
@@ -2758,6 +2915,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             create_dpi_fonts(dpi);
             resize_client_to_dpi(hwnd, dpi);
             add_tray_icon(hwnd);
+            if let Ok(mut g) = UI.get().unwrap().lock() { register_shortcut(hwnd, &mut g); }
             SetTimer(hwnd, TIMER_UI_REFRESH, TIMER_IDLE_MS, null());
             0
         }
@@ -2768,7 +2926,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 set_window_icons(hwnd, new_dpi);
                 if let Ok(mut g) = UI.get().unwrap().lock() {
                     g.anim.last_tray_sig = u32::MAX;
-                    update_tray_tooltip(hwnd, &mut g);
+                    update_tray(hwnd, &mut g);
                 }
                 create_dpi_fonts(new_dpi);
                 resize_client_to_dpi(hwnd, new_dpi);
@@ -2804,7 +2962,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let conn_changed = fresh_conn.len() != g.connected_cache.len()
                         || fresh_conn.iter().zip(g.connected_cache.iter()).any(|(a, b)| a.ip != b.ip || a.muted != b.muted || a.mode != b.mode || a.name != b.name);
                     g.connected_cache = fresh_conn;
-                    update_tray_tooltip(hwnd, &mut g);
+                    update_tray(hwnd, &mut g);
                     let fresh_phones = list_discovered_phones();
                     let mut renamed = false;
                     for p in fresh_phones.iter().filter(|p| p.app_ready) {
@@ -2835,11 +2993,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let cw = (rc.right - rc.left).max(1);
             let ch = (rc.bottom - rc.top).max(1);
 
-            if ensure_backbuffer(hdc, cw, ch) {
-                let slice = core::slice::from_raw_parts_mut(BACKBUF.bits_ptr, (cw as usize) * (ch as usize));
+            let buffer = &mut *core::ptr::addr_of_mut!(BACKBUF);
+            if buffer.ensure(hdc, cw, ch) {
+                let slice = core::slice::from_raw_parts_mut(buffer.bits_ptr, (cw as usize) * (ch as usize));
                 let mut cv = DibCanvas { px: slice, w: cw, h: ch };
-                render_frame(BACKBUF.mem_dc, &mut cv);
-                BitBlt(hdc, 0, 0, cw, ch, BACKBUF.mem_dc, 0, 0, SRCCOPY);
+                render_frame(buffer.mem_dc, &mut cv);
+                BitBlt(hdc, 0, 0, cw, ch, buffer.mem_dc, 0, 0, SRCCOPY);
             }
             EndPaint(hwnd, &ps);
             0
@@ -2912,6 +3071,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             handle_mouse_up(hwnd, x, y);
             0
         }
+        WM_HOTKEY => {
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                toggle_mute(hwnd, &mut g);
+                if g.anim.hidden_to_tray || GetForegroundWindow() != hwnd {
+                    osd::show(&mut g);
+                } else {
+                    sync_timer_rate(hwnd, &mut g, true);
+                }
+            }
+            0
+        }
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP if UI.get().unwrap().lock().is_ok_and(|g| g.focus == TextField::Shortcut) => {
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            // An input method hides the key behind its own code, but the scan code stays.
+            let key = if wparam == VK_PROCESSKEY { MapVirtualKeyW((lparam >> 16) as u32 & 0xFF, MAPVK_VSC_TO_VK) } else { wparam as u32 };
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                if take_shortcut_key(hwnd, &mut g, key, down) {
+                    sync_timer_rate(hwnd, &mut g, true);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
+        // Alt with a letter looks for a menu and beeps when there is none.
+        WM_SYSCHAR if UI.get().unwrap().lock().is_ok_and(|g| g.focus == TextField::Shortcut) => 0,
         WM_KEYDOWN => {
             if wparam == 0x56 && (GetKeyState(0x11) < 0) {
                 if let Some(pasted) = paste_from_clipboard(hwnd) {
@@ -2932,7 +3116,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let ch_u32 = wparam as u32;
             let mut dirty = false;
             if let Ok(mut g) = UI.get().unwrap().lock() {
-                if g.focus != TextField::None {
+                if !matches!(g.focus, TextField::None | TextField::Shortcut) {
                     g.anim.caret_phase = 0.0;
                     match ch_u32 {
                         8 => {
@@ -2941,7 +3125,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 TextField::UdpPort => { g.port_input.pop(); }
                                 TextField::SecurityPin => { g.pin_input.pop(); }
                                 TextField::DeviceName => { g.name_input.pop(); }
-                                TextField::None => {}
+                                TextField::Shortcut | TextField::None => {}
                             }
                             dirty = true;
                         }
@@ -3044,7 +3228,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, wide(tr.pc_tray_open).as_ptr());
                 let m_txt = if STATE.master_muted.load(Ordering::Relaxed) { tr.btn_unmute } else { tr.btn_mute };
-                AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, wide(m_txt).as_ptr());
+                let keys = UI.get().and_then(|m| m.lock().ok()).and_then(|g| g.cfg.mute_shortcut.filter(|_| !g.shortcut_taken));
+                // Windows puts what follows the tab in the column for shortcuts.
+                let m_txt = keys.map_or(m_txt.to_string(), |keys| format!("{m_txt}\t{keys}"));
+                AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, wide(&m_txt).as_ptr());
                 AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, wide(tr.btn_quit).as_ptr());
                 SetForegroundWindow(hwnd);
                 let cmd = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null()) as usize;
@@ -3052,9 +3239,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 match cmd {
                     ID_TRAY_SHOW => show_from_tray(hwnd),
                     ID_TRAY_MUTE => {
-                        let next = !STATE.master_muted.load(Ordering::Relaxed);
-                        STATE.master_muted.store(next, Ordering::Relaxed);
-                        if let Ok(mut g) = UI.get().unwrap().lock() { update_tray_tooltip(hwnd, &mut g); }
+                        if let Ok(mut g) = UI.get().unwrap().lock() { toggle_mute(hwnd, &mut g); }
                     }
                     ID_TRAY_QUIT => { DestroyWindow(hwnd); }
                     _ => {}
@@ -3075,7 +3260,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             KillTimer(hwnd, TIMER_UI_REFRESH);
             set_hires_timer(false);
             remove_tray_icon(hwnd);
-            destroy_backbuffer();
+            (*core::ptr::addr_of_mut!(BACKBUF)).destroy();
             destroy_dpi_fonts();
             STATE.running.store(false, Ordering::Release);
             PostQuitMessage(0);

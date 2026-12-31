@@ -7,6 +7,7 @@ mod config;
 mod gui_win32;
 mod net;
 mod net_if;
+mod shortcut;
 mod wasapi;
 
 use std::net::Ipv4Addr;

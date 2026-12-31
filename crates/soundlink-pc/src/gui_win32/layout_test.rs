@@ -15,7 +15,7 @@ const LONG_NAME: &str = "Living room phone with a name that never ends 거실 �
 /// Puts the window into one situation.
 type Scene = (&'static str, fn(&mut UiState));
 
-const SCENES: [Scene; 12] = [
+const SCENES: [Scene; 16] = [
     ("player-empty", |ui| {
         ui.devices.clear();
         ui.phones_cache.clear();
@@ -50,12 +50,28 @@ const SCENES: [Scene; 12] = [
     ("settings-values", |ui| {
         ui.tab = Tab::Settings;
         ui.name_input = LONG_NAME.into();
-        ui.port_input = "65535".into();
-        ui.pin_input = "99999999".into();
+        ui.cfg.mute_shortcut = Shortcut::parse("Ctrl+Alt+Shift+Win+ScrLk");
+        ui.shortcut_taken = true;
+    }),
+    ("settings-keys", |ui| {
+        ui.tab = Tab::Settings;
+        ui.focus = TextField::Shortcut;
+        ui.held_mods = 3;
     }),
     ("settings-help", |ui| {
         ui.tab = Tab::Settings;
-        ui.show_help(&[HelpCard::General, HelpCard::Network]);
+        ui.show_help(&[HelpCard::General]);
+    }),
+    ("network", |ui| ui.tab = Tab::Network),
+    ("network-values", |ui| {
+        ui.tab = Tab::Network;
+        ui.port_input = "65535".into();
+        ui.pin_input = "99999999".into();
+        ui.net_info.interfaces.clear();
+    }),
+    ("network-help", |ui| {
+        ui.tab = Tab::Network;
+        ui.show_help(&[HelpCard::Network]);
     }),
     ("toast-long", |ui| {
         ui.tab = Tab::Settings;
@@ -133,7 +149,7 @@ fn every_screen_is_tidy() {
         let (w, h) = (scale_dpi(BASE_W, dpi), scale_dpi(BASE_H, dpi));
         unsafe {
             create_dpi_fonts(dpi);
-            assert!(ensure_backbuffer(null_mut(), w, h));
+            assert!((*core::ptr::addr_of_mut!(BACKBUF)).ensure(null_mut(), w, h));
         }
         for (lang, code) in [(LangPref::Ko, "ko"), (LangPref::En, "en")] {
             for (scene, set_up) in SCENES {
@@ -154,6 +170,16 @@ fn every_screen_is_tidy() {
                     Some(shared) => *shared.lock().unwrap_or_else(|e| e.into_inner()) = ui,
                     None => drop(UI.set(Mutex::new(ui))),
                 }
+                if scene == "player-live" || scene == "player-muted" {
+                    let shared = &mut *UI.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut size = (0, 0);
+                    let seen = unsafe { osd::draw_for_test(shared, |px, w, h| {
+                        size = (w, h);
+                        save(&format!("pc-message-{scene}-{code}-{dpi}"), px, w, h);
+                    }) };
+                    let rules = Rules { unit: dpi as f32 / 96.0, window: Rect::new(0, 0, size.0, size.1), card_pad: 16, may_cut: &[] };
+                    problems.extend(seen.problems(&rules).into_iter().map(|p| format!("message {scene} {code} {dpi} dpi: {p}")));
+                }
                 let px = unsafe { core::slice::from_raw_parts_mut(BACKBUF.bits_ptr, (w * h) as usize) };
                 let seen = record(|| unsafe { render_frame(BACKBUF.mem_dc, &mut DibCanvas { px: &mut *px, w, h }) });
                 assert!(seen.len() > 20, "{scene} draws only {} items", seen.len());
@@ -173,4 +199,22 @@ fn every_screen_is_tidy() {
     }
     reset_state();
     assert!(problems.is_empty(), "{} problems\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn muted_tray_icon_is_the_app_icon_in_gray() {
+    const SIZE: usize = 64;
+    let draw = |bg| {
+        let mut px = vec![0u32; SIZE * SIZE];
+        rasterize_badge(&mut px, SIZE, bg);
+        px
+    };
+    let (usual, muted) = (draw(BRAND_BG), draw(BRAND_MUTED));
+    save("pc-tray-muted", &muted, SIZE as i32, SIZE as i32);
+    for (a, b) in usual.iter().zip(&muted) {
+        assert_eq!(a >> 24, b >> 24, "same outline");
+    }
+    let count = |px: &[u32], color: Rgb| px.iter().filter(|&&p| p == color.bgra() | 0xFF00_0000).count();
+    assert_eq!(count(&usual, BRAND_FG), count(&muted, BRAND_FG));
+    assert!(count(&muted, BRAND_MUTED) > SIZE * SIZE / 3 && count(&muted, BRAND_BG) == 0);
 }

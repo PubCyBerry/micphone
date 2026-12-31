@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use soundlink_core::design::ThemeMode;
 use soundlink_core::i18n::{Lang, LangPref};
+use crate::shortcut::Shortcut;
 use soundlink_core::protocol::{clip_device_name, is_device_name_char, DEFAULT_UDP_PORT};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub struct AppConfig {
     pub start_minimized: bool,
     pub minimize_to_tray_on_close: bool,
     pub auto_reconnect: bool,
+    /// Mutes from any window. `None` turns it off.
+    pub mute_shortcut: Option<Shortcut>,
     pub last_phone_ip: String,
     pub saved_peers: Vec<SavedPeer>,
 }
@@ -62,6 +65,7 @@ impl Default for AppConfig {
             start_minimized: false,
             minimize_to_tray_on_close: true,
             auto_reconnect: true,
+            mute_shortcut: Some(Shortcut::DEFAULT),
             last_phone_ip: String::new(),
             saved_peers: Vec::new(),
         }
@@ -157,6 +161,7 @@ impl AppConfig {
                     "start_minimized" => cfg.start_minimized = v.trim() == "1",
                     "minimize_to_tray_on_close" => cfg.minimize_to_tray_on_close = v.trim() == "1",
                     "auto_reconnect" => cfg.auto_reconnect = v.trim() == "1",
+                    "mute_shortcut" => cfg.mute_shortcut = Shortcut::parse(v),
                     "last_phone_ip" => cfg.last_phone_ip = v.trim().to_string(),
                     "saved_peers" => {
                         cfg.saved_peers = v.split(',').filter_map(parse_saved_peer).take(6).collect();
@@ -193,6 +198,7 @@ impl AppConfig {
              start_minimized={}\n\
              minimize_to_tray_on_close={}\n\
              auto_reconnect={}\n\
+             mute_shortcut={}\n\
              last_phone_ip={}\n\
              saved_peers={}\n",
             self.device_name,
@@ -211,6 +217,7 @@ impl AppConfig {
             if self.start_minimized { 1 } else { 0 },
             if self.minimize_to_tray_on_close { 1 } else { 0 },
             if self.auto_reconnect { 1 } else { 0 },
+            self.mute_shortcut.map_or("off".into(), |s| s.to_string()),
             self.last_phone_ip,
             peers.join(",")
         );

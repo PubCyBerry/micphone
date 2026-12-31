@@ -9,6 +9,8 @@ use crate::design::Rgb;
 /// in-app badges always look the same.
 pub const BRAND_BG: Rgb = Rgb::new(37, 99, 235);
 pub const BRAND_FG: Rgb = Rgb::new(255, 255, 255);
+/// Takes the place of `BRAND_BG` on the tray icon while the sound is muted.
+pub const BRAND_MUTED: Rgb = Rgb::new(107, 114, 128);
 
 pub const BRAND_BOX: f32 = 108.0;
 /// Corner radius of the badge relative to its side.
@@ -58,6 +60,7 @@ pub enum Icon {
     Usb,
     Shield,
     Help,
+    Hash,
 }
 
 #[inline]
@@ -317,6 +320,10 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
             .min(const { Arc::new(12.0, 10.2, 2.3, -175.0, 65.0, STROKE) }.sdf(x, y))
             .min(line((12.0, 12.7), (12.0, 13.2)))
             .min(disc(x, y, (12.0, 15.9), 1.2)),
+        Icon::Hash => line((10.2, 5.2), (8.6, 18.8))
+            .min(line((15.4, 5.2), (13.8, 18.8)))
+            .min(line((5.8, 9.6), (18.6, 9.6)))
+            .min(line((5.4, 14.4), (18.2, 14.4))),
         Icon::Shield => path(&[
             (12.0, 4.4),
             (18.2, 6.9),
@@ -368,7 +375,7 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 40] = [
+    const ALL: [Icon; 41] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
         Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::Minimize, Icon::Close,
@@ -376,7 +383,7 @@ mod tests {
         Icon::Reconnect, Icon::Refresh, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
         Icon::Previous, Icon::Next, Icon::Wifi,
-        Icon::Usb, Icon::Shield, Icon::Help,
+        Icon::Usb, Icon::Shield, Icon::Help, Icon::Hash,
     ];
 
     #[test]

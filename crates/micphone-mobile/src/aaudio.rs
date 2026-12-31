@@ -1,7 +1,7 @@
-//! Raw C FFI bindings to Android NDK `libaaudio.so` (API 26+).
+//! Raw C FFI bindings to Android 13+ (API 33+) NDK `libaaudio.so`.
 //!
 //! Captures hardware `i16` mono audio directly into a native C callback without
-//! crossing JNI or waking the Android Java/ART garbage collector.
+//! any Java, Kotlin, or `classes.dex` anywhere in the process.
 
 #![cfg(target_os = "android")]
 #![allow(non_camel_case_types, dead_code)]
@@ -22,7 +22,10 @@ pub const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
 pub const AAUDIO_PERFORMANCE_MODE_POWER_SAVING: i32 = 11;
 pub const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
 
-pub const AAUDIO_INPUT_PRESET_GENERIC: i32 = 1;
+pub const AAUDIO_USAGE_VOICE_COMMUNICATION: i32 = 2;
+pub const AAUDIO_CONTENT_TYPE_SPEECH: i32 = 1;
+pub const AAUDIO_SPATIALIZATION_BEHAVIOR_NEVER: i32 = 2; // API 32+ (Android 13+ guaranteed)
+
 pub const AAUDIO_INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
 pub const AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
 pub const AAUDIO_INPUT_PRESET_UNPROCESSED: i32 = 9;
@@ -47,6 +50,22 @@ pub type AAudioStream_errorCallback = unsafe extern "C" fn(
 extern "C" {
     pub fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> aaudio_result_t;
     pub fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> aaudio_result_t;
+
+    // Android 12/13+ attribution & spatialization controls
+    pub fn AAudioStreamBuilder_setPackageName(
+        builder: *mut AAudioStreamBuilder,
+        package_name: *const u8,
+    );
+    pub fn AAudioStreamBuilder_setUsage(builder: *mut AAudioStreamBuilder, usage: i32);
+    pub fn AAudioStreamBuilder_setContentType(builder: *mut AAudioStreamBuilder, content_type: i32);
+    pub fn AAudioStreamBuilder_setSpatializationBehavior(
+        builder: *mut AAudioStreamBuilder,
+        spatialization_behavior: i32,
+    );
+    pub fn AAudioStreamBuilder_setPrivacySensitive(
+        builder: *mut AAudioStreamBuilder,
+        privacy_sensitive: bool,
+    );
 
     pub fn AAudioStreamBuilder_setDirection(builder: *mut AAudioStreamBuilder, direction: i32);
     pub fn AAudioStreamBuilder_setSharingMode(builder: *mut AAudioStreamBuilder, sharing_mode: i32);

@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use micphone_core::asm_dsp::has_x86_64_avx2;
 use micphone_core::protocol::DEFAULT_UDP_PORT;
 use net::{
     client_connected, run_udp_receiver, seed_tailscale_peers, set_target_buffer_ms, JITTER_RING,
@@ -74,8 +75,46 @@ fn cmd_devices() -> i32 {
     0
 }
 
+#[repr(C)]
+#[allow(non_snake_case)]
+struct OSVERSIONINFOW {
+    dwOSVersionInfoSize: u32,
+    dwMajorVersion: u32,
+    dwMinorVersion: u32,
+    dwBuildNumber: u32,
+    dwPlatformId: u32,
+    szCSDVersion: [u16; 128],
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetVersion(lpVersionInformation: *mut OSVERSIONINFOW) -> i32;
+}
+
+fn check_windows_10_or_newer() -> Result<(u32, u32, u32), String> {
+    unsafe {
+        let mut info: OSVERSIONINFOW = core::mem::zeroed();
+        info.dwOSVersionInfoSize = core::mem::size_of::<OSVERSIONINFOW>() as u32;
+        if RtlGetVersion(&mut info) == 0 && info.dwMajorVersion < 10 {
+            return Err(format!(
+                "MicPhone requires Windows 10 or newer (detected Windows {}.{} build {}).",
+                info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+            ));
+        }
+        Ok((info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber))
+    }
+}
+
 fn cmd_doctor() -> i32 {
-    println!("\n=== MicPhone Native Diagnostics (Rust + SSE2 + WASAPI) ===\n");
+    println!("\n=== MicPhone Native Diagnostics (Rust + AVX2/SSE2 + Win10+ IAudioClient3) ===\n");
+    if let Ok((maj, min, build)) = check_windows_10_or_newer() {
+        let simd = if has_x86_64_avx2() {
+            "x86_64 AVX2 (256-bit YMM) + SSE2"
+        } else {
+            "x86_64 SSE2 (128-bit XMM)"
+        };
+        println!("[OK]   OS & SIMD:      Windows {maj}.{min} (Build {build}) | {simd}");
+    }
     let ts = query_tailscale();
     match ts.local_ip {
         Some(ip) => {
@@ -196,6 +235,10 @@ fn cmd_uninstall() -> i32 {
 }
 
 fn main() {
+    if let Err(msg) = check_windows_10_or_newer() {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cli_mode = false;
     let mut start_tray = false;

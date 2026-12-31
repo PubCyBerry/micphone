@@ -1,19 +1,24 @@
-//! Zero-dependency mobile audio transmitter (`libmicphone_mobile.so`).
+//! 100% Pure Rust + AArch64 NEON Android 13+ (`arm64-v8a`, API 33+) native app (`libmicphone_mobile.so`).
 //!
-//! Power-saving engineering highlights:
-//! 1. Direct Android NDK `AAudio` `i16` C callback -> AArch64 NEON assembly -> UDP `sendto()`
-//!    (zero Java/JNI audio copies, zero ART GC allocations during streaming).
-//! 2. Discontinuous Transmission (DTX) with 15-frame hangover: stops radio packet bursts
-//!    completely during silence, sending only a 20-byte heartbeat once per second so the
-//!    phone's Wi-Fi/5G modem enters micro-sleep.
-//! 3. Eco Mode (`power_mode = 0`): `AAUDIO_PERFORMANCE_MODE_POWER_SAVING` + 24 kHz wideband +
-//!    20 ms frames + 4:1 IMA ADPCM compression (96 kbps, 8x less radio airtime).
-//! 4. Hardware DSP offload (`AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION`): offloads AEC/NS to the
-//!    SoC's low-power audio DSP rather than main ARM CPU cores.
+//! Zero Java, zero Kotlin, zero C/C++, zero `classes.dex` (`android:hasCode="false"`).
+//!
+//! Native Android 13+ & ARMv8-A platform features utilized:
+//! 1. `ANativeActivity` + `ANativeWindow` + `ALooper` (`epoll`) + `AInputQueue` (`libandroid.so`)
+//! 2. `AAudio` API 33+ native speech stream (`setPackageName`, `setUsage(VOICE_COMMUNICATION)`,
+//!    `setContentType(SPEECH)`, `setSpatializationBehavior(NEVER)`, `setPrivacySensitive(true)`,
+//!    `setPerformanceMode(POWER_SAVING | LOW_LATENCY)`, `setInputPreset(VOICE_COMMUNICATION | UNPROCESSED)`)
+//! 3. Handwritten `aarch64` NEON assembly (`core::arch::asm!`) for single-pass Q12 gain, i16 saturation,
+//!    peak metering, exact 64-bit sum-of-squares VAD energy, and RGBA8888 UI scanline fills
+//! 4. Linux kernel low-delay socket QoS (`IP_TOS` DSCP Expedited Forwarding `0xB8`) + `getifaddrs()`
+//! 5. Discontinuous Transmission (DTX) radio-sleep silence suppression + 4:1 IMA ADPCM Eco mode
 
 #[cfg(target_os = "android")]
 mod aaudio;
+pub mod font_renderer;
+#[cfg(target_os = "android")]
+mod native_app;
 
+#[cfg(target_os = "android")]
 use core::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -65,26 +70,27 @@ impl PowerMode {
     }
 }
 
-struct MobileShared {
-    running: AtomicBool,
-    discovery_running: AtomicBool,
-    muted: AtomicBool,
-    dtx_active: AtomicBool,
-    server_alive: AtomicBool,
-    remote_stop_req: AtomicBool,
-    gain_q12: AtomicI32,          // 4096 = 100%
-    gate_peak: AtomicU32,         // 0..8000 in i16 amplitude units
-    peak_permille: AtomicU32,     // 0..1000 for UI meter (read only while screen is on)
-    rtt_tenths_ms: AtomicU32,     // 0.1 ms units
-    tx_packets: AtomicU32,
-    last_pong_ms: AtomicU64,
-    discovered_pc_ip: AtomicU32,
-    discovered_pc_port: AtomicU32,
-    invite_pc_ip: AtomicU32,
-    invite_pc_port: AtomicU32,
+#[allow(dead_code)]
+pub(crate) struct MobileShared {
+    pub running: AtomicBool,
+    pub discovery_running: AtomicBool,
+    pub muted: AtomicBool,
+    pub dtx_active: AtomicBool,
+    pub server_alive: AtomicBool,
+    pub remote_stop_req: AtomicBool,
+    pub gain_q12: AtomicI32,         // 4096 = 100%
+    pub gate_peak: AtomicU32,        // 0..8000 in i16 amplitude units
+    pub peak_permille: AtomicU32,    // 0..1000
+    pub rtt_tenths_ms: AtomicU32,    // 0.1 ms units
+    pub tx_packets: AtomicU32,
+    pub last_pong_ms: AtomicU64,
+    pub discovered_pc_ip: AtomicU32,
+    pub discovered_pc_port: AtomicU32,
+    pub invite_pc_ip: AtomicU32,
+    pub invite_pc_port: AtomicU32,
 }
 
-static SHARED: MobileShared = MobileShared {
+pub(crate) static SHARED: MobileShared = MobileShared {
     running: AtomicBool::new(false),
     discovery_running: AtomicBool::new(false),
     muted: AtomicBool::new(false),
@@ -113,6 +119,26 @@ fn now_ms() -> u64 {
 #[inline]
 fn now_us_u32() -> u32 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u32
+}
+
+#[cfg(target_os = "android")]
+fn configure_android_lowdelay_udp_socket(sock: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const c_void, optlen: u32) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_TOS: i32 = 1;
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUF: i32 = 7;
+    unsafe {
+        let fd = sock.as_raw_fd();
+        // DSCP EF (Expedited Forwarding 0xB8) tells Linux kernel & Wi-Fi WMM to use Voice AC_VO queue!
+        let tos: i32 = 0xB8;
+        let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, (&tos as *const i32).cast(), 4);
+        let snd_buf: i32 = 131_072;
+        let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (&snd_buf as *const i32).cast(), 4);
+    }
 }
 
 /// Pre-allocated real-time audio callback state (zero heap allocations inside AAudio callback!).
@@ -169,7 +195,6 @@ impl RealtimeCaptureProcessor {
         }
     }
 
-    /// Processes incoming hardware `i16` samples in-place without allocating memory.
     #[inline]
     pub fn on_audio_samples(&mut self, mut input: &[i16]) {
         if !SHARED.running.load(Ordering::Relaxed) {
@@ -222,25 +247,21 @@ impl RealtimeCaptureProcessor {
         let gain_q12 = SHARED.gain_q12.load(Ordering::Relaxed);
         let gate_peak = SHARED.gate_peak.load(Ordering::Relaxed) as u16;
 
-        // Handwritten AArch64 NEON / x86_64 SSE2 single-pass assembly kernel:
-        // Q12 gain + i16 saturation + peak + exact 64-bit sum-of-squares VAD energy!
+        // Handwritten AArch64 NEON single-pass assembly kernel
         let metrics = process_i16_capture_asm(&mut self.accum_buf[..n], gain_q12, gate_peak);
         let permille = ((metrics.peak as u32) * 1000) / 32767;
         SHARED.peak_permille.store(permille, Ordering::Relaxed);
 
         let dtx_enabled = self.power_mode != PowerMode::UltraLowLatency;
         if dtx_enabled {
-            // Voice active if frame was not gated and RMS energy exceeds quiet floor
             let energy_floor = ((gate_peak as u64) * (gate_peak as u64)) / 4;
             if !metrics.gated && metrics.mean_square >= energy_floor.max(1600) {
-                // ~150-300ms hangover prevents clipping trailing consonants
                 self.hangover_frames = if self.power_mode == PowerMode::Eco { 10 } else { 18 };
             } else if self.hangover_frames > 0 {
                 self.hangover_frames -= 1;
             }
 
             if self.hangover_frames == 0 {
-                // DTX silence active: pause UDP stream so Wi-Fi/5G modem sleeps!
                 SHARED.dtx_active.store(true, Ordering::Relaxed);
                 let now = now_ms();
                 if now.saturating_sub(self.last_heartbeat_ms) >= 1000 {
@@ -340,7 +361,6 @@ unsafe extern "C" fn aaudio_error_callback(
     _user_data: *mut c_void,
     _error: aaudio::aaudio_result_t,
 ) {
-    // Disconnected audio route (e.g. Bluetooth headset unplugged); signal stop cleanly
     SHARED.running.store(false, Ordering::Release);
 }
 
@@ -352,11 +372,9 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
         Err(_) => return,
     };
 
-    // Low-frequency ping thread (once every 2.5s -> minimal wakeups!)
     thread::spawn(move || {
         let mut buf = [0u8; 64];
         let mut ping_seq: u32 = 1;
-        // Initial Hello handshake
         let hello_len = build_packet(
             PacketType::Hello,
             0,
@@ -365,7 +383,7 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
             0,
             now_us_u32(),
             pin,
-            b"MicPhone-Android",
+            b"MicPhone-ARM64",
             &mut buf,
         );
         if hello_len > 0 {
@@ -390,7 +408,6 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
                 let _ = sock.send_to(&buf[..n], target);
             }
 
-            // Sleep in 250ms slices only to react promptly to stop, or check server timeout
             for _ in 0..10 {
                 if !SHARED.running.load(Ordering::Relaxed) {
                     return;
@@ -405,7 +422,6 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
         }
     });
 
-    // Blocking kernel recv loop for Welcome / Pong / remote Mute
     thread::spawn(move || {
         let mut rx = [0u8; 128];
         while SHARED.running.load(Ordering::Relaxed) {
@@ -482,11 +498,11 @@ pub fn start_engine(
 ) -> Result<(), i32> {
     stop_engine();
 
-    // Bind deterministic source port 48767 first so PC's outbound Tailscale beacon to :48767
-    // punches Windows Defender Firewall statefully without requiring admin firewall rules!
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, AUDIO_SOURCE_UDP_PORT))
         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
         .map_err(|_| -10)?;
+    #[cfg(target_os = "android")]
+    configure_android_lowdelay_udp_socket(&sock);
     let _ = sock.set_nonblocking(true);
     let target = SocketAddrV4::new(target_ip, port);
 
@@ -520,6 +536,16 @@ pub fn start_engine(
         } else {
             aaudio::AAUDIO_INPUT_PRESET_UNPROCESSED
         };
+
+        // Android 13+ (API 33+) native stream attributes
+        aaudio::AAudioStreamBuilder_setPackageName(builder, b"com.micphone.app\0".as_ptr());
+        aaudio::AAudioStreamBuilder_setUsage(builder, aaudio::AAUDIO_USAGE_VOICE_COMMUNICATION);
+        aaudio::AAudioStreamBuilder_setContentType(builder, aaudio::AAUDIO_CONTENT_TYPE_SPEECH);
+        aaudio::AAudioStreamBuilder_setSpatializationBehavior(
+            builder,
+            aaudio::AAUDIO_SPATIALIZATION_BEHAVIOR_NEVER,
+        );
+        aaudio::AAudioStreamBuilder_setPrivacySensitive(builder, true);
 
         aaudio::AAudioStreamBuilder_setDirection(builder, aaudio::AAUDIO_DIRECTION_INPUT);
         aaudio::AAudioStreamBuilder_setSharingMode(builder, aaudio::AAUDIO_SHARING_MODE_SHARED);
@@ -564,7 +590,6 @@ pub fn start_engine(
             return Err(open_rc.min(-21));
         }
 
-        // Update actual hardware negotiated sample rate if device overrode requested rate
         let actual_sr = aaudio::AAudioStream_getSampleRate(stream);
         if actual_sr >= 8000 {
             (*proc_raw).sample_rate = actual_sr as u32;
@@ -606,91 +631,35 @@ pub fn start_engine(
     Ok(())
 }
 
-// ============================================================================
-// Raw JNI C ABI Exports (zero `jni` crate dependency, zero JNI allocations!)
-// ============================================================================
-
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStart(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-    ip_packed: i32,
-    port: i32,
-    pin: i32,
-    power_mode: i32,
-    voice_dsp: u8,
-) -> i32 {
-    let ip = Ipv4Addr::from(ip_packed as u32);
-    let p = (port as u16).max(1);
-    let pin_u32 = pin.max(0) as u32;
-    match start_engine(ip, p, pin_u32, PowerMode::from_i32(power_mode), voice_dsp != 0) {
-        Ok(()) => 0,
-        Err(code) => code,
-    }
+#[allow(dead_code)]
+pub(crate) fn set_muted_internal(muted: bool) {
+    SHARED.muted.store(muted, Ordering::Relaxed);
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStop(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-) {
-    stop_engine();
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeSetMuted(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-    muted: u8,
-) {
-    SHARED.muted.store(muted != 0, Ordering::Relaxed);
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeSetGainAndGate(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-    gain_pct: i32,
-    gate_peak: i32,
-) {
+#[allow(dead_code)]
+pub(crate) fn set_gain_and_gate_internal(gain_pct: i32, gate_peak: i32) {
     let q12 = ((gain_pct.clamp(0, 400) * 4096) / 100).clamp(0, 16384);
     SHARED.gain_q12.store(q12, Ordering::Relaxed);
     SHARED.gate_peak.store(gate_peak.clamp(0, 8000) as u32, Ordering::Relaxed);
 }
 
-/// Packs live telemetry into a single 64-bit integer register return:
-/// - Bit 62: `server_alive` (1 if PC responded within last 6s)
-/// - Bit 61: `dtx_active` (1 if radio is sleeping in DTX silence mode)
-/// - Bit 60: `remote_stop_req` (1 if PC clicked Stop)
-/// - Bits 48..59 (12 bits): RTT in 0.1 ms units (0..409.5 ms)
-/// - Bits 32..47 (16 bits): Peak level permille (0..1000)
-/// - Bits 0..31  (32 bits): Total transmitted audio packets
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeReadTelemetry(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-) -> i64 {
-    let alive = (SHARED.server_alive.load(Ordering::Relaxed) as u64) << 62;
-    let dtx = (SHARED.dtx_active.load(Ordering::Relaxed) as u64) << 61;
-    let rstop = (SHARED.remote_stop_req.load(Ordering::Relaxed) as u64) << 60;
-    let rtt = ((SHARED.rtt_tenths_ms.load(Ordering::Relaxed).min(4095)) as u64) << 48;
-    let peak = ((SHARED.peak_permille.load(Ordering::Relaxed).min(1000)) as u64) << 32;
-    let pkts = SHARED.tx_packets.load(Ordering::Relaxed) as u64;
-    (alive | dtx | rstop | rtt | peak | pkts) as i64
+#[allow(dead_code)]
+pub(crate) fn read_telemetry_internal() -> (bool, bool, bool, u32, u32, u32) {
+    (
+        SHARED.server_alive.load(Ordering::Relaxed),
+        SHARED.dtx_active.load(Ordering::Relaxed),
+        SHARED.remote_stop_req.load(Ordering::Relaxed),
+        SHARED.rtt_tenths_ms.load(Ordering::Relaxed),
+        SHARED.peak_permille.load(Ordering::Relaxed),
+        SHARED.tx_packets.load(Ordering::Relaxed),
+    )
 }
 
-/// Starts background UDP discovery listener on `DISCOVERY_UDP_PORT` (48766) while UI is open.
-/// Receives `PcBeacon` (over Tailscale or LAN/USB) and `ConnectInvite` (when user clicks Connect on PC).
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStartDiscovery(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-    pin: i32,
-) {
+#[allow(dead_code)]
+pub(crate) fn start_discovery_internal(pin: u32) {
     if SHARED.discovery_running.swap(true, Ordering::AcqRel) {
         return;
     }
-    let pin_u32 = pin.max(0) as u32;
     thread::spawn(move || {
         let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_UDP_PORT);
         let Ok(sock) = UdpSocket::bind(bind_addr) else {
@@ -709,7 +678,7 @@ pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStartDiscovery(
             let std::net::SocketAddr::V4(src_v4) = src else {
                 continue;
             };
-            let Ok((hdr, _payload)) = parse_packet(&rx[..len], pin_u32) else {
+            let Ok((hdr, _)) = parse_packet(&rx[..len], pin) else {
                 continue;
             };
             let pc_ip_u32 = u32::from(*src_v4.ip());
@@ -724,7 +693,6 @@ pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStartDiscovery(
                     SHARED.discovered_pc_ip.store(pc_ip_u32, Ordering::Relaxed);
                     SHARED.discovered_pc_port.store(pc_port, Ordering::Relaxed);
 
-                    // Reply PhoneReady so this phone lights up as "App Ready" in PC's Servers list!
                     let n = build_packet(
                         PacketType::PhoneReady,
                         0,
@@ -732,8 +700,8 @@ pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStartDiscovery(
                         0,
                         1,
                         now_us_u32(),
-                        pin_u32,
-                        b"Android MicPhone",
+                        pin,
+                        b"Android13-ARM64",
                         &mut tx,
                     );
                     if n > 0 {
@@ -760,77 +728,26 @@ pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStartDiscovery(
     });
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeStopDiscovery(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-) {
+#[allow(dead_code)]
+pub(crate) fn stop_discovery_internal() {
     SHARED.discovery_running.store(false, Ordering::Release);
 }
 
-/// Polls discovered PC & pending PC-initiated ConnectInvite in one `jlong`:
-/// - Bit 62: `1` if PC clicked Connect (`ConnectInvite` pending — auto-consumed on read!)
-/// - Bits 32..47: PC UDP audio port
-/// - Bits 0..31:  PC packed IPv4 (`u32`)
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativePollDiscovery(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-) -> i64 {
+#[allow(dead_code)]
+pub(crate) fn poll_discovery_internal() -> Option<(bool, u16, Ipv4Addr)> {
     let inv_port = SHARED.invite_pc_port.swap(0, Ordering::AcqRel);
     if inv_port > 0 {
-        let inv_ip = SHARED.invite_pc_ip.swap(0, Ordering::Relaxed) as u64;
-        return ((1u64 << 62) | ((inv_port as u64) << 32) | inv_ip) as i64;
-    }
-    let ip = SHARED.discovered_pc_ip.load(Ordering::Relaxed) as u64;
-    let port = SHARED.discovered_pc_port.load(Ordering::Relaxed) as u64;
-    if ip == 0 {
-        return 0;
-    }
-    (((port & 0xFFFF) << 32) | ip) as i64
-}
-
-/// Sends a fast `DiscoverReq` probe to `candidate_ip:port` and returns `1` if a valid
-/// MicPhone PC receiver responds within `timeout_ms`, else `0`.
-#[no_mangle]
-pub extern "system" fn Java_com_micphone_app_NativeEngine_nativeProbeHost(
-    _env: *mut c_void,
-    _cls: *mut c_void,
-    ip_packed: i32,
-    port: i32,
-    pin: i32,
-    timeout_ms: i32,
-) -> i32 {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return 0;
-    };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms.clamp(50, 2000) as u64)));
-    let target = SocketAddrV4::new(Ipv4Addr::from(ip_packed as u32), (port as u16).max(1));
-    let pin_u32 = pin.max(0) as u32;
-
-    let mut buf = [0u8; 96];
-    let n = build_packet(
-        PacketType::DiscoverReq,
-        0,
-        48_000,
-        0,
-        1,
-        now_us_u32(),
-        pin_u32,
-        &[],
-        &mut buf,
-    );
-    if n == 0 || sock.send_to(&buf[..n], target).is_err() {
-        return 0;
-    }
-    if let Ok((rlen, _)) = sock.recv_from(&mut buf) {
-        if let Ok((hdr, _)) = parse_packet(&buf[..rlen], pin_u32) {
-            if hdr.pkt_type == PacketType::DiscoverResp {
-                return 1;
-            }
+        let inv_ip = SHARED.invite_pc_ip.swap(0, Ordering::Relaxed);
+        if inv_ip != 0 {
+            return Some((true, inv_port as u16, Ipv4Addr::from(inv_ip)));
         }
     }
-    0
+    let ip = SHARED.discovered_pc_ip.load(Ordering::Relaxed);
+    let port = SHARED.discovered_pc_port.load(Ordering::Relaxed);
+    if ip == 0 {
+        return None;
+    }
+    Some((false, (port as u16).max(1), Ipv4Addr::from(ip)))
 }
 
 #[cfg(test)]
@@ -856,7 +773,6 @@ mod tests {
         let mut proc = RealtimeCaptureProcessor::new(tx, target, 0, PowerMode::Eco, 24_000);
         proc.hangover_frames = 0;
 
-        // Feed 10 silent 20ms frames -> should enter DTX immediately and transmit 0 audio packets!
         let silent = [10i16; 480];
         for _ in 0..10 {
             proc.on_audio_samples(&silent);
@@ -864,7 +780,6 @@ mod tests {
         assert_eq!(SHARED.tx_packets.load(Ordering::Relaxed), 0);
         assert!(SHARED.dtx_active.load(Ordering::Relaxed));
 
-        // Feed active voice frame -> immediately wakes from DTX and sends ADPCM4 packet!
         let voice = [4500i16; 480];
         proc.on_audio_samples(&voice);
         assert_eq!(SHARED.tx_packets.load(Ordering::Relaxed), 1);

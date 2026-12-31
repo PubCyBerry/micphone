@@ -180,6 +180,8 @@ extern "system" {
     fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(hMem: *mut c_void) -> i32;
     fn FreeConsole() -> i32;
+    fn LoadLibraryA(lpLibFileName: *const u8) -> *mut c_void;
+    fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
 }
 
 #[link(name = "user32")]
@@ -1306,6 +1308,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+unsafe fn enable_win10_per_monitor_dpi_v2() {
+    let u32_mod = LoadLibraryA(b"user32.dll\0".as_ptr());
+    if !u32_mod.is_null() {
+        let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+        if !p.is_null() {
+            type FnSetDpiCtx = unsafe extern "system" fn(isize) -> i32;
+            let f: FnSetDpiCtx = core::mem::transmute(p);
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 (Windows 10 1703+)
+            let _ = f(-4);
+        }
+    }
+}
+
+unsafe fn apply_win10_dark_frame_and_corners(hwnd: HWND) {
+    let dwm = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+    if !dwm.is_null() {
+        let p = GetProcAddress(dwm, b"DwmSetWindowAttribute\0".as_ptr());
+        if !p.is_null() {
+            type FnDwmSetAttr = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+            let set_attr: FnDwmSetAttr = core::mem::transmute(p);
+            let dark_on: i32 = 1;
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 2004+ & Windows 11)
+            let _ = set_attr(hwnd, 20, (&dark_on as *const i32).cast(), 4);
+            // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (Windows 11 graceful no-op on Win10)
+            let round_pref: i32 = 2;
+            let _ = set_attr(hwnd, 33, (&round_pref as *const i32).cast(), 4);
+        }
+    }
+}
+
 pub fn focus_existing_instance() -> bool {
     unsafe {
         let cls = wide("MicPhoneNativeWin32ClassV2");
@@ -1337,6 +1369,7 @@ pub fn run_win32_gui(ts_info: TailscaleInfo, devices: Vec<WasapiEndpoint>, start
 
     unsafe {
         let _ = FreeConsole();
+        enable_win10_per_monitor_dpi_v2();
         let hinst = GetModuleHandleW(null());
         let cls_name = wide("MicPhoneNativeWin32ClassV2");
 
@@ -1372,6 +1405,7 @@ pub fn run_win32_gui(ts_info: TailscaleInfo, devices: Vec<WasapiEndpoint>, start
         if hwnd.is_null() {
             return;
         }
+        apply_win10_dark_frame_and_corners(hwnd);
 
         if start_minimized {
             hide_to_tray(hwnd);

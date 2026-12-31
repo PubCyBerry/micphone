@@ -1,6 +1,7 @@
 //! Shared lock-free engine state, Tailscale/LAN/USB bidirectional discovery, and zero-allocation UDP receiver.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -303,10 +304,66 @@ fn broadcast_idle_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u
     }
 }
 
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSAIoctl(
+        s: usize,
+        dwIoControlCode: u32,
+        lpvInBuffer: *const core::ffi::c_void,
+        cbInBuffer: u32,
+        lpvOutBuffer: *mut core::ffi::c_void,
+        cbOutBuffer: u32,
+        lpcbBytesReturned: *mut u32,
+        lpOverlapped: *mut core::ffi::c_void,
+        lpCompletionRoutine: *const core::ffi::c_void,
+    ) -> i32;
+    fn setsockopt(
+        s: usize,
+        level: i32,
+        optname: i32,
+        optval: *const u8,
+        optlen: i32,
+    ) -> i32;
+}
+
+/// Applies Windows 10+ Winsock2 low-latency real-time audio socket optimizations:
+/// - Disables `SIO_UDP_CONNRESET` so unreachable peer beacons never abort `recv_from`
+/// - Enlarges kernel `SO_RCVBUF` to 256 KB to eliminate micro-burst packet drops
+/// - Sets IPv4 `IP_TOS` = `0xB8` (DSCP EF Expedited Forwarding voice priority)
+fn configure_win10_realtime_udp_socket(sock: &UdpSocket) {
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_RCVBUF: i32 = 0x1002;
+    const IPPROTO_IP: i32 = 0;
+    const IP_TOS: i32 = 3;
+
+    unsafe {
+        let raw = sock.as_raw_socket() as usize;
+        let disable: u32 = 0;
+        let mut bytes_ret: u32 = 0;
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&disable as *const u32).cast(),
+            4,
+            core::ptr::null_mut(),
+            0,
+            &mut bytes_ret,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        );
+        let rcv_buf: i32 = 262_144;
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&rcv_buf as *const i32).cast(), 4);
+        let dscp_ef: i32 = 0xB8;
+        let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, (&dscp_ef as *const i32).cast(), 4);
+    }
+}
+
 pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     let port = STATE.port.load(Ordering::Relaxed);
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("Failed to bind UDP {bind_addr}: {e}"))?;
+    configure_win10_realtime_udp_socket(&sock);
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
 
@@ -320,11 +377,11 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     let mut beacon_seq: u32 = 1;
 
     while STATE.running.load(Ordering::Relaxed) {
-        // Send lightweight discovery beacons every 2.5s ONLY while no phone is streaming
+        // Send lightweight discovery beacons immediately and every 2.5s ONLY while no phone is streaming
         if client_connected().is_none() {
             let now = monotonic_ms();
-            if now.saturating_sub(last_beacon_ms) >= 2500 {
-                last_beacon_ms = now;
+            if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= 2500 {
+                last_beacon_ms = now.max(1);
                 let pin = STATE.pin.load(Ordering::Relaxed);
                 broadcast_idle_beacons(&sock, host_slice, port, pin, beacon_seq);
                 beacon_seq = beacon_seq.wrapping_add(1);

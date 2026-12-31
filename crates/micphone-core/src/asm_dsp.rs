@@ -1,7 +1,108 @@
-//! Handwritten `x86_64` SSE2 and `aarch64` NEON assembly audio DSP kernels.
+//! Handwritten `x86_64` (AVX2 + SSE2 + `cpuid`/`xgetbv`) and `aarch64` (ARMv8-A NEON)
+//! assembly audio DSP & framebuffer kernels.
 //!
 //! Designed for minimal CPU cycles, zero branches in SIMD inner loops, zero heap
 //! allocations, and single-pass memory access to minimize cache traffic and battery drain.
+
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Detects `AVX2` + OS `YMM` state support on `x86_64` via raw `cpuid` and `xgetbv` assembly.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn has_x86_64_avx2() -> bool {
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    let c = CACHED.load(Ordering::Relaxed);
+    if c != 0 {
+        return c == 2;
+    }
+    let supported = unsafe {
+        let max_leaf: u32;
+        let ecx1: u32;
+        core::arch::asm!(
+            "push rbx",
+            "xor eax, eax",
+            "cpuid",
+            "mov {max_leaf:e}, eax",
+            "mov eax, 1",
+            "cpuid",
+            "mov {ecx1:e}, ecx",
+            "pop rbx",
+            max_leaf = out(reg) max_leaf,
+            ecx1 = out(reg) ecx1,
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+            options(nomem),
+        );
+        // Check OSXSAVE (bit 27) and AVX (bit 28)
+        let osxsave_avx = (ecx1 & ((1 << 27) | (1 << 28))) == ((1 << 27) | (1 << 28));
+        if !osxsave_avx || max_leaf < 7 {
+            false
+        } else {
+            let xcr0_eax: u32;
+            let ebx7: u32;
+            core::arch::asm!(
+                "push rbx",
+                "xor ecx, ecx",
+                "xgetbv",
+                "mov {xcr0:e}, eax",
+                "mov eax, 7",
+                "xor ecx, ecx",
+                "cpuid",
+                "mov {ebx7:e}, ebx",
+                "pop rbx",
+                xcr0 = out(reg) xcr0_eax,
+                ebx7 = out(reg) ebx7,
+                out("eax") _,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem),
+            );
+            // XCR0 bits 1 & 2 (XMM + YMM enabled by Windows 10+ kernel) and CPUID.7:EBX.AVX2 (bit 5)
+            ((xcr0_eax & 0x6) == 0x6) && ((ebx7 & (1 << 5)) != 0)
+        }
+    };
+    CACHED.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+    supported
+}
+
+/// Fast SIMD assembly 32-bit RGBA pixel fill for native UI framebuffers (`ANativeWindow` / GDI).
+#[inline]
+pub fn fill_rgba_u32_asm(dst: &mut [u32], color: u32) {
+    if dst.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let len = dst.len();
+        let simd_len = len & !3usize;
+        let ptr = dst.as_mut_ptr();
+        if simd_len > 0 {
+            let cur = ptr;
+            let end = ptr.add(simd_len);
+            core::arch::asm!(
+                "dup v0.4s, {col:w}",
+                "2:",
+                "st1 {{v0.4s}}, [{p}], #16",
+                "cmp {p}, {e}",
+                "b.lo 2b",
+                p = inout(reg) cur => _,
+                e = in(reg) end,
+                col = in(reg) color,
+                out("v0") _,
+                options(nostack),
+            );
+        }
+        for i in simd_len..len {
+            *ptr.add(i) = color;
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    dst.fill(color);
+}
 
 /// Metrics computed in the same register pass as capture gain & saturation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,7 +180,13 @@ pub fn process_i16_capture_asm(
     let g = gain_q12.clamp(0, 16384);
 
     #[cfg(target_arch = "x86_64")]
-    let (peak, sum_sq) = unsafe { process_i16_x86_64_sse2(samples, g) };
+    let (peak, sum_sq) = unsafe {
+        if has_x86_64_avx2() && samples.len() >= 16 {
+            process_i16_x86_64_avx2(samples, g)
+        } else {
+            process_i16_x86_64_sse2(samples, g)
+        }
+    };
 
     #[cfg(target_arch = "aarch64")]
     let (peak, sum_sq) = unsafe { process_i16_aarch64_neon(samples, g) };
@@ -112,6 +219,104 @@ pub fn process_i16_capture_asm(
 #[inline]
 unsafe fn zero_i16_slice_fast(samples: &mut [i16]) {
     core::ptr::write_bytes(samples.as_mut_ptr(), 0, samples.len());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn process_i16_x86_64_avx2(samples: &mut [i16], gain_q12: i32) -> (u16, u64) {
+    let len = samples.len();
+    let simd_len = len & !15usize; // 16 i16 samples (32 bytes) per YMM iteration!
+    let ptr = samples.as_mut_ptr();
+
+    let mut peak_lanes = [0i16; 16];
+    let mut energy_lanes = [0u64; 4];
+
+    if simd_len > 0 {
+        let cur_ptr = ptr;
+        let end_ptr = ptr.add(simd_len);
+        let gain_u32 = (gain_q12 as u16 as u32) | ((gain_q12 as u16 as u32) << 16);
+        let bias_i32: i32 = 2048;
+
+        core::arch::asm!(
+            "vmovd {xg:x}, {gain:e}",
+            "vpbroadcastd {yg:y}, {xg:x}",
+            "vmovd {xb:x}, {bias:e}",
+            "vpbroadcastd {yb:y}, {xb:x}",
+            "vpxor {ye:y}, {ye:y}, {ye:y}",
+            "vpxor {yp:y}, {yp:y}, {yp:y}",
+            "2:",
+            "vmovdqu {y0:y}, [{ptr}]",
+            "vpmullw {y1:y}, {y0:y}, {yg:y}",
+            "vpmulhw {y0:y}, {y0:y}, {yg:y}",
+            "vpunpcklwd {y2:y}, {y1:y}, {y0:y}",
+            "vpunpckhwd {y1:y}, {y1:y}, {y0:y}",
+            "vpaddd {y2:y}, {y2:y}, {yb:y}",
+            "vpaddd {y1:y}, {y1:y}, {yb:y}",
+            "vpsrad {y2:y}, {y2:y}, 12",
+            "vpsrad {y1:y}, {y1:y}, 12",
+            "vpackssdw {y1:y}, {y2:y}, {y1:y}",
+            "vmovdqu [{ptr}], {y1:y}",
+            // Saturating abs across 16x i16 lanes
+            "vpxor {y3:y}, {y3:y}, {y3:y}",
+            "vpsubsw {y3:y}, {y3:y}, {y1:y}",
+            "vpmaxsw {y3:y}, {y3:y}, {y1:y}",
+            "vpmaxsw {yp:y}, {yp:y}, {y3:y}",
+            // 16x i16 -> 8x i32 pairwise squares -> widen to 4x u64 energy accumulators
+            "vpmaddwd {y3:y}, {y3:y}, {y3:y}",
+            "vpxor {y0:y}, {y0:y}, {y0:y}",
+            "vpunpckldq {y2:y}, {y3:y}, {y0:y}",
+            "vpunpckhdq {y3:y}, {y3:y}, {y0:y}",
+            "vpaddq {ye:y}, {ye:y}, {y2:y}",
+            "vpaddq {ye:y}, {ye:y}, {y3:y}",
+            "add {ptr}, 32",
+            "cmp {ptr}, {end}",
+            "jb 2b",
+            "vmovdqu [{peak_out}], {yp:y}",
+            "vmovdqu [{energy_out}], {ye:y}",
+            "vzeroupper",
+            ptr = inout(reg) cur_ptr => _,
+            end = in(reg) end_ptr,
+            gain = in(reg) gain_u32,
+            bias = in(reg) bias_i32,
+            peak_out = in(reg) peak_lanes.as_mut_ptr(),
+            energy_out = in(reg) energy_lanes.as_mut_ptr(),
+            y0 = out(ymm_reg) _,
+            y1 = out(ymm_reg) _,
+            y2 = out(ymm_reg) _,
+            y3 = out(ymm_reg) _,
+            xg = out(xmm_reg) _,
+            yg = out(ymm_reg) _,
+            xb = out(xmm_reg) _,
+            yb = out(ymm_reg) _,
+            ye = out(ymm_reg) _,
+            yp = out(ymm_reg) _,
+            options(nostack),
+        );
+    }
+
+    let mut peak: u16 = 0;
+    for &p in &peak_lanes {
+        let up = p as u16;
+        if up > peak {
+            peak = up;
+        }
+    }
+    let mut sum_sq: u64 = energy_lanes[0] + energy_lanes[1] + energy_lanes[2] + energy_lanes[3];
+
+    for i in simd_len..len {
+        let s = *ptr.add(i);
+        let scaled = ((s as i32) * gain_q12 + 2048) >> 12;
+        let sat = scaled.clamp(-32768, 32767) as i16;
+        *ptr.add(i) = sat;
+        let abs_sat = if sat == i16::MIN { 32767u16 } else { sat.unsigned_abs() };
+        if abs_sat > peak {
+            peak = abs_sat;
+        }
+        let a = abs_sat as u64;
+        sum_sq += a * a;
+    }
+
+    (peak, sum_sq)
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -45,6 +45,14 @@ const IID_IAUDIO_CLIENT: GUID = GUID {
     data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
 };
 
+// Windows 10+ exclusive low-latency shared-mode audio interface (IAudioClient3)
+const IID_IAUDIO_CLIENT3: GUID = GUID {
+    data1: 0x7ED4EE07,
+    data2: 0x8E67,
+    data3: 0x4CD4,
+    data4: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42],
+};
+
 const IID_IAUDIO_RENDER_CLIENT: GUID = GUID {
     data1: 0xF294ACFC,
     data2: 0x3146,
@@ -57,6 +65,13 @@ const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID {
     data2: 0xE71E,
     data3: 0x48A0,
     data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
+};
+
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
+    data1: 0x0000_0003,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
 };
 
 #[repr(C)]
@@ -178,7 +193,7 @@ struct IAudioClient {
 
 #[repr(C)]
 struct IAudioClientVtbl {
-    QueryInterface: *const c_void,
+    QueryInterface: unsafe extern "system" fn(*mut IAudioClient, *const GUID, *mut *mut c_void) -> i32,
     AddRef: *const c_void,
     Release: unsafe extern "system" fn(*mut IAudioClient) -> u32,
     Initialize: unsafe extern "system" fn(*mut IAudioClient, u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> i32,
@@ -193,6 +208,37 @@ struct IAudioClientVtbl {
     Reset: unsafe extern "system" fn(*mut IAudioClient) -> i32,
     SetEventHandle: unsafe extern "system" fn(*mut IAudioClient, *mut c_void) -> i32,
     GetService: unsafe extern "system" fn(*mut IAudioClient, *const GUID, *mut *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct IAudioClient3 {
+    lpVtbl: *const IAudioClient3Vtbl,
+}
+
+#[repr(C)]
+struct IAudioClient3Vtbl {
+    base: IAudioClientVtbl,
+    // IAudioClient2 methods (3)
+    IsOffloadCapable: *const c_void,
+    SetClientProperties: *const c_void,
+    GetBufferSizeLimits: *const c_void,
+    // IAudioClient3 methods (Windows 10+)
+    GetSharedModeEnginePeriod: unsafe extern "system" fn(
+        *mut IAudioClient3,
+        *const WAVEFORMATEX,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+    ) -> i32,
+    GetCurrentSharedModeEnginePeriod: *const c_void,
+    InitializeSharedAudioStream: unsafe extern "system" fn(
+        *mut IAudioClient3,
+        u32,
+        u32,
+        *const WAVEFORMATEX,
+        *const GUID,
+    ) -> i32,
 }
 
 #[repr(C)]
@@ -436,6 +482,25 @@ pub fn enumerate_output_devices() -> Vec<WasapiEndpoint> {
     }
 }
 
+unsafe fn is_ieee_float_format(fmt: *const WAVEFORMATEX) -> bool {
+    let tag = core::ptr::read_unaligned(core::ptr::addr_of!((*fmt).wFormatTag));
+    if tag == WAVE_FORMAT_IEEE_FLOAT {
+        return true;
+    }
+    if tag == 0xFFFE {
+        let cb_size = core::ptr::read_unaligned(core::ptr::addr_of!((*fmt).cbSize));
+        if cb_size >= 22 {
+            // In WAVEFORMATEXTENSIBLE, SubFormat GUID lies at byte offset 24
+            let sub = core::ptr::read_unaligned((fmt as *const u8).add(24) as *const GUID);
+            return sub.data1 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data1
+                && sub.data2 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data2
+                && sub.data3 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data3
+                && sub.data4 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data4;
+        }
+    }
+    false
+}
+
 fn standard_stereo_f32_format() -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -651,7 +716,62 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             let event_handle = CreateEventW(null(), 0, 0, null());
             let mut use_event = !event_handle.is_null();
 
-            let mut hr_init_client = if use_event {
+            // 1. Try Windows 10+ IAudioClient3::InitializeSharedAudioStream at minimum driver period first
+            //    when native device mix format is 48 kHz 2-channel 32-bit float!
+            let mut initialized_via_ac3 = false;
+            if use_event {
+                let mut ac3_void: *mut c_void = null_mut();
+                if ((*(*audio_client).lpVtbl).QueryInterface)(
+                    audio_client,
+                    &IID_IAUDIO_CLIENT3,
+                    &mut ac3_void,
+                ) >= 0
+                    && !ac3_void.is_null()
+                {
+                    let ac3 = ac3_void as *mut IAudioClient3;
+                    let mut mix_fmt: *mut WAVEFORMATEX = null_mut();
+                    if ((*(*ac3).lpVtbl).base.GetMixFormat)(ac3 as *mut IAudioClient, &mut mix_fmt) >= 0
+                        && !mix_fmt.is_null()
+                    {
+                        let ch = core::ptr::read_unaligned(core::ptr::addr_of!((*mix_fmt).nChannels));
+                        let sr = core::ptr::read_unaligned(core::ptr::addr_of!((*mix_fmt).nSamplesPerSec));
+                        let bps = core::ptr::read_unaligned(core::ptr::addr_of!((*mix_fmt).wBitsPerSample));
+                        if ch == 2 && sr == SAMPLE_RATE && bps == 32 && is_ieee_float_format(mix_fmt) {
+                            let mut def_p = 0u32;
+                            let mut fund_p = 0u32;
+                            let mut min_p = 0u32;
+                            let mut max_p = 0u32;
+                            if ((*(*ac3).lpVtbl).GetSharedModeEnginePeriod)(
+                                ac3,
+                                mix_fmt,
+                                &mut def_p,
+                                &mut fund_p,
+                                &mut min_p,
+                                &mut max_p,
+                            ) >= 0
+                                && min_p > 0
+                            {
+                                if ((*(*ac3).lpVtbl).InitializeSharedAudioStream)(
+                                    ac3,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    min_p,
+                                    mix_fmt,
+                                    null(),
+                                ) >= 0
+                                {
+                                    initialized_via_ac3 = true;
+                                }
+                            }
+                        }
+                        CoTaskMemFree(mix_fmt as *mut c_void);
+                    }
+                    ((*(*ac3).lpVtbl).base.Release)(ac3 as *mut IAudioClient);
+                }
+            }
+
+            let mut hr_init_client = if initialized_via_ac3 {
+                0
+            } else if use_event {
                 ((*(*audio_client).lpVtbl).Initialize)(
                     audio_client,
                     AUDCLNT_SHAREMODE_SHARED,

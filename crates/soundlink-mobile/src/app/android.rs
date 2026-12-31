@@ -6,7 +6,7 @@
 //! - Multi-PC simulcast toggle list (`1 Phone -> up to 4 PCs`), Audio Quality (`16/24/48 kHz`),
 //!   Uncompressed PCM16 toggle, Latency (`5/10/20 ms`), Ambient Noise Removal, and Keyboard Sound Suppression
 //! - Native Android Skia glyph cache via `libjnigraphics.so` (full Korean + Latin + real 600 SemiBold)
-//! - Zero Java, zero Kotlin. The foreground service class comes from `soundlink-dex` and has only native methods
+//! - Zero Java, zero Kotlin. The classes that Android starts come from `soundlink-dex` and have only native methods
 
 #![allow(non_camel_case_types, non_snake_case)]
 
@@ -17,7 +17,10 @@ use std::sync::{Condvar, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use soundlink_core::update::Named;
+
 mod mic_service;
+mod update;
 
 use super::*;
 
@@ -247,6 +250,16 @@ unsafe fn attach_jni(vm_ptr: *mut JavaVM) -> Option<*mut JNIEnv> {
         Some(env)
     } else {
         None
+    }
+}
+
+/// Has to run before a thread ends that used `attach_jni`.
+unsafe fn detach_jni() {
+    if let Some(bridge) = OS_BRIDGE.get() {
+        let vm = bridge.vm as *mut JavaVM;
+        let fns = *vm;
+        let detach: unsafe extern "C" fn(*mut JavaVM) -> i32 = core::mem::transmute(*fns.add(5));
+        detach(vm);
     }
 }
 
@@ -826,38 +839,21 @@ unsafe fn os_is_battery_unrestricted() -> bool {
     ok
 }
 
-unsafe fn os_request_unrestricted_battery() {
-    let Some((vm, act)) = current_activity_global() else { return; };
-    let Some(env) = attach_jni(vm as *mut JavaVM) else { return; };
-    let intent_cls = jni_find_class(env, b"android/content/Intent\0");
-    let uri_cls = jni_find_class(env, b"android/net/Uri\0");
-    let act_cls = jni_find_class(env, b"android/app/Activity\0");
-    if !intent_cls.is_null() && !uri_cls.is_null() && !act_cls.is_null() {
-        let parse_m = jni_get_static_method(env, uri_cls, b"parse\0", b"(Ljava/lang/String;)Landroid/net/Uri;\0");
-        let ctor = jni_get_method(env, intent_cls, b"<init>\0", b"(Ljava/lang/String;Landroid/net/Uri;)V\0");
-        let start_m = jni_get_method(env, act_cls, b"startActivity\0", b"(Landroid/content/Intent;)V\0");
-        if !parse_m.is_null() && !ctor.is_null() && !start_m.is_null() {
-            let action_s = jni_new_str(env, b"android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\0");
-            let uri_s = jni_new_str(env, b"package:com.soundlink.app\0");
-            let u_arg = [jvalue { l: uri_s }];
-            let uri_obj = jni_call_static_obj(env, uri_cls, parse_m, u_arg.as_ptr());
-            if !uri_obj.is_null() {
-                let c_args = [jvalue { l: action_s }, jvalue { l: uri_obj }];
-                let intent_obj = jni_new_object(env, intent_cls, ctor, c_args.as_ptr());
-                if !intent_obj.is_null() {
-                    let s_arg = [jvalue { l: intent_obj }];
-                    jni_call_void(env, act, start_m, s_arg.as_ptr());
-                    jni_del_local(env, intent_obj);
-                }
-                jni_del_local(env, uri_obj);
-            }
-            jni_del_local(env, uri_s);
-            jni_del_local(env, action_s);
+/// Opens the page of the Android settings where `action` is decided for this app.
+unsafe fn os_open_settings(action: &str) {
+    mic_service::with_activity(|env, activity| {
+        let uri_class = jni_find_class(env, b"android/net/Uri\0");
+        let parse = jni_get_static_method(env, uri_class, b"parse\0", b"(Ljava/lang/String;)Landroid/net/Uri;\0");
+        if parse.is_null() {
+            return;
         }
-    }
-    jni_del_local(env, act_cls);
-    jni_del_local(env, uri_cls);
-    jni_del_local(env, intent_cls);
+        let package = [mic_service::jstr(env, "package:com.soundlink.app")];
+        let uri = jni_call_static_obj(env, uri_class, parse, package.as_ptr());
+        let args = [mic_service::jstr(env, action), jvalue { l: uri }];
+        let sig = b"(Ljava/lang/String;Landroid/net/Uri;)V\0";
+        let intent = mic_service::new_object(env, b"android/content/Intent\0", sig, &args);
+        jni_run(env, activity, b"startActivity\0", b"(Landroid/content/Intent;)V\0", &[jvalue { l: intent }]);
+    });
 }
 
 fn detect_phone_ips() -> Vec<(&'static str, Ipv4Addr)> {
@@ -1232,6 +1228,34 @@ impl AppUiModel {
             self.service_retry = now + Duration::from_secs(1);
         }
     }
+
+    /// Looks for new versions, shows where that is, and tells once about each version. An automatic update
+    /// tells when it is done. Returns whether anything changed, and after how many milliseconds to look again.
+    unsafe fn follow_update(&mut self, visible: bool) -> (bool, i32) {
+        let tr = self.tr();
+        let unused = !visible && !SHARED.running.load(Ordering::Relaxed);
+        let unattended = self.auto_update && unused && update::can_install_alone();
+        let wait_ms = update::follow(visible, unattended);
+        let status = update::status();
+        let mut changed = core::mem::replace(&mut self.update, status) != status;
+        if update::take_failure() {
+            self.show_toast(tr.toast_update_failed);
+            changed = true;
+        }
+        if let Status::Available(release) = status {
+            let version = release.version.to_string();
+            if self.told_version != version && !unattended {
+                self.told_version = version;
+                self.save();
+                if visible {
+                    self.show_toast(&Named(tr.update_found, release.version).to_string());
+                } else {
+                    update::announce(release.version, tr);
+                }
+            }
+        }
+        (changed, wait_ms)
+    }
 }
 
 unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
@@ -1452,6 +1476,15 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
                 ui.show_toast(tr.mob_toast_forgot);
             }
         }
+        TouchAction::Update => update::press(),
+        TouchAction::ToggleAutoUpdate => {
+            ui.auto_update = !ui.auto_update;
+            ui.anim.sw_update.set_target(ui.auto_update as u8 as f32);
+            ui.save();
+            if ui.auto_update && !update::is_allowed() {
+                os_open_settings("android.settings.MANAGE_UNKNOWN_APP_SOURCES");
+            }
+        }
         TouchAction::BeginEdit(field) => ui.begin_edit(field),
         TouchAction::EndEdit => ui.finish_edit(),
         TouchAction::SetTheme(mode) => {
@@ -1475,7 +1508,7 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
             }
         }
         TouchAction::RequestBatteryUnrestricted => {
-            os_request_unrestricted_battery();
+            os_open_settings("android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS");
         }
         TouchAction::Drag(_) => {}
     }
@@ -1515,6 +1548,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     let mut visible = false;
     let mut dirty = true;
     let mut animating = false;
+    let mut update_wait_ms = 0;
 
     loop {
         if ui.auto_start_on_launch && !ui.did_auto_start {
@@ -1540,9 +1574,9 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
         }
 
         // Hardware Vsync paced wait: wakes cleanly on Choreographer Vsync edge (8.33 ms @ 120 Hz),
-        // input events, or lifecycle pipe; drops to 500 ms / -1 (0.00% CPU) when settled!
+        // input events, or lifecycle pipe; drops to 500 ms, or to the next search for updates when hidden!
         let timeout_ms = if !visible || cur_win.is_null() {
-            -1
+            update_wait_ms
         } else if VSYNC_FIRED.load(Ordering::Acquire) {
             0
         } else if want_frame {
@@ -1570,6 +1604,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         ui.anim.last_tick = Instant::now();
                         ui.anim.page.enter(0.0);
                         start_discovery_internal();
+                        update::withdraw();
                         ui.refresh_palette();
                         dirty = true;
                     }
@@ -1846,6 +1881,10 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             dirty = true;
         }
 
+        let (update_changed, wait_ms) = ui.follow_update(visible);
+        update_wait_ms = wait_ms;
+        dirty |= update_changed;
+
         ui.sync_service(visible);
         if ident == IDENT_PIPE && !visible && !mic_service::is_on() {
             stop_discovery_internal();
@@ -1939,7 +1978,6 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         });
     }
 
-    mic_service::register((*activity).env, (*activity).clazz);
     install_main_task_queue();
     OS_DARK.store(read_os_dark(activity), Ordering::Relaxed);
 

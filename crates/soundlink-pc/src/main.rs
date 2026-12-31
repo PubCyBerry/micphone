@@ -9,6 +9,7 @@ mod link;
 mod net;
 mod net_if;
 mod shortcut;
+mod update;
 mod wasapi;
 
 use std::net::Ipv4Addr;
@@ -295,6 +296,16 @@ fn cmd_uninstall() -> i32 {
     0
 }
 
+/// Waits for the replaced version to end and shows the new number in the installed apps of Windows.
+fn finish_update() {
+    update::finish();
+    if let (Ok(exe), Some(dir)) = (std::env::current_exe(), install_dir("Soundlink")) {
+        if exe.starts_with(&dir) {
+            let _ = config::register_installed_app(&exe, &dir);
+        }
+    }
+}
+
 fn main() {
     if let Err(msg) = check_windows_10_or_newer() {
         eprintln!("{msg}");
@@ -306,6 +317,7 @@ fn main() {
     let mut cfg = AppConfig::load();
     let mut cli_mode = false;
     let mut force_tray = false;
+    let mut updated = false;
     let mut device_query: Option<String> = None;
 
     let mut i = 0;
@@ -321,6 +333,7 @@ fn main() {
             "--uninstall" => std::process::exit(cmd_uninstall()),
             "--cli" => cli_mode = true,
             "--tray" => force_tray = true,
+            update::UPDATED_ARG => updated = true,
             "--port" if i + 1 < args.len() => {
                 i += 1;
                 cfg.port = args[i].parse().unwrap_or(cfg.port).max(1);
@@ -346,6 +359,9 @@ fn main() {
         i += 1;
     }
 
+    if updated {
+        finish_update();
+    }
     if !cli_mode && gui_win32::focus_existing_instance() {
         return;
     }
@@ -477,6 +493,6 @@ fn main() {
             }
         }
     } else {
-        gui_win32::run_win32_gui(cfg, net_info, devices, force_tray);
+        gui_win32::run_win32_gui(cfg, net_info, devices, force_tray, updated);
     }
 }

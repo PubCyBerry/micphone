@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use soundlink_core::update::{Release, Version};
 use soundlink_uicheck::{record, save, Rules};
 
 use super::*;
@@ -11,9 +12,13 @@ use crate::ttf::CachedGlyph;
 
 const LONG_NAME: &str = "Studio PC with a name that never ends 작업실 컴퓨터";
 
+fn newer() -> Release {
+    Release { version: Version::parse("10.20.30").unwrap(), size: 1, sha256: [0; 32] }
+}
+
 type Scene = (&'static str, fn(&mut AppUiModel));
 
-const SCENES: [Scene; 16] = [
+const SCENES: [Scene; 17] = [
     ("connect-empty", |ui| {
         ui.saved_pcs.clear();
         ui.phone_ips.clear();
@@ -44,11 +49,16 @@ const SCENES: [Scene; 16] = [
     ("settings", |ui| ui.tab = MobileTab::Settings),
     ("settings-help", |ui| {
         ui.tab = MobileTab::Settings;
-        ui.show_help(&[HelpCard::General, HelpCard::Security]);
+        ui.show_help(&[HelpCard::General, HelpCard::Security, HelpCard::Update]);
+    }),
+    ("settings-update", |ui| {
+        ui.tab = MobileTab::Settings;
+        ui.update = Status::Available(newer());
     }),
     ("settings-name", |ui| {
         ui.tab = MobileTab::Settings;
         ui.pin_input = "99999999".into();
+        ui.update = Status::Downloading(newer(), 45);
         ui.type_into(Field::Name, LONG_NAME);
     }),
     ("toast-pin", |ui| ui.show_toast(ui.tr().mob_toast_pin_off)),

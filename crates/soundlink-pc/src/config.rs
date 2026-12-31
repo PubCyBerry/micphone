@@ -39,6 +39,10 @@ pub struct AppConfig {
     pub start_minimized: bool,
     pub minimize_to_tray_on_close: bool,
     pub auto_reconnect: bool,
+    /// Installs new versions while the app is not in use.
+    pub auto_update: bool,
+    /// Latest version the user has been told about.
+    pub told_version: String,
     /// Mutes from any window. `None` turns it off.
     pub mute_shortcut: Option<Shortcut>,
     pub last_phone_ip: String,
@@ -65,6 +69,8 @@ impl Default for AppConfig {
             start_minimized: false,
             minimize_to_tray_on_close: true,
             auto_reconnect: true,
+            auto_update: false,
+            told_version: String::new(),
             mute_shortcut: Some(Shortcut::DEFAULT),
             last_phone_ip: String::new(),
             saved_peers: Vec::new(),
@@ -180,6 +186,8 @@ impl AppConfig {
                     "start_minimized" => cfg.start_minimized = v.trim() == "1",
                     "minimize_to_tray_on_close" => cfg.minimize_to_tray_on_close = v.trim() == "1",
                     "auto_reconnect" => cfg.auto_reconnect = v.trim() == "1",
+                    "auto_update" => cfg.auto_update = v.trim() == "1",
+                    "told_version" => cfg.told_version = v.trim().to_string(),
                     "mute_shortcut" => cfg.mute_shortcut = Shortcut::parse(v),
                     "last_phone_ip" => cfg.last_phone_ip = v.trim().to_string(),
                     "saved_peers" => {
@@ -217,6 +225,8 @@ impl AppConfig {
              start_minimized={}\n\
              minimize_to_tray_on_close={}\n\
              auto_reconnect={}\n\
+             auto_update={}\n\
+             told_version={}\n\
              mute_shortcut={}\n\
              last_phone_ip={}\n\
              saved_peers={}\n",
@@ -236,6 +246,8 @@ impl AppConfig {
             if self.start_minimized { 1 } else { 0 },
             if self.minimize_to_tray_on_close { 1 } else { 0 },
             if self.auto_reconnect { 1 } else { 0 },
+            self.auto_update as u8,
+            self.told_version,
             self.mute_shortcut.map_or("off".into(), |s| s.to_string()),
             self.last_phone_ip,
             peers.join(",")

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use soundlink_core::update::Release;
 use soundlink_uicheck::{record, save, Rules};
 
 use super::*;
@@ -12,10 +13,14 @@ use crate::net_if::LocalInterface;
 
 const LONG_NAME: &str = "Living room phone with a name that never ends 거실 핸드폰";
 
+fn newer() -> Release {
+    Release { version: Version::parse("10.20.30").unwrap(), size: 1, sha256: [0; 32] }
+}
+
 /// Puts the window into one situation.
 type Scene = (&'static str, fn(&mut UiState));
 
-const SCENES: [Scene; 17] = [
+const SCENES: [Scene; 18] = [
     ("player-empty", |ui| {
         ui.devices.clear();
         ui.phones_cache.clear();
@@ -52,15 +57,21 @@ const SCENES: [Scene; 17] = [
         ui.name_input = LONG_NAME.into();
         ui.cfg.mute_shortcut = Shortcut::parse("Ctrl+Alt+Shift+Win+ScrLk");
         ui.shortcut_taken = true;
+        ui.update = Status::Downloading(newer(), 45);
+    }),
+    ("settings-latest", |ui| {
+        ui.tab = Tab::Settings;
+        ui.update = Status::Latest;
     }),
     ("settings-keys", |ui| {
         ui.tab = Tab::Settings;
         ui.focus = TextField::Shortcut;
         ui.held_mods = 3;
+        ui.update = Status::Available(newer());
     }),
     ("settings-help", |ui| {
         ui.tab = Tab::Settings;
-        ui.show_help(&[HelpCard::General]);
+        ui.show_help(&[HelpCard::General, HelpCard::Update]);
     }),
     ("network", |ui| ui.tab = Tab::Network),
     ("network-values", |ui| {
@@ -80,6 +91,7 @@ const SCENES: [Scene; 17] = [
     }),
     ("toast-long", |ui| {
         ui.tab = Tab::Settings;
+        ui.update = Status::Failed(None);
         ui.show_toast(ui.tr().toast_no_sound_settings);
     }),
     ("toast-invite", |ui| ui.show_toast(format!("{} (100.100.100.100)", ui.tr().toast_invited))),

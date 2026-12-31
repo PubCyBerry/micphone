@@ -3,4 +3,4 @@ name = "soundlink-dex"
 version = "0.0.0"
 edition.workspace = true
 publish = false
-description = "Assembles the classes.dex of the Android app: one service class whose methods are all native"
+description = "Assembles the classes.dex of the Android app: a service and a receiver whose methods are all native"

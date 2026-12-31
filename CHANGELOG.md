@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.8.0](https://github.com/PubCyBerry/soundlink/compare/v0.7.0...v0.8.0) (2026-12-31)
+
+
+### Features
+
+* **core:** describe every option in one or two sentences ([c90028a](https://github.com/PubCyBerry/soundlink/commit/c90028ac05edde1488a4478d4b6a309d05711c35))
+* **mobile:** explain the options of a card with its help button ([7b47687](https://github.com/PubCyBerry/soundlink/commit/7b47687bcdf6c7340a5f018c1638cf39be6ecfaf))
+* **mobile:** keep the microphone running in the background ([3a8c25d](https://github.com/PubCyBerry/soundlink/commit/3a8c25de0561fa07d323709f4f922a894b81b0a8))
+* **mobile:** keep the microphone running in the background ([cf5163a](https://github.com/PubCyBerry/soundlink/commit/cf5163ab51c22164dad10c48f11f457a052ad873))
+* **pc:** explain the options of a card with its help button ([f24a0b1](https://github.com/PubCyBerry/soundlink/commit/f24a0b18b505861b3f8570186d6c91dc7ee45746))
+* **pc:** list Soundlink in the installed apps of Windows ([8730788](https://github.com/PubCyBerry/soundlink/commit/8730788364a77f2f7619e72645a87615029d68cf))
+* **pc:** merge the title bar into the app header ([dc2586d](https://github.com/PubCyBerry/soundlink/commit/dc2586dd9a45dbe48188b23f34d4aa61a683f7c8))
+* **pc:** merge the title bar into the app header ([ac6577f](https://github.com/PubCyBerry/soundlink/commit/ac6577f3a60c240497c15e5fdc9d57c139c77335))
+* **ui:** explain the options of a card and line up the list buttons ([997e10f](https://github.com/PubCyBerry/soundlink/commit/997e10ff8e3588306787a238f9eaa7c359d4e06d))
+
+
+### Bug Fixes
+
+* **mobile:** keep the microphone muted across a stream restart ([b4b3df2](https://github.com/PubCyBerry/soundlink/commit/b4b3df2c9ddc8426d17cf72e0146eaf8279daf40))
+* **pc:** open the Windows sound settings from the output and loopback cards ([5d55d1d](https://github.com/PubCyBerry/soundlink/commit/5d55d1d3e4d92261b1b4ae81214ad3fcc85a335d))
+* **ui:** line up the list buttons and the tab bar ([0ed9bb6](https://github.com/PubCyBerry/soundlink/commit/0ed9bb63f5c21281feece1eacfb15999c8c5756c))
+
 ## [0.7.0](https://github.com/PubCyBerry/soundlink/compare/v0.6.0...v0.7.0) (2026-12-31)
 
 

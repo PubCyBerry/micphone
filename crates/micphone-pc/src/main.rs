@@ -368,7 +368,7 @@ fn main() {
     if cli_mode {
         let sel = &devices[selected_idx];
         println!("============================================================");
-        println!("  MicPhone PC Receiver (CLI) — Rust + AVX2/SSE2 + WASAPI");
+        println!("  MicPhone PC Receiver (CLI) - Rust + AVX2/SSE2 + WASAPI");
         println!("============================================================");
         for iface in &net_info.interfaces {
             println!("  Listen Address ({:<5}): {}:{}", iface.kind, iface.ip, cfg.port);

@@ -67,7 +67,7 @@ pub mod palette {
     pub const BORDER_HOVER: Rgb = Rgb::new(56, 65, 86);    // #384156
     pub const DIVIDER: Rgb = Rgb::new(32, 37, 49);         // #202531
 
-    // Signature primary accent (Electric Indigo — reserved strictly for primary CTAs & active state)
+    // Signature primary accent (Electric Indigo: reserved strictly for primary CTAs & active state)
     pub const ACCENT: Rgb = Rgb::new(76, 110, 245);        // #4C6EF5
     pub const ACCENT_HOVER: Rgb = Rgb::new(92, 124, 250);  // #5C7CFA
     pub const ACCENT_PRESSED: Rgb = Rgb::new(63, 94, 224); // #3F5EE0

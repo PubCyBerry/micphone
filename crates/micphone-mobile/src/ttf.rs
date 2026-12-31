@@ -1,7 +1,7 @@
 //! Zero-dependency TrueType (`.ttf`) quadratic Bézier outline rasterizer & glyph cache.
 //!
 //! Reads Android 13+'s built-in `/system/fonts/RobotoStatic-Regular.ttf` (or `Roboto-Regular.ttf`)
-//! directly in pure Rust — zero external crates, zero bundled font blobs, crisp anti-aliased
+//! directly in pure Rust - zero external crates, zero bundled font blobs, crisp anti-aliased
 //! proportional typography at any DPI/size.
 
 use std::collections::HashMap;

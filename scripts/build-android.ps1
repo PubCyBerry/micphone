@@ -6,7 +6,7 @@ if (Test-Path "$env:USERPROFILE\.cargo\bin") {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }
 
-# Locate JAVA_HOME (used strictly for jar/keytool/apksigner APK packaging & v2/v3 signing — zero javac/d8/DEX!)
+# Locate JAVA_HOME (used strictly for jar/keytool/apksigner APK packaging & v2/v3 signing, zero javac/d8/DEX!)
 if (-not $env:JAVA_HOME -or -not (Test-Path "$env:JAVA_HOME\bin\jar.exe")) {
     $miseExe = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\jdx.mise_Microsoft.Winget.Source_8wekyb3d8bbwe\mise\bin\mise.exe"
     if (Test-Path $miseExe) {

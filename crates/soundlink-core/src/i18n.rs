@@ -175,6 +175,36 @@ pub struct Strings {
     pub mob_toast_pin_saved: &'static str,
     pub mob_toast_pin_off: &'static str,
     pub mob_toast_addr_saved: &'static str,
+
+    // What the options do: one or two sentences, one per line
+    pub pc_sound_settings: &'static str,
+    pub about_virtual_mic: &'static str,
+    pub about_speakers: &'static str,
+    pub about_buffer: &'static str,
+    pub about_denoise: &'static str,
+    pub about_keyboard: &'static str,
+    pub about_gate: &'static str,
+    pub about_peak: &'static str,
+    pub about_low_latency: &'static str,
+    pub about_test: &'static str,
+    pub about_sound_settings: &'static str,
+    pub about_name: &'static str,
+    pub about_startup: &'static str,
+    pub about_start_min: &'static str,
+    pub about_tray_close: &'static str,
+    pub about_reconnect: &'static str,
+    pub about_port: &'static str,
+    pub about_pin: &'static str,
+    pub about_rate: &'static str,
+    pub about_pcm: &'static str,
+    pub about_frame: &'static str,
+    pub about_voice_dsp: &'static str,
+    pub about_silence: &'static str,
+    pub about_gain: &'static str,
+    pub about_auto_start: &'static str,
+    pub about_allow_pc: &'static str,
+    pub about_screen_off: &'static str,
+    pub about_battery: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -297,6 +327,35 @@ pub const EN: Strings = Strings {
     mob_toast_pin_saved: "Security PIN saved",
     mob_toast_pin_off: "Security PIN turned off",
     mob_toast_addr_saved: "Saved computer address",
+
+    pc_sound_settings: "Sound Settings",
+    about_virtual_mic: "Apps like Discord can use it as a mic.",
+    about_speakers: "Plays the sound on this PC right away.",
+    about_buffer: "How long sound is held before it plays.\nLess cuts the delay, more cuts dropouts.",
+    about_denoise: "Reduces steady noise such as fans.\nStrong can change your voice a little.",
+    about_keyboard: "Reduces short, sharp sounds like typing.",
+    about_gate: "Silences anything below this level.\nToo high also cuts quiet speech.",
+    about_peak: "Keeps sudden loud sounds from distorting.",
+    about_low_latency: "Processes audio in shorter steps.\nTurn it off if the sound breaks up.",
+    about_test: "Checks the virtual mic with a tone.",
+    about_sound_settings: "Opens the recording tab of Windows.",
+    about_name: "Shown on the devices you connect to.",
+    about_startup: "Starts when you sign in to Windows.",
+    about_start_min: "Starts in the tray without a window.",
+    about_tray_close: "Keeps running in the tray when closed.",
+    about_reconnect: "Asks the last device to connect at start.",
+    about_port: "Number the sound arrives on.\nChange it only if it is already in use.",
+    about_pin: "Enter the same number on both devices.\nOther devices cannot connect.",
+    about_rate: "Higher sounds clearer.\nLower uses less data.",
+    about_pcm: "Best quality, without compression.\nOff uses a quarter of the data.",
+    about_frame: "Length of sound sent at a time.\nShort cuts the delay, long saves battery.",
+    about_voice_dsp: "Uses the call processing of the phone.\nReduces echo and noise.",
+    about_silence: "Stops sending while you are silent.\nHas no effect with a 5 ms frame buffer.",
+    about_gain: "Loudness of the microphone.\n100% is the original level.",
+    about_auto_start: "Starts the microphone when the app opens.\nNeeds a chosen computer.",
+    about_allow_pc: "Connect on the PC starts the microphone.",
+    about_screen_off: "Keeps sending while the screen is off.",
+    about_battery: "Keeps Android from pausing the app.",
 };
 
 pub const KO: Strings = Strings {
@@ -419,6 +478,35 @@ pub const KO: Strings = Strings {
     mob_toast_pin_saved: "보안 PIN을 저장했습니다",
     mob_toast_pin_off: "보안 PIN을 해제했습니다",
     mob_toast_addr_saved: "컴퓨터 주소를 저장했습니다",
+
+    pc_sound_settings: "소리 설정",
+    about_virtual_mic: "Discord 같은 앱의 마이크로 쓸 수 있습니다.",
+    about_speakers: "이 PC에서 소리를 바로 듣습니다.",
+    about_buffer: "소리를 모아 두었다가 재생하는 시간입니다.\n줄이면 지연이 짧고, 늘리면 덜 끊깁니다.",
+    about_denoise: "선풍기처럼 계속 나는 소리를 줄입니다.\n강함은 목소리가 조금 달라질 수 있습니다.",
+    about_keyboard: "타자 소리처럼 짧고 날카로운 소리를 줄입니다.",
+    about_gate: "이 크기보다 작은 소리는 내보내지 않습니다.\n너무 높이면 작은 말소리도 끊깁니다.",
+    about_peak: "갑자기 큰 소리가 나도 찢어지지 않게 합니다.",
+    about_low_latency: "오디오를 더 짧은 간격으로 처리합니다.\n소리가 끊기면 끄세요.",
+    about_test: "신호음으로 가상 마이크를 확인합니다.",
+    about_sound_settings: "Windows 소리 설정의 녹음 탭을 엽니다.",
+    about_name: "연결한 기기에 표시되는 이름입니다.",
+    about_startup: "Windows에 로그인하면 자동으로 실행합니다.",
+    about_start_min: "창을 열지 않고 트레이에서 시작합니다.",
+    about_tray_close: "창을 닫아도 트레이에서 계속 실행합니다.",
+    about_reconnect: "시작할 때 마지막 기기에 연결을 요청합니다.",
+    about_port: "소리를 받는 번호입니다.\n다른 프로그램과 겹칠 때만 바꾸세요.",
+    about_pin: "두 기기에 같은 숫자를 넣습니다.\n숫자가 다르면 연결되지 않습니다.",
+    about_rate: "높을수록 소리가 선명합니다.\n낮을수록 데이터를 적게 씁니다.",
+    about_pcm: "압축하지 않아 음질이 가장 좋습니다.\n끄면 데이터를 4분의 1만 씁니다.",
+    about_frame: "한 번에 보내는 소리의 길이입니다.\n짧으면 지연이 줄고, 길면 배터리를 아낍니다.",
+    about_voice_dsp: "핸드폰에 내장된 통화용 처리를 씁니다.\n울림과 잡음을 줄여 줍니다.",
+    about_silence: "말하지 않을 때는 전송을 멈춥니다.\n프레임 버퍼가 5 ms이면 작동하지 않습니다.",
+    about_gain: "마이크 소리의 크기입니다.\n100%가 원래 크기입니다.",
+    about_auto_start: "앱을 열면 마이크를 바로 시작합니다.\n선택해 둔 컴퓨터가 있어야 합니다.",
+    about_allow_pc: "PC에서 연결을 누르면 마이크를 시작합니다.",
+    about_screen_off: "화면이 꺼져도 소리를 계속 보냅니다.",
+    about_battery: "Android가 앱을 멈추지 않게 합니다.",
 };
 
 #[inline]
@@ -426,5 +514,51 @@ pub fn strings(lang: Lang) -> &'static Strings {
     match lang {
         Lang::Ko => &KO,
         Lang::En => &EN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptions_fit_one_line_per_sentence() {
+        let all = |s: &Strings| [
+            s.about_virtual_mic,
+            s.about_speakers,
+            s.about_buffer,
+            s.about_denoise,
+            s.about_keyboard,
+            s.about_gate,
+            s.about_peak,
+            s.about_low_latency,
+            s.about_test,
+            s.about_sound_settings,
+            s.about_name,
+            s.about_startup,
+            s.about_start_min,
+            s.about_tray_close,
+            s.about_reconnect,
+            s.about_port,
+            s.about_pin,
+            s.about_rate,
+            s.about_pcm,
+            s.about_frame,
+            s.about_voice_dsp,
+            s.about_silence,
+            s.about_gain,
+            s.about_auto_start,
+            s.about_allow_pc,
+            s.about_screen_off,
+            s.about_battery,
+        ];
+        // The narrowest column is 266 dp wide with 12 dp text. Hangul is twice as wide as Latin.
+        let width = |line: &str| line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+        for about in [&EN, &KO].into_iter().flat_map(all) {
+            assert!(about.lines().count() <= 2, "{about}");
+            for line in about.lines() {
+                assert!(width(line) <= 44 && line.ends_with('.') && !line.contains(". "), "{line}");
+            }
+        }
     }
 }

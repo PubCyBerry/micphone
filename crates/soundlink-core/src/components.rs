@@ -1,6 +1,7 @@
 //! Components drawn the same way by both apps: colors by role and state, switches, sliders, level meters.
 
 use crate::design::{Rgb, ThemeColors};
+use crate::icons::Icon;
 use crate::motion::LevelMeter;
 
 /// Device pixel rectangle, right and bottom exclusive.
@@ -36,6 +37,14 @@ impl Rect {
     pub const fn inset(self, by: i32) -> Self {
         Self::new(self.x0 + by, self.y0 + by, self.x1 - by, self.y1 - by)
     }
+}
+
+/// An option as its row presents it. `about` has one sentence per line and is empty when the label says it all.
+#[derive(Clone, Copy, Debug)]
+pub struct Topic {
+    pub icon: Icon,
+    pub label: &'static str,
+    pub about: &'static str,
 }
 
 /// Primitives a platform provides.

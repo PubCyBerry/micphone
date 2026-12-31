@@ -37,6 +37,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
    - In Discord, Zoom, OBS, or Windows Sound settings, select your paired virtual microphone (e.g., `Steam Streaming Microphone` or [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)).
 2. **Install on Android**
    - Download and install `soundlink-mobile.apk` from [GitHub Releases](https://github.com/PubCyBerry/soundlink/releases/latest).
+   - Versions up to 0.6.0 used another app ID. Uninstall the old app after installing this one, because its settings are not carried over.
 3. **Connect (Single or Multi-Device)**
    - Open Soundlink on both devices. On the same Wi-Fi or USB connection, devices appear automatically: tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
    - Over VPN (such as Tailscale) or another subnet, enter the IP shown on screen once; Soundlink remembers it for quick reconnection.

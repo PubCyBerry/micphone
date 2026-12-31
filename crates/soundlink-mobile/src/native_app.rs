@@ -828,7 +828,7 @@ unsafe fn os_is_battery_unrestricted() -> bool {
             let svc_arg = [jvalue { l: power_s }];
             let pm_obj = jni_call_obj(env, act, get_svc, svc_arg.as_ptr());
             if !pm_obj.is_null() {
-                let pkg_s = jni_new_str(env, b"com.micphone.app\0");
+                let pkg_s = jni_new_str(env, b"com.soundlink.app\0");
                 let pkg_arg = [jvalue { l: pkg_s }];
                 let fns = *env;
                 let call_bool: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) -> u8 = core::mem::transmute(*fns.add(39));
@@ -857,7 +857,7 @@ unsafe fn os_request_unrestricted_battery() {
         let start_m = jni_get_method(env, act_cls, b"startActivity\0", b"(Landroid/content/Intent;)V\0");
         if !parse_m.is_null() && !ctor.is_null() && !start_m.is_null() {
             let action_s = jni_new_str(env, b"android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\0");
-            let uri_s = jni_new_str(env, b"package:com.micphone.app\0");
+            let uri_s = jni_new_str(env, b"package:com.soundlink.app\0");
             let u_arg = [jvalue { l: uri_s }];
             let uri_obj = jni_call_static_obj(env, uri_cls, parse_m, u_arg.as_ptr());
             if !uri_obj.is_null() {
@@ -1625,11 +1625,6 @@ impl AppUiModel {
 
     fn load(data_dir: PathBuf) -> Self {
         let config_file = data_dir.join("soundlink_cfg.txt");
-        // Settings written by v0.6.0 and earlier.
-        let legacy = data_dir.join("micphone_cfg.txt");
-        if !config_file.exists() && legacy.exists() {
-            let _ = std::fs::copy(&legacy, &config_file);
-        }
         let os_lang = detect_android_locale();
         let mut lang_pref = LangPref::Auto;
         let mut theme = ThemeMode::Auto;
@@ -3142,7 +3137,7 @@ unsafe extern "C" fn cb_on_input_created(_act: *mut ANativeActivity, queue: *mut
 
 unsafe fn cstr_to_path(ptr: *const u8) -> PathBuf {
     if ptr.is_null() {
-        return PathBuf::from("/data/user/0/com.micphone.app/files");
+        return PathBuf::from("/data/user/0/com.soundlink.app/files");
     }
     let mut len = 0usize;
     while *ptr.add(len) != 0 {

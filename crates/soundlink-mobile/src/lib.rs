@@ -790,7 +790,7 @@ pub fn start_engine_multi(
         };
 
         // Android 13+ (API 33+) native stream attributes
-        aaudio::AAudioStreamBuilder_setPackageName(builder, b"com.micphone.app\0".as_ptr());
+        aaudio::AAudioStreamBuilder_setPackageName(builder, b"com.soundlink.app\0".as_ptr());
         aaudio::AAudioStreamBuilder_setUsage(builder, aaudio::AAUDIO_USAGE_VOICE_COMMUNICATION);
         aaudio::AAudioStreamBuilder_setContentType(builder, aaudio::AAUDIO_CONTENT_TYPE_SPEECH);
         aaudio::AAudioStreamBuilder_setSpatializationBehavior(

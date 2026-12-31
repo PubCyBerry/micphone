@@ -4,6 +4,7 @@ members = [
     "crates/soundlink-core",
     "crates/soundlink-pc",
     "crates/soundlink-mobile",
+    "crates/soundlink-dex",
 ]
 
 [workspace.package]

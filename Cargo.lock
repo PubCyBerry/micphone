@@ -7,6 +7,10 @@ name = "soundlink-core"
 version = "0.7.0"
 
 [[package]]
+name = "soundlink-dex"
+version = "0.0.0"
+
+[[package]]
 name = "soundlink-mobile"
 version = "0.7.0"
 dependencies = [

@@ -1,0 +1,12 @@
+[package]
+name = "micphone-pc"
+version = "0.2.0"
+edition = "2021"
+description = "Zero-dependency native Windows wireless microphone receiver (WASAPI + Win32 GUI/Tray + x86_64 SSE2 Assembly)"
+
+[[bin]]
+name = "micphone-pc"
+path = "src/main.rs"
+
+[dependencies]
+micphone-core = { path = "../micphone-core" }

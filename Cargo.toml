@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/micphone-core",
+    "crates/micphone-pc",
+    "crates/micphone-mobile",
+]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false

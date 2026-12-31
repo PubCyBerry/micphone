@@ -810,9 +810,11 @@ fn sdf_mob_icon(icon: MobIcon, x: f32, y: f32) -> f32 {
             ring.min(tri)
         }
         MobIcon::RemotePc => {
-            let a1 = sdf_arc(x, y, 12.0, 12.0, 6.2, -140.0, 20.0, 1.0);
-            let a2 = sdf_arc(x, y, 12.0, 12.0, 6.2, 40.0, 200.0, 1.0);
-            a1.min(a2)
+            let a1 = sdf_arc(x, y, 12.0, 12.0, 6.2, -155.0, -25.0, 1.0);
+            let h1 = sdf_seg(x, y, 17.6, 9.4, 17.8, 5.8).min(sdf_seg(x, y, 17.6, 9.4, 14.0, 9.4)) - 0.95;
+            let a2 = sdf_arc(x, y, 12.0, 12.0, 6.2, 25.0, 155.0, 1.0);
+            let h2 = sdf_seg(x, y, 6.4, 14.6, 6.2, 18.2).min(sdf_seg(x, y, 6.4, 14.6, 10.0, 14.6)) - 0.95;
+            a1.min(h1).min(a2).min(h2)
         }
         MobIcon::ScreenLock => {
             let mut d = sdf_seg(x, y, 12.0, 4.5, 18.2, 7.2) - 0.95;
@@ -824,11 +826,9 @@ fn sdf_mob_icon(icon: MobIcon, x: f32, y: f32) -> f32 {
             d
         }
         MobIcon::ThemePalette => {
-            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;
-            let d1 = ((x - 9.5).powi(2) + (y - 10.2).powi(2)).sqrt() - 1.4;
-            let d2 = ((x - 14.5).powi(2) + (y - 10.2).powi(2)).sqrt() - 1.4;
-            let d3 = ((x - 12.0).powi(2) + (y - 14.6).powi(2)).sqrt() - 1.4;
-            ring.min(d1).min(d2).min(d3)
+            let c1 = ((x - 9.4).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8;
+            let c2 = (((x - 14.6).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8).abs() - 1.05;
+            c1.min(c2)
         }
         MobIcon::Globe => {
             let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;

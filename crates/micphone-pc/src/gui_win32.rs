@@ -698,6 +698,7 @@ impl<'a> DibCanvas<'a> {
             self.circle_alpha(fill_x as f32, cy as f32, 7.5 + halo_t * 6.5, accent, 0.22 * halo_t * opacity);
         }
         self.circle_alpha(fill_x as f32, cy as f32, 7.2 + halo_t * 1.1, th.knob, opacity);
+        self.circle_ring(fill_x as f32, cy as f32, 7.2 + halo_t * 1.1, 1.3, th.border_hover, opacity);
         self.circle_alpha(fill_x as f32, cy as f32, 3.6, accent, opacity);
     }
 
@@ -948,16 +949,17 @@ fn sdf_pc_icon(icon: PcIcon, x: f32, y: f32) -> f32 {
             ring.min(tri)
         }
         PcIcon::Reconnect => {
-            let a1 = pc_sdf_arc(x, y, 12.0, 12.0, 6.0, -140.0, 20.0, 1.0);
-            let a2 = pc_sdf_arc(x, y, 12.0, 12.0, 6.0, 40.0, 200.0, 1.0);
-            a1.min(a2)
+            let a1 = pc_sdf_arc(x, y, 12.0, 12.0, 6.2, -155.0, -25.0, 1.0);
+            let h1 = pc_sdf_seg(x, y, 17.6, 9.4, 17.8, 5.8).min(pc_sdf_seg(x, y, 17.6, 9.4, 14.0, 9.4)) - 0.95;
+            let a2 = pc_sdf_arc(x, y, 12.0, 12.0, 6.2, 25.0, 155.0, 1.0);
+            let h2 = pc_sdf_seg(x, y, 6.4, 14.6, 6.2, 18.2).min(pc_sdf_seg(x, y, 6.4, 14.6, 10.0, 14.6)) - 0.95;
+            a1.min(h1).min(a2).min(h2)
         }
         PcIcon::ThemePalette => {
-            let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;
-            let d1 = ((x - 9.5).powi(2) + (y - 10.2).powi(2)).sqrt() - 1.4;
-            let d2 = ((x - 14.5).powi(2) + (y - 10.2).powi(2)).sqrt() - 1.4;
-            let d3 = ((x - 12.0).powi(2) + (y - 14.6).powi(2)).sqrt() - 1.4;
-            ring.min(d1).min(d2).min(d3)
+            // Sleek overlapping dual-circle color swatch icon (filled + outlined)
+            let c1 = ((x - 9.4).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8;
+            let c2 = (((x - 14.6).powi(2) + (y - 12.0).powi(2)).sqrt() - 4.8).abs() - 1.05;
+            c1.min(c2)
         }
         PcIcon::Globe => {
             let ring = (((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt() - 7.2).abs() - 0.95;

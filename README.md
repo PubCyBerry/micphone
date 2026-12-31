@@ -19,7 +19,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 
 ## Highlights
 
-- **Smart Noise & Keyboard Suppression**: Built-in real-time spectral ambient noise removal (`Off` / `Balanced` / `Strong`) and dedicated mechanical keyboard typing & mouse click suppression, plus an adjustable noise gate and peak protection.
+- **Smart Noise & Keyboard Suppression**: Built-in real-time spectral ambient noise removal (`Off` / `Normal` / `Strong`) and dedicated mechanical keyboard typing & mouse click suppression, plus an adjustable noise gate and peak protection.
 - **Audio Quality, Uncompressed & Low-Latency Control**: Independently pick your sample rate (`16 kHz` / `24 kHz` / `48 kHz`), switch live between **Uncompressed lossless PCM** and bandwidth-saving compressed audio, and tune frame & jitter buffers (`5 ms` / `10 ms` / `20 ms` on Android, `5-150 ms` on Windows).
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
@@ -64,9 +64,10 @@ Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2
 - **Windows (`crates/soundlink-pc`)**: Persistent DIB backbuffer + corner-only SDF renderer with adaptive 1 ms active timer, Per-Monitor DPI V2, lock-free 4-channel real-time WASAPI `IAudioClient3` mixer + MMCSS `"Pro Audio"`, `GetAdaptersAddresses` IPv4 enumeration, `HKCU\...\Run` startup integration, and pure-Rust COFF `.rsrc` icon embedding.
 - **Android (`crates/soundlink-mobile`)**: `ANativeActivity`, microphone foreground service with native methods only, `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
 - **Android service class (`crates/soundlink-dex`)**: Android starts a service by its class name, so the APK needs one class. This build tool writes it as a `classes.dex` of less than 1 KB. The class has no logic, and all its methods are implemented in `soundlink-mobile`.
+- **Layout checks (`crates/soundlink-uicheck`)**: The tests draw every screen of both apps in Korean and English at several scales. They fail when text is cut off, items overlap or touch, or edges miss each other by a few pixels. Set `SOUNDLINK_SHOTS` to a folder to keep the pictures.
 
 ```powershell
-# Run workspace tests (SIMD bit-exactness, spectral denoiser, keyboard suppressor, ADPCM, multi-PC simulcast)
+# Run workspace tests (SIMD bit-exactness, spectral denoiser, keyboard suppressor, ADPCM, multi-PC simulcast, screen layout)
 cargo test --workspace
 
 # Build Windows native binary (dist/soundlink-pc.exe)

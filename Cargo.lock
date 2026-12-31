@@ -15,11 +15,20 @@ name = "soundlink-mobile"
 version = "0.8.0"
 dependencies = [
  "soundlink-core",
+ "soundlink-uicheck",
 ]
 
 [[package]]
 name = "soundlink-pc"
 version = "0.8.0"
+dependencies = [
+ "soundlink-core",
+ "soundlink-uicheck",
+]
+
+[[package]]
+name = "soundlink-uicheck"
+version = "0.0.0"
 dependencies = [
  "soundlink-core",
 ]

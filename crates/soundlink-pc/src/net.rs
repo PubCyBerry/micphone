@@ -730,11 +730,25 @@ pub fn run_udp_receiver() -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// Held by tests that use `STATE` or `SOURCES`.
+    pub static GLOBAL_STATE: Mutex<()> = Mutex::new(());
+
+    /// Makes slot `idx` look like a connected phone.
+    pub fn stage_source(idx: usize, ip: Ipv4Addr, name: &str, muted: bool) {
+        let slot = &SOURCES[idx];
+        slot.ip.store(u32::from(ip), Ordering::Relaxed);
+        slot.last_seen_ms.store(monotonic_ms().max(1), Ordering::Relaxed);
+        slot.rtt_us.store(12_300, Ordering::Relaxed);
+        slot.muted.store(muted, Ordering::Relaxed);
+        source_names().lock().unwrap_or_else(|e| e.into_inner())[idx] = name.into();
+    }
 
     #[test]
     fn renamed_phone_updates_the_live_source_without_a_new_hello() {
+        let _state = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let ip = Ipv4Addr::new(10, 1, 2, 3);
         note_phone_ready(ip, "Galaxy S25".as_bytes());
         let slot = acquire_slot_for(ip, monotonic_ms().max(1));

@@ -1,0 +1,176 @@
+//! Draws every screen of the window in every language and at every scale, and checks the layout.
+
+use std::time::Duration;
+
+use soundlink_uicheck::{record, save, Rules};
+
+use super::*;
+use crate::config::SavedPeer;
+use crate::net::tests::{stage_source, GLOBAL_STATE};
+use crate::net::SOURCES;
+use crate::net_if::LocalInterface;
+
+const LONG_NAME: &str = "Living room phone with a name that never ends 거실 핸드폰";
+
+/// Puts the window into one situation.
+type Scene = (&'static str, fn(&mut UiState));
+
+const SCENES: [Scene; 12] = [
+    ("player-empty", |ui| {
+        ui.devices.clear();
+        ui.phones_cache.clear();
+    }),
+    ("player-live", |_| {
+        stage_source(0, Ipv4Addr::new(192, 168, 0, 24), "Pixel 10", false);
+        stage_source(1, Ipv4Addr::new(100, 100, 100, 100), LONG_NAME, true);
+    }),
+    ("player-muted", |ui| {
+        STATE.selected_device_idx.store(1, Ordering::Relaxed);
+        STATE.master_muted.store(true, Ordering::Relaxed);
+        STATE.gain_pct.store(300, Ordering::Relaxed);
+        set_target_buffer_ms(150);
+        stage_source(0, Ipv4Addr::new(192, 168, 100, 100), "Pixel 10", false);
+        SOURCES[0].ring.packets_lost.store(99_999, Ordering::Relaxed);
+        ui.focus = TextField::ConnectIp;
+        ui.ip_input = "192.168.100.100".into();
+    }),
+    ("player-help", |ui| ui.show_help(&[HelpCard::Output])),
+    ("audio", |ui| ui.tab = Tab::Audio),
+    ("audio-values", |ui| {
+        ui.tab = Tab::Audio;
+        STATE.noise_gate_permille.store(150, Ordering::Relaxed);
+        ui.anim.gate_anim = Spring::control(1.0);
+        ui.probe_status = ui.tr().pc_test_need_vmic.into();
+    }),
+    ("audio-help", |ui| {
+        ui.tab = Tab::Audio;
+        ui.show_help(&[HelpCard::Buffer, HelpCard::Processing, HelpCard::Test]);
+    }),
+    ("settings", |ui| ui.tab = Tab::Settings),
+    ("settings-values", |ui| {
+        ui.tab = Tab::Settings;
+        ui.name_input = LONG_NAME.into();
+        ui.port_input = "65535".into();
+        ui.pin_input = "99999999".into();
+    }),
+    ("settings-help", |ui| {
+        ui.tab = Tab::Settings;
+        ui.show_help(&[HelpCard::General, HelpCard::Network]);
+    }),
+    ("toast-long", |ui| {
+        ui.tab = Tab::Settings;
+        ui.show_toast(ui.tr().toast_no_sound_settings);
+    }),
+    ("toast-invite", |ui| ui.show_toast(format!("{} (100.100.100.100)", ui.tr().toast_invited))),
+];
+
+impl UiState {
+    fn settle(&mut self, frames: usize) {
+        for _ in 0..frames {
+            self.anim.last_tick = Instant::now() - Duration::from_millis(35);
+            self.step_animations();
+        }
+    }
+
+    fn show_help(&mut self, cards: &[HelpCard]) {
+        for card in cards {
+            self.anim.help[*card as usize] = Spring::control(1.0);
+        }
+    }
+
+    fn fixture(lang: LangPref, theme: ThemeMode) -> Self {
+        let peer = |n, name: &str| SavedPeer { ip: Ipv4Addr::new(192, 168, 0, n), name: name.into() };
+        let cfg = AppConfig { lang, theme, ..AppConfig::default() };
+        let adapter = |name: &str, ip, kind| LocalInterface { adapter_name: name.into(), ip, broadcast: Ipv4Addr::BROADCAST, kind };
+        let net_info = HostNetworkInfo {
+            hostname: "STUDIO-PC".into(),
+            interfaces: vec![
+                adapter("Ethernet", Ipv4Addr::new(192, 168, 100, 100), "LAN"),
+                adapter("Wi-Fi 2", Ipv4Addr::new(100, 100, 100, 100), "VPN"),
+            ],
+        };
+        let device = |name: &str, mic: Option<&str>| WasapiEndpoint {
+            id: name.into(),
+            name: name.into(),
+            is_virtual: mic.is_some(),
+            virtual_kind: "",
+            paired_mic_id: None,
+            paired_mic_name: mic.map(String::from),
+        };
+        let devices = vec![
+            device("CABLE Input (VB-Audio Virtual Cable)", Some("CABLE Output (VB-Audio Virtual Cable)")),
+            device("Speakers (High Definition Audio)", None),
+        ];
+        let mut ui = Self::new(cfg, net_info, devices);
+        ui.phones_cache = [peer(30, "Galaxy Tab"), peer(31, ""), peer(32, LONG_NAME)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| DiscoveredPhone { name: p.name, ip: p.ip, transport: "LAN", app_ready: i == 0, saved: i == 1, last_seen_ms: 0 })
+            .collect();
+        // Devices on the list are known already, so drawing does not save them again.
+        ui.last_recorded_clients = SOURCES.iter().map(|s| s.ip.load(Ordering::Relaxed)).collect();
+        ui
+    }
+}
+
+fn reset_state() {
+    for source in &SOURCES {
+        source.clear();
+        source.ring.packets_lost.store(0, Ordering::Relaxed);
+    }
+    STATE.selected_device_idx.store(0, Ordering::Relaxed);
+    STATE.master_muted.store(false, Ordering::Relaxed);
+    STATE.gain_pct.store(100, Ordering::Relaxed);
+    STATE.noise_gate_permille.store(0, Ordering::Relaxed);
+    set_target_buffer_ms(25);
+}
+
+#[test]
+fn every_screen_is_tidy() {
+    let _state = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut problems = Vec::new();
+    for (dpi, theme) in [(96, 2), (120, 1), (144, 1), (168, 2), (192, 1), (240, 2)] {
+        let (w, h) = (scale_dpi(BASE_W, dpi), scale_dpi(BASE_H, dpi));
+        unsafe {
+            create_dpi_fonts(dpi);
+            assert!(ensure_backbuffer(null_mut(), w, h));
+        }
+        for (lang, code) in [(LangPref::Ko, "ko"), (LangPref::En, "en")] {
+            for (scene, set_up) in SCENES {
+                reset_state();
+                let theme = if theme == 1 { ThemeMode::Light } else { ThemeMode::Dark };
+                let mut ui = UiState::fixture(lang, theme);
+                ui.dpi = dpi;
+                set_up(&mut ui);
+                ui.connected_cache = list_connected_sources();
+                ui.last_recorded_clients = ui.connected_cache.iter().map(|c| u32::from(c.ip)).collect();
+                ui.anim.tab_pill = Spring::nav(ui.tab.index());
+                ui.settle(120);
+                if !ui.toast_msg.is_empty() {
+                    ui.anim.toast.show();
+                    ui.settle(20);
+                }
+                match UI.get() {
+                    Some(shared) => *shared.lock().unwrap_or_else(|e| e.into_inner()) = ui,
+                    None => drop(UI.set(Mutex::new(ui))),
+                }
+                let px = unsafe { core::slice::from_raw_parts_mut(BACKBUF.bits_ptr, (w * h) as usize) };
+                let seen = record(|| unsafe { render_frame(BACKBUF.mem_dc, &mut DibCanvas { px: &mut *px, w, h }) });
+                assert!(seen.len() > 20, "{scene} draws only {} items", seen.len());
+                let rules = Rules {
+                    unit: dpi as f32 / 96.0,
+                    window: Rect::new(0, 0, w, h),
+                    card_pad: space::CARD_PAD,
+                    may_cut: &[LONG_NAME],
+                };
+                problems.extend(seen.problems(&rules).into_iter().map(|p| format!("{scene} {code} {dpi} dpi: {p}")));
+                if dpi == 144 {
+                    unsafe { GdiFlush() };
+                    save(&format!("pc-{scene}-{code}"), px, w, h);
+                }
+            }
+        }
+    }
+    reset_state();
+    assert!(problems.is_empty(), "{} problems\n{}", problems.len(), problems.join("\n"));
+}

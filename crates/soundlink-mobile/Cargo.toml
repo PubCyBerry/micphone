@@ -10,3 +10,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 soundlink-core = { path = "../soundlink-core" }
+
+[dev-dependencies]
+soundlink-uicheck = { path = "../soundlink-uicheck" }

@@ -257,7 +257,7 @@ pub const EN: Strings = Strings {
     pc_peak_protect: "Peak Guard",
     pc_low_lat_mode: "Low Latency",
     pc_env_denoise: "Denoise",
-    pc_denoise_bal: "Balanced",
+    pc_denoise_bal: "Normal",
     pc_denoise_strong: "Strong",
     pc_kb_suppress: "Keyboard Filter",
     pc_connected_count: "Live",

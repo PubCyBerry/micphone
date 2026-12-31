@@ -9,6 +9,9 @@
 
 #![allow(non_snake_case, non_camel_case_types)]
 
+#[cfg(test)]
+mod layout_test;
+
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::net::Ipv4Addr;
@@ -27,6 +30,9 @@ use soundlink_core::motion::{
     selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, FADE_RATE, PULSE_RATE,
 };
 use soundlink_core::protocol::{is_device_name_char, MAX_DEVICE_NAME_BYTES};
+
+#[cfg(test)]
+use soundlink_uicheck as seen;
 
 use crate::config::{
     detect_windows_ui_lang, normalize_device_name, set_windows_startup, windows_prefers_dark, AppConfig,
@@ -1052,6 +1058,44 @@ const fn scale_dpi(logical: i32, dpi: i32) -> i32 {
 }
 
 impl UiState {
+    fn new(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>) -> Self {
+        let os_dark = windows_prefers_dark();
+        Self {
+            dpi: 96,
+            os_lang: detect_windows_ui_lang(),
+            os_dark,
+            tab: Tab::Player,
+            focus: TextField::None,
+            dragging: DragSlider::None,
+            hover_action: None,
+            pressed_action: None,
+            tracking_leave: false,
+            net_info,
+            devices,
+            connected_cache: Vec::new(),
+            phones_cache: list_discovered_phones(),
+            hit_zones: Vec::with_capacity(48),
+            ip_input: String::new(),
+            port_input: cfg.port.to_string(),
+            pin_input: if cfg.pin > 0 { cfg.pin.to_string() } else { String::new() },
+            name_input: cfg.device_name.clone(),
+            composition: String::new(),
+            caret_pos: POINT { x: 0, y: 0 },
+            drop_ime_result: false,
+            high_surrogate: 0,
+            vol_rect: Rect::new(0, 0, 0, 0),
+            buf_rect: Rect::new(0, 0, 0, 0),
+            gate_rect: Rect::new(0, 0, 0, 0),
+            toast_msg: String::new(),
+            link_line: String::new(),
+            probe_status: String::new(),
+            probe_ok: false,
+            last_recorded_clients: Vec::new(),
+            anim: MotionState::new(&cfg, os_dark),
+            cfg,
+        }
+    }
+
     #[inline]
     fn lang(&self) -> Lang {
         self.cfg.lang.resolve(self.os_lang)
@@ -1240,6 +1284,26 @@ enum Font {
     Bold,
     Body,
     Sub,
+}
+
+impl Font {
+    const ALL: [Self; 5] = [Self::Title, Self::H2, Self::Bold, Self::Body, Self::Sub];
+
+    const fn px(self) -> i32 {
+        match self {
+            Self::Title => 20,
+            Self::H2 => 14,
+            Self::Bold | Self::Body => 13,
+            Self::Sub => 12,
+        }
+    }
+
+    const fn weight(self) -> i32 {
+        match self {
+            Self::Title | Self::H2 | Self::Bold => 600,
+            Self::Body | Self::Sub => 400,
+        }
+    }
 }
 
 /// Per text style: the embedded typeface, then the system one for glyphs it lacks.
@@ -1468,22 +1532,34 @@ impl Painter<'_, '_> {
     }
 
     unsafe fn text(&mut self, rc: Rect, text: &str, font: Font, color: Rgb, align: u32) {
+        #[cfg(test)]
+        seen::text(rc, text, self.text_width(text, font), self.s(font.px()), match align {
+            DT_CENTER => seen::Align::Center,
+            DT_RIGHT => seen::Align::Right,
+            _ => seen::Align::Left,
+        });
         draw_str(self.hdc, font, color, rc, text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
     }
 
     fn icon(&mut self, rc: Rect, size: i32, icon: Icon, color: Rgb) {
         let size = self.s(size);
+        #[cfg(test)]
+        seen::icon(rc, size);
         let (x, y) = ((rc.x0 + rc.x1 - size) / 2, (rc.y0 + rc.y1 - size) / 2);
         let half = size as f32 * 0.5;
         self.cv.draw_icon(x as f32 + half, y as f32 + half, size as f32, icon, color, 0.0);
     }
 
     fn fill(&mut self, rc: Rect, fill: Rgb, border: Rgb, rad: i32) {
+        #[cfg(test)]
+        seen::shape(rc);
         let rad = self.s(rad) as f32;
         self.cv.round_rect_alpha(rc, fill, border, rad, 1.0);
     }
 
     fn dot(&mut self, rc: Rect, r: f32, color: Rgb) {
+        #[cfg(test)]
+        seen::icon(rc, (r * 2.0 * self.unit()) as i32);
         let (cx, cy) = ((rc.x0 + rc.x1) as f32 * 0.5, (rc.y0 + rc.y1) as f32 * 0.5);
         self.cv.circle_alpha(cx, cy, r * self.unit(), color, 1.0);
     }
@@ -1534,6 +1610,8 @@ impl Painter<'_, '_> {
     /// Button whose icon and label fade together while its content changes.
     unsafe fn button(&mut self, rc: Rect, look: Look, opacity: f32, icon: Option<Icon>, label: &str, act: HitAction) {
         self.fill(rc, look.fill, look.border, radius::SM);
+        #[cfg(test)]
+        seen::control(rc);
         let inner = rc.inset(self.s(3));
         self.group(inner, look.fill, opacity, |p| {
             p.icon_label(rc, icon, icon_size::BUTTON, label, Font::Bold, look.ink);
@@ -1638,6 +1716,8 @@ impl Painter<'_, '_> {
         let rc = self.rc(COL_R - HELP_W, y + 4, COL_R, y + ROW_H - 4);
         self.side(side, rc, topic.about, |p| {
             let rc = p.rc(COL_R - 48, y + 7, COL_R, y + ROW_H - 7);
+            #[cfg(test)]
+            seen::shape(rc);
             components::toggle(p.cv, rc, pos, p.ui.anim.hover.get(act), &p.th);
         });
     }
@@ -1659,6 +1739,11 @@ impl Painter<'_, '_> {
     fn slider(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, frac: f32, which: DragSlider) -> Rect {
         let travel = self.rc(x0 + SLIDER_KNOB_R, y0, x1 - SLIDER_KNOB_R, y1);
         let knob_r = SLIDER_KNOB_R as f32 * self.unit();
+        #[cfg(test)]
+        {
+            let (mid, r) = ((travel.y0 + travel.y1) / 2, knob_r as i32);
+            seen::shape(Rect::new(travel.x0 - r, mid - r, travel.x1 + r, mid + r));
+        }
         components::slider(self.cv, travel, frac, knob_r, self.ui.anim.grip.get(which), &self.th);
         let rc = self.rc(x0, y0, x1, y1);
         self.zone(rc, HitAction::Drag(which));
@@ -1743,6 +1828,8 @@ impl Painter<'_, '_> {
         self.cv.fill_rect_solid(bar, th.chrome);
         self.cv.fill_rect_solid(Rect { y0: bar.y1 - 1, ..bar }, th.border);
         let badge = self.rc(CARD_L, 13, CARD_L + 34, 47);
+        #[cfg(test)]
+        seen::shape(badge);
         self.cv.draw_brand_badge(badge);
         let rc = self.rc(CARD_L + 44, 13, 220, 47);
         self.text(rc, "Soundlink", Font::Title, th.text_primary, DT_LEFT);
@@ -1771,6 +1858,8 @@ impl Painter<'_, '_> {
         if t > 0.0 {
             let slide = ((1.0 - t) * self.s(48) as f32).round() as i32;
             let rc = self.rc(CARD_L, BASE_H - 46, CARD_R, BASE_H - 12).offset(0, slide);
+            #[cfg(test)]
+            seen::layer();
             GdiFlush();
             self.fill(rc, th.accent_soft, th.accent_border, radius::SM);
             let msg = self.ui.toast_msg.clone();
@@ -1811,6 +1900,8 @@ impl Painter<'_, '_> {
         self.fill(rc, look.fill, look.border, radius::SM);
         let (cx, cy) = ((rc.x0 + rc.x1) as f32 * 0.5, (rc.y0 + rc.y1) as f32 * 0.5);
         let size = self.s(icon_size::BUTTON) as f32;
+        #[cfg(test)]
+        seen::icon(rc, size as i32);
         self.cv.draw_icon(cx, cy, size, Icon::Refresh, look.ink, self.ui.anim.refresh_spin);
         self.zone(rc, HitAction::RefreshDevices);
 
@@ -1904,6 +1995,8 @@ impl Painter<'_, '_> {
         });
 
         let rc = self.rc(COL_L, 250, COL_R, 276);
+        #[cfg(test)]
+        seen::shape(rc);
         components::level_meter(self.cv, rc, 36, &self.ui.anim.meter, self.unit(), &th);
 
         let rc = self.rc(COL_L, 288, COL_L + 32, 320);
@@ -1912,14 +2005,14 @@ impl Painter<'_, '_> {
         let look = self.mix(Tone::Neutral, Tone::Warn, mute.amount(|m| m), HitAction::ToggleMute);
         self.button(rc, look, opacity, Some(icon), "", HitAction::ToggleMute);
         let frac = self.ui.anim.vol_anim.value;
-        self.ui.vol_rect = self.slider(COL_2, 288, COL_R - 132, 320, frac, DragSlider::Volume);
+        self.ui.vol_rect = self.slider(COL_2, 288, COL_R - 156, 320, frac, DragSlider::Volume);
         let gain = STATE.gain_pct.load(Ordering::Relaxed);
-        let rc = self.rc(COL_R - 124, 288, COL_R - 80, 320);
+        let rc = self.rc(COL_R - 148, 288, COL_R - 104, 320);
         self.text(rc, &format!("{gain}%"), Font::Bold, th.text_primary, DT_RIGHT);
-        let lost = total_dropped_packets();
+        let lost = total_dropped_packets().min(9_999);
         let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
         let badge = if linked && lost > 0 { format!("{target_ms} ms | -{lost}") } else { format!("{target_ms} ms") };
-        let rc = self.rc(COL_R - 72, 292, COL_R, 316);
+        let rc = self.rc(COL_R - 96, 292, COL_R, 316);
         self.fill(rc, th.well, th.border, radius::XS);
         self.text(rc, &badge, Font::Sub, th.text_secondary, DT_CENTER);
     }
@@ -2634,9 +2727,9 @@ unsafe fn create_dpi_fonts(dpi: i32) {
     destroy_dpi_fonts();
     load_embedded_fonts();
     let faces = [wide("Soundlink Sans"), wide("Soundlink Sans SemiBold"), wide("Segoe UI")];
-    let specs = [(Font::Title, 20, 600), (Font::H2, 14, 600), (Font::Bold, 13, 600), (Font::Body, 13, 400), (Font::Sub, 12, 400)];
-    for (font, px, weight) in specs {
-        let make = |face: &[u16]| CreateFontW(-((px * dpi + 48) / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    for font in Font::ALL {
+        let (px, weight) = (scale_dpi(font.px(), dpi), font.weight());
+        let make = |face: &[u16]| CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         FONTS[font as usize] = [make(&faces[(weight == 600) as usize]), make(&faces[2])];
     }
 }
@@ -3005,49 +3098,9 @@ pub fn focus_existing_instance() -> bool {
 
 pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, force_minimized: bool) {
     let start_min = force_minimized || cfg.start_minimized;
-    let init_port = cfg.port.to_string();
-    let init_pin = if cfg.pin > 0 { cfg.pin.to_string() } else { String::new() };
-    let initial_phones = list_discovered_phones();
-    let os_lang = detect_windows_ui_lang();
-    let os_dark = windows_prefers_dark();
-    let (is_dark, init_colors) = (cfg.theme.is_dark(os_dark), cfg.theme.colors(os_dark));
-    let init_name = cfg.device_name.clone();
-    let anim = MotionState::new(&cfg, os_dark);
-
-    let _ = UI.set(Mutex::new(UiState {
-        dpi: 96,
-        os_lang,
-        os_dark,
-        tab: Tab::Player,
-        focus: TextField::None,
-        dragging: DragSlider::None,
-        hover_action: None,
-        pressed_action: None,
-        tracking_leave: false,
-        cfg,
-        net_info,
-        devices,
-        connected_cache: Vec::new(),
-        phones_cache: initial_phones,
-        hit_zones: Vec::with_capacity(48),
-        ip_input: String::new(),
-        port_input: init_port,
-        pin_input: init_pin,
-        name_input: init_name,
-        composition: String::new(),
-        caret_pos: POINT { x: 0, y: 0 },
-        drop_ime_result: false,
-        high_surrogate: 0,
-        vol_rect: Rect::new(0, 0, 0, 0),
-        buf_rect: Rect::new(0, 0, 0, 0),
-        gate_rect: Rect::new(0, 0, 0, 0),
-        toast_msg: String::new(),
-        link_line: String::new(),
-        probe_status: String::new(),
-        probe_ok: false,
-        last_recorded_clients: Vec::new(),
-        anim,
-    }));
+    let ui = UiState::new(cfg, net_info, devices);
+    let (init_colors, is_dark) = (ui.active_colors(), ui.cfg.theme.is_dark(ui.os_dark));
+    let _ = UI.set(Mutex::new(ui));
 
     unsafe {
         let _ = FreeConsole();

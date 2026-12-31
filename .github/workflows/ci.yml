@@ -27,8 +27,18 @@ jobs:
           $sdkMgr = Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter "sdkmanager.bat" | Select-Object -First 1 -ExpandProperty FullName
           ("y`n" * 20) | & $sdkMgr --sdk_root="$env:ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
 
-      - name: Run unit & SIMD assembly tests
+      - name: Run unit, SIMD assembly & screen layout tests
+        env:
+          SOUNDLINK_SHOTS: ${{ github.workspace }}/shots
         run: cargo test --workspace --locked
+
+      - name: Upload the screens the layout tests drew
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: shots
+          retention-days: 14
 
       - name: Build Windows native receiver & signed Android APK
         shell: pwsh

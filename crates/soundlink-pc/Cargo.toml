@@ -11,5 +11,8 @@ path = "src/main.rs"
 [dependencies]
 soundlink-core = { path = "../soundlink-core" }
 
+[dev-dependencies]
+soundlink-uicheck = { path = "../soundlink-uicheck" }
+
 [build-dependencies]
 soundlink-core = { path = "../soundlink-core" }

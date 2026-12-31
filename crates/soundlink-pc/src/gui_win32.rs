@@ -31,6 +31,7 @@ use soundlink_core::motion::{
     selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, FADE_RATE, PULSE_RATE,
 };
 use soundlink_core::protocol::{is_device_name_char, MAX_DEVICE_NAME_BYTES};
+use soundlink_core::update::{Named, Status, Version};
 
 #[cfg(test)]
 use soundlink_uicheck as seen;
@@ -47,6 +48,7 @@ use crate::net::{
 };
 use crate::net_if::{query_local_network, HostNetworkInfo};
 use crate::shortcut::{modifier_of, modifiers_label, Shortcut, VK_BACK, VK_DELETE, VK_ESCAPE};
+use crate::update;
 use crate::wasapi::{probe_virtual_loopback, WasapiEndpoint};
 
 type HWND = *mut c_void;
@@ -143,6 +145,12 @@ const NIM_DELETE: u32 = 0x0000_0002;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
+const NIF_INFO: u32 = 0x0000_0010;
+const NIIF_USER: u32 = 0x0000_0004;
+const NIIF_NOSOUND: u32 = 0x0000_0010;
+const NIIF_LARGE_ICON: u32 = 0x0000_0020;
+const NIIF_RESPECT_QUIET_TIME: u32 = 0x0000_0080;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 const TPM_BOTTOMALIGN: u32 = 0x0020;
 const TPM_LEFTALIGN: u32 = 0x0000;
@@ -268,6 +276,14 @@ struct NOTIFYICONDATAW {
     uCallbackMessage: u32,
     hIcon: HICON,
     szTip: [u16; 128],
+    dwState: u32,
+    dwStateMask: u32,
+    szInfo: [u16; 256],
+    uVersion: u32,
+    szInfoTitle: [u16; 64],
+    dwInfoFlags: u32,
+    guidItem: [u32; 4],
+    hBalloonIcon: HICON,
 }
 
 #[repr(C)]
@@ -899,6 +915,9 @@ enum HitAction {
     ToggleStartOnBoot,
     ToggleStartMinimized,
     ToggleTrayOnClose,
+    /// Checks for a new version or installs the one that was found.
+    Update,
+    ToggleAutoUpdate,
     ToggleAutoReconnect,
     SetTheme(ThemeMode),
     SetLangPref(LangPref),
@@ -917,10 +936,11 @@ enum HelpCard {
     Processing,
     Test,
     General,
+    Update,
     Network,
 }
 
-const HELP_CARDS: usize = 6;
+const HELP_CARDS: usize = 7;
 
 /// What a card with a help button shows right now: its controls or their descriptions.
 #[derive(Clone, Copy)]
@@ -965,6 +985,10 @@ struct MotionState {
     sw_min: Spring,
     sw_tray_close: Spring,
     sw_reconnect: Spring,
+    sw_update: Spring,
+    /// Everything on the update button follows this one value.
+    update: Exchange<Status>,
+    update_fill: Spring,
     help: [Spring; HELP_CARDS],
     vol_anim: Spring,
     buf_anim: Spring,
@@ -1019,6 +1043,9 @@ impl MotionState {
             sw_min: switch(cfg.start_minimized),
             sw_tray_close: switch(cfg.minimize_to_tray_on_close),
             sw_reconnect: switch(cfg.auto_reconnect),
+            sw_update: switch(cfg.auto_update),
+            update: Exchange::new(Status::Unknown),
+            update_fill: Spring::control(0.0),
             help: [Spring::control(0.0); HELP_CARDS],
             vol_anim: Spring::control(cfg.gain_pct as f32 / 300.0),
             buf_anim: Spring::control(cfg.target_buffer_ms.saturating_sub(5) as f32 / 145.0),
@@ -1080,6 +1107,7 @@ struct UiState {
     buf_rect: Rect,
     gate_rect: Rect,
     toast_msg: String,
+    update: Status,
     /// Invite that has not led to a connection yet.
     pairing: Option<(Ipv4Addr, Pairing)>,
     /// Latest description of the connected devices, kept while it fades out.
@@ -1127,6 +1155,7 @@ impl UiState {
             buf_rect: Rect::new(0, 0, 0, 0),
             gate_rect: Rect::new(0, 0, 0, 0),
             toast_msg: String::new(),
+            update: Status::Unknown,
             pairing: None,
             link_line: String::new(),
             probe_status: String::new(),
@@ -1250,6 +1279,26 @@ impl UiState {
         before != pairing || notice.is_some()
     }
 
+    /// Shows where the search for a new version is, and tells once about each version. An automatic update
+    /// behind a closed window tells when it is done. Returns whether anything changed.
+    unsafe fn follow_update(&mut self, hwnd: HWND, status: Status, failed: bool) -> bool {
+        let tr = self.tr();
+        let changed = core::mem::replace(&mut self.update, status) != status;
+        if failed {
+            self.show_toast(tr.toast_update_failed);
+        }
+        let hidden = self.anim.hidden_to_tray;
+        let Status::Available(release) = status else { return changed || failed };
+        let version = release.version.to_string();
+        if self.cfg.told_version != version && !(self.cfg.auto_update && hidden) {
+            self.cfg.told_version = version;
+            self.cfg.save();
+            let found = Named(tr.update_found, release.version).to_string();
+            if hidden { show_balloon(hwnd, &found, tr.update_where) } else { self.show_toast(found) }
+        }
+        changed || failed
+    }
+
     fn step_animations(&mut self) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.anim.last_tick).as_secs_f32().clamp(0.001, 0.035);
@@ -1297,6 +1346,12 @@ impl UiState {
         for help in &mut a.help {
             active |= help.step(dt);
         }
+        active |= a.update.step(self.update.phase(), dt) | self.update.is_busy();
+        if self.update.is_filling() {
+            a.update_fill.set_target(self.update.progress());
+        } else if a.update.amount(Status::is_filling) == 0.0 {
+            a.update_fill.snap(0.0);
+        }
         for spring in [
             &mut a.tab_pill,
             &mut a.mode_pill,
@@ -1311,6 +1366,8 @@ impl UiState {
             &mut a.sw_min,
             &mut a.sw_tray_close,
             &mut a.sw_reconnect,
+            &mut a.sw_update,
+            &mut a.update_fill,
             &mut a.vol_anim,
             &mut a.buf_anim,
             &mut a.gate_anim,
@@ -1685,6 +1742,36 @@ impl Painter<'_, '_> {
         self.zone(rc, act);
     }
 
+    /// Button that also shows its result. A download fills it from the left.
+    unsafe fn update_button(&mut self, rc: Rect) {
+        let (th, act, stage) = (self.th, HitAction::Update, self.ui.anim.update);
+        let (from, to, t) = stage.parts();
+        let look = self.mix(from.tone(), to.tone(), t, act);
+        self.fill(rc, look.fill, look.border, radius::SM);
+        #[cfg(test)]
+        seen::button(rc);
+        let inner = rc.inset(self.s(3));
+        let filling = stage.amount(Status::is_filling);
+        let mut backdrop = look.fill;
+        if filling > 0.0 {
+            let fill = self.ui.anim.update_fill.value.clamp(0.0, 1.0);
+            let w = (inner.w() as f32 * fill).round().max(self.s(8) as f32) as i32;
+            let (color, border) = (look.fill.lerp(th.accent_soft, filling), look.fill.lerp(th.accent_border, filling));
+            // Not recorded for the layout tests, because it passes below the label as it grows.
+            let rad = self.s(radius::XS) as f32;
+            self.cv.round_rect_alpha(Rect { x1: inner.x0 + w, ..inner }, color, border, rad, 1.0);
+            if fill > 0.5 {
+                backdrop = color;
+            }
+        }
+        let (phase, opacity) = stage.content(|s| s);
+        let shown = if phase == self.ui.update.phase() { self.ui.update } else { phase };
+        self.group(inner.inset(self.s(1)), backdrop, opacity, |p| {
+            p.icon_label(rc, Some(shown.icon()), icon_size::BUTTON, &shown.label(p.tr).to_string(), Font::Bold, look.ink);
+        });
+        self.zone(rc, act);
+    }
+
     unsafe fn icon_button(&mut self, rc: Rect, tone: Tone, icon: Icon, act: HitAction) {
         self.button(rc, self.look(tone, act), 1.0, Some(icon), "", act);
     }
@@ -1928,6 +2015,15 @@ impl Painter<'_, '_> {
         ];
         let tabs = tabs.map(|(tab, label)| (None, label, HitAction::SwitchTab(tab)));
         self.group(rc, th.chrome, relabel, |p| p.segmented(rc, Font::Bold, pill, 1.0, &tabs));
+
+        // A new version waits in the settings.
+        let waiting = self.ui.anim.update.amount(|s| s.ready().is_some());
+        if waiting > 0.0 {
+            let item_w = (rc.w() - self.s(6)) / 4;
+            let x = rc.x1 - self.s(3) - item_w / 2 + self.text_width(tr.tab_settings, Font::Bold) / 2 + self.s(5);
+            let y = rc.y0 + self.s(12);
+            self.cv.circle_alpha(x as f32, y as f32, 2.5 * self.unit(), th.accent, waiting);
+        }
     }
 
     /// Version, and the toast that slides out from behind the bottom edge of the window.
@@ -2274,6 +2370,17 @@ impl Painter<'_, '_> {
             (tr.lang_ko, HitAction::SetLangPref(LangPref::Ko)),
             (tr.lang_en, HitAction::SetLangPref(LangPref::En)),
         ]);
+
+        let side = self.help_card(418, 550, tr.update_title, HelpCard::Update);
+        self.row(462, true, topic(Icon::Download, tr.update_new, tr.about_update), 1.0, SEG_W, None, side);
+        let rc = self.rc(COL_R - HELP_W, 466, COL_R, 498);
+        self.side(side, rc, tr.about_update, |p| {
+            let rc = p.rc(COL_R - SEG_W, 466, COL_R, 498);
+            p.update_button(rc);
+        });
+        let pos = self.ui.anim.sw_update.value;
+        let auto = topic(Icon::Refresh, tr.update_auto, tr.about_auto_pc);
+        self.toggle_row(502, false, auto, pos, HitAction::ToggleAutoUpdate, side);
     }
 
     unsafe fn network_tab(&mut self) {
@@ -2744,6 +2851,13 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                 ui.cfg.save();
             }
         }
+        HitAction::Update => update::press(),
+        HitAction::ToggleAutoUpdate => {
+            let next = !ui.cfg.auto_update;
+            ui.cfg.auto_update = next;
+            ui.anim.sw_update.set_target(next as u8 as f32);
+            ui.cfg.save();
+        }
         HitAction::CopyAdapterIp(ip) => {
             let port = STATE.port.load(Ordering::Relaxed);
             let txt = format!("{ip}:{port}");
@@ -2836,6 +2950,24 @@ unsafe fn build_tray_data(hwnd: HWND, tip_text: &str) -> NOTIFYICONDATAW {
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     nid
+}
+
+/// Silent notification of Windows. A click on it opens the settings.
+unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str) {
+    fn put(field: &mut [u16], text: &str) {
+        let last = field.len() - 1;
+        field[..last].iter_mut().zip(text.encode_utf16()).for_each(|(to, unit)| *to = unit);
+    }
+    let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+    nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    nid.hBalloonIcon = load_app_icon(GetModuleHandleW(null()), icon_px(SM_CXICON, query_window_dpi(hwnd)));
+    put(&mut nid.szInfoTitle, title);
+    put(&mut nid.szInfo, text);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) {
@@ -2992,6 +3124,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == TIMER_UI_REFRESH {
                 let mut need_paint = false;
+                let mut hidden = false;
                 if let Ok(mut g) = UI.get().unwrap().lock() {
                     let fresh_conn = list_connected_sources();
                     let conn_changed = fresh_conn.len() != g.connected_cache.len()
@@ -3006,6 +3139,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if renamed { g.cfg.save(); }
                     let (pairing, notice) = { let mut l = links(); (l.pairing(), l.take_notice()) };
                     let paired = g.follow_pairing(pairing, notice);
+                    hidden = g.anim.hidden_to_tray;
+                    update::follow(g.cfg.auto_update, hidden && g.connected_cache.is_empty());
+                    let updated = g.follow_update(hwnd, update::status(), update::take_failure());
                     if !g.anim.hidden_to_tray {
                         let active = g.step_animations();
                         if fresh_phones.len() != g.phones_cache.len()
@@ -3017,10 +3153,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             need_paint = true;
                         }
                         sync_timer_rate(hwnd, &mut g, active);
-                        if active || conn_changed || paired { need_paint = true; }
+                        if active || conn_changed || paired || updated { need_paint = true; }
                     }
                 }
                 if need_paint { InvalidateRect(hwnd, null(), 0); }
+                if update::is_replaced() && update::start_new_version(hidden).is_ok() {
+                    DestroyWindow(hwnd);
+                }
             }
             0
         }
@@ -3261,6 +3400,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let ev = (lparam as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 show_from_tray(hwnd);
+            } else if ev == NIN_BALLOONUSERCLICK {
+                if let Ok(mut g) = UI.get().unwrap().lock() {
+                    g.tab = Tab::Settings;
+                    g.anim.tab_pill.snap(Tab::Settings.index());
+                }
+                show_from_tray(hwnd);
             } else if ev == WM_RBUTTONUP {
                 let tr = UI.get().and_then(|m| m.lock().ok()).map(|g| g.tr()).unwrap_or(strings(Lang::En));
                 let mut pt = POINT { x: 0, y: 0 };
@@ -3323,8 +3468,9 @@ pub fn focus_existing_instance() -> bool {
     }
 }
 
-pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, force_minimized: bool) {
-    let start_min = force_minimized || cfg.start_minimized;
+pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, force_minimized: bool, updated: bool) {
+    // After an update the window comes back as it was.
+    let start_min = force_minimized || cfg.start_minimized && !updated;
     let ui = UiState::new(cfg, net_info, devices);
     let (init_colors, is_dark) = (ui.active_colors(), ui.cfg.theme.is_dark(ui.os_dark));
     let _ = UI.set(Mutex::new(ui));
@@ -3372,6 +3518,12 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         apply_window_theme(hwnd, init_colors, is_dark);
 
         if start_min { hide_to_tray(hwnd); } else { ShowWindow(hwnd, SW_SHOW); }
+        if updated {
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                let done = Named(g.tr().update_done, Version::current()).to_string();
+                if start_min { show_balloon(hwnd, "Soundlink", &done) } else { g.show_toast(done) }
+            }
+        }
 
         let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

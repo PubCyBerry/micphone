@@ -103,7 +103,7 @@ impl AppUiModel {
             self.activate_pc(pc.ip, pc.port);
         }
         SHARED.running.store(true, Ordering::Relaxed);
-        SHARED.rtt_tenths_ms.store(1234, Ordering::Relaxed);
+        SHARED.delay_tenths_ms.store(1234, Ordering::Relaxed);
         SHARED.peak_permille.store(1000, Ordering::Relaxed);
     }
 
@@ -135,7 +135,7 @@ fn reset_state() {
     for flag in [&SHARED.running, &SHARED.muted, &SHARED.server_alive, &SHARED.dtx_active] {
         flag.store(false, Ordering::Relaxed);
     }
-    SHARED.rtt_tenths_ms.store(0, Ordering::Relaxed);
+    SHARED.delay_tenths_ms.store(0, Ordering::Relaxed);
 }
 
 #[test]

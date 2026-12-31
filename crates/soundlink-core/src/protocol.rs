@@ -29,7 +29,9 @@ pub enum PacketType {
     /// PC -> Phone: completes it
     Welcome = 4,
     Heartbeat = 5,
+    /// Phone -> PC: carries what to add to the clock of the phone to get the clock of the PC, once that is known
     Ping = 6,
+    /// PC -> Phone: carries the clock of the PC, and in `sample_count` the measured `latency::encode_delay`
     Pong = 7,
     /// Phone -> PC: asks for a `ConnectInvite`, because the phone does not know this PC yet
     PairRequest = 8,

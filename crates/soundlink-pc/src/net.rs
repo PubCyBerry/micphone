@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use soundlink_core::adpcm;
+use soundlink_core::latency::encode_delay;
 use soundlink_core::protocol::{
     build_packet, clip_device_name, parse_packet, PacketType, ParseError, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
     DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, FLAG_PAIRING, HEADER_SIZE, MAX_SAMPLES_PER_PACKET,
@@ -33,7 +34,11 @@ pub struct RemoteSourceSlot {
     pub ip: AtomicU32,
     pub port: AtomicU16,
     pub last_seen_ms: AtomicU64,
-    pub rtt_us: AtomicU32,
+    /// Microseconds from the microphone of the phone to the output of this PC, 0 while it is unknown.
+    pub delay_us: AtomicU32,
+    /// What to add to the clock of the phone to get the clock of this PC.
+    clock_difference: AtomicU32,
+    clock_known: AtomicBool,
     pub mode: AtomicU32, // 0=idle, 1=PCM16, 2=ADPCM4, 3=DTX, 4=Muted
     pub sample_rate: AtomicU32,
     pub muted: AtomicBool,
@@ -47,7 +52,9 @@ impl RemoteSourceSlot {
             ip: AtomicU32::new(0),
             port: AtomicU16::new(0),
             last_seen_ms: AtomicU64::new(0),
-            rtt_us: AtomicU32::new(0),
+            delay_us: AtomicU32::new(0),
+            clock_difference: AtomicU32::new(0),
+            clock_known: AtomicBool::new(false),
             mode: AtomicU32::new(0),
             sample_rate: AtomicU32::new(SAMPLE_RATE),
             muted: AtomicBool::new(false),
@@ -61,8 +68,21 @@ impl RemoteSourceSlot {
         last != 0 && self.ip.load(Ordering::Relaxed) != 0 && now_ms.saturating_sub(last) <= 3500
     }
 
-    pub fn clear(&self) {
+    /// The time on this PC at which the phone captured something at `phone_us`.
+    fn captured_us(&self, phone_us: u32) -> Option<u32> {
+        let known = self.clock_known.load(Ordering::Relaxed);
+        known.then(|| phone_us.wrapping_add(self.clock_difference.load(Ordering::Relaxed)))
+    }
+
+    /// Forgets everything about the sound so far. The phone starts over.
+    fn restart(&self) {
         self.ring.reset_counters_and_stream();
+        self.delay_us.store(0, Ordering::Relaxed);
+        self.clock_known.store(false, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.restart();
         self.last_seen_ms.store(0, Ordering::Relaxed);
         self.ip.store(0, Ordering::Relaxed);
         self.port.store(0, Ordering::Relaxed);
@@ -101,7 +121,7 @@ pub struct ConnectedSourceInfo {
     pub port: u16,
     pub name: String,
     pub transport: &'static str,
-    pub rtt_ms: f32,
+    pub delay_us: u32,
     pub mode: u32,
     pub sample_rate: u32,
     pub muted: bool,
@@ -364,7 +384,7 @@ pub fn list_connected_sources() -> Vec<ConnectedSourceInfo> {
             port: s.port.load(Ordering::Relaxed),
             name: names[idx].clone(),
             transport: classify_transport(ip),
-            rtt_ms: (s.rtt_us.load(Ordering::Relaxed) as f32) / 1000.0,
+            delay_us: s.delay_us.load(Ordering::Relaxed),
             mode: s.mode.load(Ordering::Relaxed),
             sample_rate: s.sample_rate.load(Ordering::Relaxed),
             muted: s.muted.load(Ordering::Relaxed),
@@ -642,13 +662,14 @@ fn serve(sock: &UdpSocket, port: u16) {
         slot.port.store(src_v4.port(), Ordering::Relaxed);
         slot.last_seen_ms.store(now, Ordering::Relaxed);
         if first {
-            slot.ring.reset_counters_and_stream();
+            slot.restart();
         }
 
         match hdr.pkt_type {
             PacketType::Ping | PacketType::Confirm => {
-                if hdr.sample_count > 0 {
-                    slot.rtt_us.store((hdr.sample_count as u32) * 100, Ordering::Relaxed);
+                if let Ok(difference) = payload.try_into() {
+                    slot.clock_difference.store(u32::from_le_bytes(difference), Ordering::Relaxed);
+                    slot.clock_known.store(true, Ordering::Relaxed);
                 }
                 let muted_flag = if STATE.master_muted.load(Ordering::Relaxed)
                     || slot.muted.load(Ordering::Relaxed)
@@ -657,14 +678,16 @@ fn serve(sock: &UdpSocket, port: u16) {
                 } else {
                     0
                 };
+                let delay = encode_delay(slot.delay_us.load(Ordering::Relaxed));
+                let clock = monotonic_us_u32().to_le_bytes();
                 let n = build_packet(
                     PacketType::Pong,
                     muted_flag,
                     SAMPLE_RATE,
-                    0,
+                    delay,
                     hdr.seq,
                     hdr.timestamp_us,
-                    &[],
+                    &clock,
                     &mut tx_buf,
                 );
                 let n = links().seal(ip, &mut tx_buf, n);
@@ -704,7 +727,7 @@ fn serve(sock: &UdpSocket, port: u16) {
                     slot.ring.reset_counters_and_stream();
                 }
                 let out_n = resample_into_48k(&pcm_scratch[..count], sr, &mut resampled_scratch);
-                slot.ring.push_frame(&resampled_scratch[..out_n], hdr.seq);
+                slot.ring.push_frame(&resampled_scratch[..out_n], hdr.seq, slot.captured_us(hdr.timestamp_us));
                 slot.mode.store(1, Ordering::Relaxed);
             }
             PacketType::AudioAdpcm4 => {
@@ -723,7 +746,7 @@ fn serve(sock: &UdpSocket, port: u16) {
                         slot.ring.reset_counters_and_stream();
                     }
                     let out_n = resample_into_48k(&pcm_scratch[..dec], sr, &mut resampled_scratch);
-                    slot.ring.push_frame(&resampled_scratch[..out_n], hdr.seq);
+                    slot.ring.push_frame(&resampled_scratch[..out_n], hdr.seq, slot.captured_us(hdr.timestamp_us));
                     slot.mode.store(2, Ordering::Relaxed);
                 }
             }
@@ -744,7 +767,7 @@ pub mod tests {
         let slot = &SOURCES[idx];
         slot.ip.store(u32::from(ip), Ordering::Relaxed);
         slot.last_seen_ms.store(monotonic_ms().max(1), Ordering::Relaxed);
-        slot.rtt_us.store(12_300, Ordering::Relaxed);
+        slot.delay_us.store(123_400, Ordering::Relaxed);
         slot.muted.store(muted, Ordering::Relaxed);
         source_names().lock().unwrap_or_else(|e| e.into_inner())[idx] = name.into();
     }
@@ -803,9 +826,18 @@ pub mod tests {
         assert!(connected());
 
         let slot = SOURCES.iter().find(|s| s.ip.load(Ordering::Relaxed) == u32::from(ip)).unwrap();
+
+        // The phone tells how far the clocks are apart, and gets the measured delay back.
+        slot.delay_us.store(43_210, Ordering::Relaxed);
+        let n = build_packet(PacketType::Ping, 0, SAMPLE_RATE, 0, 2, 0, &5_000_000u32.to_le_bytes(), &mut buf);
+        let n = session.seal(&mut buf, n);
+        phone.send_to(&buf[..n], to).unwrap();
+        let mut pong = recv();
+        assert_eq!((session.open(&mut pong).unwrap().sample_count, payload(&pong).len()), (433, 4));
+
         let send_sound = |session: &mut secure::Session, readable: bool| {
             let mut buf = [0; MAX_UDP_PACKET_SIZE];
-            let n = build_pcm16_packet(0, SAMPLE_RATE, 3, 0, &[1000; 480], &mut buf);
+            let n = build_pcm16_packet(0, SAMPLE_RATE, 3, 700, &[1000; 480], &mut buf);
             let n = if readable { session.seal(&mut buf, n) } else { n };
             phone.send_to(&buf[..n], to).unwrap();
             std::thread::sleep(Duration::from_millis(50));
@@ -814,6 +846,7 @@ pub mod tests {
         assert_eq!(slot.ring.buffered_samples(), 0, "sound without encryption is not played");
         send_sound(&mut session, true);
         assert_eq!(slot.ring.buffered_samples(), 480);
+        assert_eq!(slot.ring.next_captured_us(), Some(5_000_700));
 
         disconnect_source_by_ip(ip);
         let mut bye = recv();

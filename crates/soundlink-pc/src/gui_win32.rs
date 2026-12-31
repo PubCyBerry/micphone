@@ -1187,7 +1187,7 @@ impl UiState {
             ip: c.ip,
             name: c.name.clone(),
             transport: c.transport,
-            status: link_stats(c),
+            status: link_stats(tr, c),
             connected: true,
             muted: c.muted,
             ready: true,
@@ -1214,7 +1214,7 @@ impl UiState {
     fn update_link_line(&mut self) {
         self.link_line = match self.connected_cache.as_slice() {
             [] => return,
-            [c] => format!("{} | {}", peer_title(&c.name, c.ip), link_stats(c)),
+            [c] => format!("{} | {}", peer_title(&c.name, c.ip), link_stats(self.tr(), c)),
             many => {
                 let names: Vec<String> =
                     many.iter().map(|c| if c.name.is_empty() { c.ip.to_string() } else { c.name.clone() }).collect();
@@ -2318,9 +2318,12 @@ impl Painter<'_, '_> {
     }
 }
 
-fn link_stats(c: &ConnectedSourceInfo) -> String {
+fn link_stats(tr: &Strings, c: &ConnectedSourceInfo) -> String {
     let khz = c.sample_rate / 1000;
-    if c.rtt_ms > 0.0 { format!("{khz} kHz | {:.1} ms", c.rtt_ms) } else { format!("{khz} kHz") }
+    match c.delay_us {
+        0 => format!("{khz} kHz"),
+        us => format!("{khz} kHz | {} {} ms", tr.delay, us.div_ceil(1000)),
+    }
 }
 
 fn apply_slider_drag(ui: &mut UiState, which: DragSlider, x: i32) {

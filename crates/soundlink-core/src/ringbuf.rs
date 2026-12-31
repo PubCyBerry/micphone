@@ -6,11 +6,27 @@
 //! - Single-frame PLC (Packet Loss Concealment) & smooth underrun fade-out
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Capacity must be a power of two (32768 samples @ 48kHz = ~682 ms ceiling, 64 KB static footprint).
 pub const RING_CAPACITY: usize = 32768;
 const RING_MASK: usize = RING_CAPACITY - 1;
+const NOT_CAPTURED: u64 = u64::MAX;
+
+/// How long the ring is watched before surplus sound is dropped: 30 s.
+const OBSERVED: usize = 30 * 48_000;
+/// What an underrun adds to the target, and at most in total: 5 ms and 60 ms.
+const STEP: usize = 240;
+const MAX_EXTRA: usize = 2880;
+/// Surplus that is worth a cut: 5 ms.
+const SURPLUS: usize = 240;
+/// Length of the transition that hides a cut: 5 ms.
+const FADE: usize = 240;
+/// Sound beyond the target that is kept until it is known to be surplus: 100 ms. Wi-Fi often delivers several
+/// packets at once.
+const HEADROOM: usize = 4800;
+/// Most sound in one delivery. Phones hand over up to 20 ms at once.
+const BURST: usize = 960;
 
 #[repr(align(64))]
 struct CacheAlignedAtomicUsize(AtomicUsize);
@@ -31,6 +47,13 @@ pub struct LockFreeJitterBuffer {
     pub overruns: AtomicU32,
     last_seq: AtomicU32,
     has_seq: AtomicBool,
+    /// Samples on top of the target, because the network needs more. Consumer only, like the next two.
+    extra: AtomicUsize,
+    /// Fewest samples that were left after a pop, and the samples popped since then.
+    least_left: AtomicUsize,
+    observed: AtomicUsize,
+    /// Write position after the last frame that came with a time, and in the upper half that time.
+    captured: AtomicU64,
 
     cells: [UnsafeCell<i16>; RING_CAPACITY],
 }
@@ -44,16 +67,11 @@ impl LockFreeJitterBuffer {
     pub const fn new(initial_target_samples: usize) -> Self {
         // Const initializer for zero-cost static placement
         const ZERO_CELL: UnsafeCell<i16> = UnsafeCell::new(0);
-        let max_s = if initial_target_samples * 4 > 2400 {
-            initial_target_samples * 4
-        } else {
-            2400
-        };
         Self {
             write_pos: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
             read_pos: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
             target_samples: AtomicUsize::new(initial_target_samples),
-            max_samples: AtomicUsize::new(max_s),
+            max_samples: AtomicUsize::new(initial_target_samples + HEADROOM),
             primed: AtomicBool::new(false),
             dtx_silent: AtomicBool::new(false),
             muted: AtomicBool::new(false),
@@ -63,6 +81,10 @@ impl LockFreeJitterBuffer {
             overruns: AtomicU32::new(0),
             last_seq: AtomicU32::new(0),
             has_seq: AtomicBool::new(false),
+            extra: AtomicUsize::new(0),
+            least_left: AtomicUsize::new(usize::MAX),
+            observed: AtomicUsize::new(0),
+            captured: AtomicU64::new(NOT_CAPTURED),
             cells: [ZERO_CELL; RING_CAPACITY],
         }
     }
@@ -70,9 +92,8 @@ impl LockFreeJitterBuffer {
     #[inline]
     pub fn set_target_samples(&self, samples: usize) {
         let clamped = samples.clamp(240, RING_CAPACITY / 2);
-        let max_s = (clamped * 4).max(2400).min(RING_CAPACITY - 512);
         self.target_samples.store(clamped, Ordering::Relaxed);
-        self.max_samples.store(max_s, Ordering::Relaxed);
+        self.max_samples.store(clamped + HEADROOM, Ordering::Relaxed);
     }
 
     #[inline]
@@ -109,10 +130,24 @@ impl LockFreeJitterBuffer {
         self.primed.store(false, Ordering::Release);
         self.has_seq.store(false, Ordering::Relaxed);
         self.dtx_silent.store(false, Ordering::Relaxed);
+        self.captured.store(NOT_CAPTURED, Ordering::Relaxed);
+        self.extra.store(0, Ordering::Relaxed);
+        self.watch_again();
     }
 
-    /// Producer (network thread): pushes decoded mono `i16` samples into the ring.
-    pub fn push_frame(&self, samples: &[i16], seq: u32) {
+    /// When the next sample to be popped was captured, in microseconds.
+    pub fn next_captured_us(&self) -> Option<u32> {
+        let mark = self.captured.load(Ordering::Acquire);
+        if mark == NOT_CAPTURED {
+            return None;
+        }
+        let behind = (mark as u32).wrapping_sub(self.read_pos.0.load(Ordering::Relaxed) as u32) as i32;
+        Some(((mark >> 32) as u32).wrapping_sub((behind as i64 * 1000 / 48) as u32))
+    }
+
+    /// Producer (network thread): pushes decoded mono 48 kHz `i16` samples into the ring. `captured_us` is
+    /// when the first one was captured.
+    pub fn push_frame(&self, samples: &[i16], seq: u32, captured_us: Option<u32>) {
         if samples.is_empty() {
             return;
         }
@@ -160,6 +195,10 @@ impl LockFreeJitterBuffer {
         }
 
         self.write_pos.0.store(w, Ordering::Release);
+        if let Some(start) = captured_us {
+            let end = start.wrapping_add((samples.len() * 1000 / 48) as u32);
+            self.captured.store((end as u64) << 32 | w as u32 as u64, Ordering::Release);
+        }
     }
 
     /// Consumer (real-time audio thread): pops `out.len()` mono `i16` samples without blocking.
@@ -179,15 +218,18 @@ impl LockFreeJitterBuffer {
             return 0;
         }
 
+        let extra = self.extra.load(Ordering::Relaxed);
         let target = self.target_samples.load(Ordering::Relaxed);
         if !self.primed.load(Ordering::Relaxed) {
-            if avail >= target {
-                self.primed.store(true, Ordering::Relaxed);
-            } else {
+            if avail < (target + extra).max(out.len()) {
                 out.fill(0);
                 return 0;
             }
+            self.primed.store(true, Ordering::Relaxed);
+            // After a stall everything arrives at once. Playing all of it would keep the delay of the stall.
+            r = r.wrapping_add(avail.saturating_sub(target + extra + BURST));
         }
+        let avail = w.wrapping_sub(r);
 
         let needed = out.len();
         if avail < needed {
@@ -211,24 +253,57 @@ impl LockFreeJitterBuffer {
 
             if !self.dtx_silent.load(Ordering::Acquire) {
                 self.underruns.fetch_add(1, Ordering::Relaxed);
+                self.extra.store((extra + STEP).min(MAX_EXTRA), Ordering::Relaxed);
+                self.watch_again();
             }
             return avail;
         }
 
-        // Also consumer-side latency drift trim if queue exceeded max_samples while primed
-        let max_s = self.max_samples.load(Ordering::Relaxed);
-        if avail > max_s {
-            let skip = avail - target;
-            r = r.wrapping_add(skip);
-            self.overruns.fetch_add(1, Ordering::Relaxed);
+        let skip = self.surplus(avail, needed, target);
+        let at = |pos: usize| unsafe { *self.cells[pos & RING_MASK].get() } as i32;
+        let fade = if skip > 0 { FADE.min(needed) } else { 0 };
+        for (i, slot) in out.iter_mut().enumerate() {
+            let next = at(r.wrapping_add(skip + i));
+            *slot = if i < fade {
+                let (old, w) = (at(r.wrapping_add(i)), i as i32);
+                ((old * (fade as i32 - w) + next * w) / fade as i32) as i16
+            } else {
+                next as i16
+            };
         }
-
-        for slot in out.iter_mut() {
-            *slot = unsafe { *self.cells[r & RING_MASK].get() };
-            r = r.wrapping_add(1);
-        }
-        self.read_pos.0.store(r, Ordering::Release);
+        self.read_pos.0.store(r.wrapping_add(skip + needed), Ordering::Release);
         needed
+    }
+
+    fn watch_again(&self) {
+        self.least_left.store(usize::MAX, Ordering::Relaxed);
+        self.observed.store(0, Ordering::Relaxed);
+    }
+
+    /// How many samples to skip. When more than the target was left all the time, the surplus only adds delay.
+    /// It comes from stalls of the network, and from a phone whose clock is faster than the one of the PC.
+    fn surplus(&self, avail: usize, needed: usize, target: usize) -> usize {
+        let left = avail - needed;
+        if avail > self.max_samples.load(Ordering::Relaxed) {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
+            self.watch_again();
+            return left.saturating_sub(target + self.extra.load(Ordering::Relaxed));
+        }
+        let least = self.least_left.load(Ordering::Relaxed).min(left);
+        let observed = self.observed.load(Ordering::Relaxed) + needed;
+        if observed < OBSERVED {
+            self.least_left.store(least, Ordering::Relaxed);
+            self.observed.store(observed, Ordering::Relaxed);
+            return 0;
+        }
+        self.watch_again();
+        let surplus = least.saturating_sub(target);
+        if surplus < SURPLUS {
+            return 0;
+        }
+        let extra = self.extra.load(Ordering::Relaxed);
+        self.extra.store(extra.saturating_sub(surplus), Ordering::Relaxed);
+        surplus
     }
 }
 
@@ -245,12 +320,12 @@ mod tests {
         let mut out = [0i16; 240];
 
         // 240 < 400 target -> holds silent until primed
-        RING.push_frame(&frame, 1);
+        RING.push_frame(&frame, 1, None);
         assert_eq!(RING.pop_into(&mut out), 0);
         assert!(out.iter().all(|&x| x == 0));
 
         // 480 >= 400 -> primed!
-        RING.push_frame(&frame, 2);
+        RING.push_frame(&frame, 2, None);
         assert_eq!(RING.pop_into(&mut out), 240);
         assert!(out.iter().all(|&x| x == 1000));
         assert_eq!(RING.pop_into(&mut out), 240);
@@ -261,7 +336,84 @@ mod tests {
         assert_eq!(RING.underruns.load(Ordering::Relaxed), 0);
 
         // Resume active speech -> packet gap tracked
-        RING.push_frame(&frame, 5); // missed 3, 4
+        RING.push_frame(&frame, 5, None); // missed 3, 4
         assert_eq!(RING.packets_lost.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn surplus_sound_is_dropped_without_a_click() {
+        static RING: LockFreeJitterBuffer = LockFreeJitterBuffer::new(480);
+        let mut out = [0i16; 480];
+        let mut phase = 0;
+        let mut frame = || core::array::from_fn::<i16, 480, _>(|_| {
+            phase = (phase + 1) % 240;
+            let x = phase - 120;
+            (if x < 0 { -120 - 2 * x } else { 2 * x - 120 } * 80) as i16
+        });
+        let mut push = |seq| RING.push_frame(&frame(), seq, None);
+
+        // Ten packets at once after a stall: not all of them are kept.
+        (1..=4).for_each(&mut push);
+        RING.pop_into(&mut out);
+        assert_eq!(RING.buffered_samples(), 480 + BURST - 480);
+
+        // 20 ms are left after every pop, 10 ms are enough.
+        let (mut last, mut trimmed) = (out[479], 0);
+        for seq in 5..3100 {
+            push(seq);
+            let before = RING.buffered_samples();
+            assert_eq!(RING.pop_into(&mut out), 480);
+            trimmed += before - 480 - RING.buffered_samples();
+            for s in out {
+                assert!((s as i32 - last as i32).abs() <= 400, "{last} -> {s}");
+                last = s;
+            }
+        }
+        assert_eq!((trimmed, RING.buffered_samples()), (480, 480));
+        assert_eq!((RING.underruns.load(Ordering::Relaxed), RING.overruns.load(Ordering::Relaxed)), (0, 0));
+
+        // Packets in pairs leave less at times, which is no surplus.
+        for seq in 0..200 {
+            if seq % 2 == 0 {
+                push(3100 + seq);
+                push(3101 + seq);
+            }
+            assert_eq!(RING.pop_into(&mut out), 480);
+        }
+        assert_eq!(RING.buffered_samples(), 480);
+
+        // Pairs that come after one and three pops in turn cause gaps only until there is enough extra sound.
+        RING.reset_counters_and_stream();
+        RING.underruns.store(0, Ordering::Relaxed);
+        for seq in 0..200 {
+            RING.pop_into(&mut out);
+            if matches!(seq % 4, 0 | 3) {
+                push(4000 + seq);
+                push(4001 + seq);
+            }
+            if seq == 40 {
+                assert!((1..=4).contains(&RING.underruns.swap(0, Ordering::Relaxed)));
+            }
+        }
+        assert_eq!(RING.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn samples_know_when_they_were_captured() {
+        static RING: LockFreeJitterBuffer = LockFreeJitterBuffer::new(240);
+        let (frame, mut out) = ([1000i16; 480], [0i16; 240]);
+        assert_eq!(RING.next_captured_us(), None);
+        let start = u32::MAX - 5000;
+        RING.push_frame(&frame, 1, Some(start));
+        assert_eq!(RING.next_captured_us(), Some(start));
+        RING.pop_into(&mut out);
+        assert_eq!(RING.next_captured_us(), Some(start.wrapping_add(5000)));
+        // A frame without a time does not move the known one, and after a gap the new time counts.
+        RING.push_frame(&frame, 2, None);
+        assert_eq!(RING.next_captured_us(), Some(start.wrapping_add(5000)));
+        RING.push_frame(&frame, 9, Some(1_000_000));
+        assert_eq!(RING.next_captured_us(), Some(1_000_000 - 15_000));
+        RING.reset_counters_and_stream();
+        assert_eq!(RING.next_captured_us(), None);
     }
 }

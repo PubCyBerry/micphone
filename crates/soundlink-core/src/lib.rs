@@ -12,6 +12,7 @@
 pub mod adpcm;
 pub mod asm_dsp;
 pub mod components;
+pub mod crypto;
 pub mod denoise;
 pub mod design;
 pub mod i18n;

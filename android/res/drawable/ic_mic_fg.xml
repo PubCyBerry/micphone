@@ -4,37 +4,33 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Concept C: Beacon Mic (2-color monochrome foreground, scaled cleanly into 66dp adaptive safe zone) -->
+    <!-- Soundlink Mobius Flow (2-color adaptive foreground & Material You monochrome safe zone) -->
     <group
         android:pivotX="54"
         android:pivotY="54"
-        android:scaleX="0.86"
-        android:scaleY="0.86">
-        <!-- Studio microphone capsule -->
+        android:scaleX="0.88"
+        android:scaleY="0.88">
         <path
-            android:fillColor="#F8FAFC"
-            android:pathData="M46,31.5A10,10 0 0,1 56,41.5L56,54.5A10,10 0 0,1 36,54.5L36,41.5A10,10 0 0,1 46,31.5Z" />
-        <!-- U-cradle, stem, and stand foot -->
+            android:pathData="M42.69,58.95L40.21,49.40L54.71,34.91A13,13 0 0,1 76.90,44.10"
+            android:strokeColor="#F08C3A"
+            android:strokeWidth="9.0"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
         <path
-            android:pathData="M64.22,57.71A18.5,18.5 0 0,1 27.78,57.71"
-            android:strokeColor="#F8FAFC"
-            android:strokeWidth="6.2"
+            android:pathData="M41.99,34.80A23.8,23.8 0 0,1 74.71,22.89"
+            android:strokeColor="#F08C3A"
+            android:strokeWidth="5.0"
             android:strokeLineCap="round" />
         <path
-            android:pathData="M46,73.0L46,82.0M35.5,83.0L56.5,83.0"
-            android:strokeColor="#F8FAFC"
-            android:strokeWidth="6.2"
-            android:strokeLineCap="round" />
-        <!-- Concentric wireless IP broadcast arcs -->
+            android:pathData="M65.31,49.05L67.79,58.60L53.29,73.09A13,13 0 0,1 31.10,63.90"
+            android:strokeColor="#F08C3A"
+            android:strokeWidth="9.0"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
         <path
-            android:pathData="M59.66,27.15A15.5,15.5 0 0,1 72.85,40.34"
-            android:strokeColor="#F8FAFC"
-            android:strokeWidth="5.6"
-            android:strokeLineCap="round" />
-        <path
-            android:pathData="M60.30,15.85A26.8,26.8 0 0,1 84.15,39.70"
-            android:strokeColor="#F8FAFC"
-            android:strokeWidth="5.6"
+            android:pathData="M66.01,73.20A23.8,23.8 0 0,1 33.29,85.11"
+            android:strokeColor="#F08C3A"
+            android:strokeWidth="5.0"
             android:strokeLineCap="round" />
     </group>
 </vector>

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/PubCyBerry/micphone/compare/v0.3.0...v0.4.0) (2026-12-31)
+
+
+### Features
+
+* **ux:** add design system tokens, 60fps spring animations, and KO/EN localization ([81d6359](https://github.com/PubCyBerry/micphone/commit/81d6359c77e9c57cfd5048e5467219f598d367f6))
+
 ## [0.3.0](https://github.com/PubCyBerry/micphone/compare/v0.2.0...v0.3.0) (2026-12-31)
 
 

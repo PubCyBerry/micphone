@@ -27,6 +27,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, and built-in loopback test.
 - **Mute Shortcut**: `Ctrl+Alt+M` mutes and unmutes the PC output from any window, with a short message on screen and a gray tray icon while muted. Pick other keys or turn it off in Settings.
 - **Runs in the Background**: The microphone keeps streaming while the phone is locked or another app is open. A notification, also on the lock screen, shows the state and connection time and has buttons to mute, stop, and start.
+- **Updates**: Both apps ask GitHub once a day for a new version, tell you about it, and install it with one press. Automatic updates are optional and wait until the app is not in use.
 - **Explained Options**: A `(?)` button on each card says in one or two sentences what its options do.
 - **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address.
 - **Fluid, Calm Interface (EN / 한국어)**: One white and cobalt design on both platforms with **light and dark modes** that follow the system, hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery), and automatic **English & 한국어** localization.
@@ -42,6 +43,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 2. **Install on Android**
    - Download and install `soundlink-mobile.apk` from [GitHub Releases](https://github.com/PubCyBerry/soundlink/releases/latest).
    - Versions up to 0.6.0 used another app ID. Uninstall the old app after installing this one, because its settings are not carried over.
+   - The first update from inside the app needs your permission to install apps. Google Play Protect may also ask to check a version it has not seen before. Android closes the app to update it, so open it again afterwards.
 3. **Connect (Single or Multi-Device)**
    - Open Soundlink on both devices. On the same Wi-Fi or USB connection, devices appear automatically: tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
    - The first time, a six-digit code appears on both screens. If it is the same, tap **Allow** on the phone.
@@ -67,7 +69,8 @@ Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2
 - **Core (`crates/soundlink-core`)**: `#![no_std]` SIMD DSP/VAD kernels, 512-pt FFT 22-band Bark MCRA spectral voice denoiser + 2.5 ms keyboard transient suppressor, 4:1 IMA ADPCM codec, UDP protocol encrypted with X25519 and ChaCha20-Poly1305 (written here, checked against the test vectors of the RFCs), lock-free SPSC jitter ring that adapts to the network, clock comparison for the delay measurement, shared design tokens, UI components + spring motion engine, and static KO/EN localization.
 - **Windows (`crates/soundlink-pc`)**: Persistent DIB backbuffer + corner-only SDF renderer with adaptive 1 ms active timer, Per-Monitor DPI V2, lock-free 4-channel real-time WASAPI `IAudioClient3` mixer + MMCSS `"Pro Audio"`, `GetAdaptersAddresses` IPv4 enumeration, `HKCU\...\Run` startup integration, and pure-Rust COFF `.rsrc` icon embedding.
 - **Android (`crates/soundlink-mobile`)**: `ANativeActivity`, microphone foreground service with native methods only, `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
-- **Android service class (`crates/soundlink-dex`)**: Android starts a service by its class name, so the APK needs one class. This build tool writes it as a `classes.dex` of less than 1 KB. The class has no logic, and all its methods are implemented in `soundlink-mobile`.
+- **Android classes (`crates/soundlink-dex`)**: Android starts the microphone service and reports the result of an update by class name, so the APK needs two classes. This build tool writes them as a `classes.dex` of about 1 KB. They have no logic, and all their methods are implemented in `soundlink-mobile`.
+- **Updates**: The apps read the latest release from the GitHub API with the HTTPS client of the system (WinHTTP or `HttpURLConnection`) and compare the SHA-256 of the download with the one GitHub lists. Android also checks that the signature of the new version matches.
 - **Layout checks (`crates/soundlink-uicheck`)**: The tests draw every screen of both apps in Korean and English at several scales. They fail when text is cut off, items overlap or touch, or edges miss each other by a few pixels. Set `SOUNDLINK_SHOTS` to a folder to keep the pictures.
 
 ```powershell

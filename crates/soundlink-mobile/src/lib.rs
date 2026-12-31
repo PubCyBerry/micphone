@@ -15,9 +15,9 @@
 
 #[cfg(target_os = "android")]
 mod aaudio;
+#[cfg(any(target_os = "android", test))]
+mod app;
 pub mod font_renderer;
-#[cfg(target_os = "android")]
-mod native_app;
 pub mod ttf;
 
 #[cfg(target_os = "android")]
@@ -604,7 +604,7 @@ unsafe extern "C" fn aaudio_error_callback(
 /// The UI thread handles what the network and audio threads leave in `SHARED`.
 fn wake_ui() {
     #[cfg(target_os = "android")]
-    native_app::wake_ui();
+    app::android::wake_ui();
 }
 
 fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {

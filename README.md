@@ -24,6 +24,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
 - **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, screen-off background support, and built-in loopback test.
+- **Explained Options**: A `(?)` button on each card says in one or two sentences what its options do.
 - **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address.
 - **Fluid, Calm Interface (EN / 한국어)**: One white and cobalt design on both platforms with **light and dark modes** that follow the system, hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery), and automatic **English & 한국어** localization.
 

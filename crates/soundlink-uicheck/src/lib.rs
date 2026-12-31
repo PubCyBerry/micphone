@@ -23,9 +23,16 @@ pub enum Align {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Plain,
+    Card,
+    Button,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
-    Shape { control: bool },
+    Shape { role: Role },
     Icon,
     Text { text: String, align: Align, missing: i32 },
 }
@@ -65,15 +72,24 @@ pub fn record(draw: impl FnOnce()) -> Recording {
 
 /// A filled area: card, button, field, switch or anything else that text must stay in or out of.
 pub fn shape(rc: Rect) {
-    push(Kind::Shape { control: false }, rc);
+    push(Kind::Shape { role: Role::Plain }, rc);
 }
 
-/// Marks the shape drawn at `rc` as something to press.
-pub fn control(rc: Rect) {
+/// Marks the shape drawn at `rc` as a card, which keeps its content away from its edges.
+pub fn card(rc: Rect) {
+    set_role(rc, Role::Card);
+}
+
+/// Marks the shape drawn at `rc` as a button.
+pub fn button(rc: Rect) {
+    set_role(rc, Role::Button);
+}
+
+fn set_role(rc: Rect, to: Role) {
     CURRENT.with_borrow_mut(|r| {
         let found = r.iter_mut().flat_map(|r| r.items.iter_mut().rev()).find(|i| i.ink == rc);
-        if let Some(Kind::Shape { control }) = found.map(|i| &mut i.kind) {
-            *control = true;
+        if let Some(Kind::Shape { role }) = found.map(|i| &mut i.kind) {
+            *role = to;
         }
     });
 }
@@ -180,7 +196,8 @@ impl Recording {
         let px = |v: f32| v * rules.unit;
         let mut out = Vec::new();
         let parents: Vec<_> = (0..self.items.len()).map(|i| self.parent(i)).collect();
-        let is_card = |i: usize| self.items[i].is_shape() && parents[i].is_none() && self.items[i].ink.w() * 2 > rules.window.w();
+        let has_role = |i: usize, role| self.items[i].kind == (Kind::Shape { role });
+        let is_card = |i: usize| has_role(i, Role::Card);
 
         for (i, it) in self.items.iter().enumerate() {
             if let Kind::Text { text, missing, .. } = &it.kind {
@@ -246,7 +263,7 @@ impl Recording {
         let mut buttons: Vec<(&str, Rect)> = Vec::new();
         for (i, it) in self.items.iter().enumerate() {
             let (Kind::Text { text, .. }, Some(p)) = (&it.kind, parents[i]) else { continue };
-            if self.items[p].kind == (Kind::Shape { control: true }) {
+            if has_role(p, Role::Button) {
                 let rc = self.items[p].ink;
                 match buttons.iter().find(|(t, _)| t == text) {
                     Some((_, first)) if (first.w() - rc.w()).abs() > 1 || (first.h() - rc.h()).abs() > 1 => {
@@ -298,37 +315,42 @@ mod tests {
         text(Rect::new(x, y, x + 100, y + 20), s, width, 12, Align::Left);
     }
 
-    fn button(rc: Rect, s: &str) {
-        shape(rc);
-        control(rc);
-        text(rc, s, 30, 12, Align::Center);
-    }
-
     #[test]
     fn a_tidy_card_passes() {
         let found = check(|| {
-            shape(Rect::new(10, 10, 390, 100));
-            shape(Rect::new(10, 112, 390, 200));
+            for rc in [Rect::new(10, 10, 390, 100), Rect::new(10, 112, 390, 200)] {
+                shape(rc);
+                card(rc);
+            }
             label(26, 20, "Title", 40);
             label(26, 60, "Name", 60);
-            button(Rect::new(294, 54, 374, 86), "Connect");
+            shape(Rect::new(294, 54, 374, 86));
+            text(Rect::new(294, 54, 374, 86), "Connect", 50, 12, Align::Center);
         });
         assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]
     fn finds_each_kind_of_mistake() {
-        let card = || shape(Rect::new(10, 10, 390, 190));
+        let card_at = |y0, y1| {
+            shape(Rect::new(10, y0, 390, y1));
+            card(Rect::new(10, y0, 390, y1));
+        };
+        let button = |rc, s| {
+            shape(rc);
+            button(rc);
+            text(rc, s, 30, 12, Align::Center);
+        };
         let cases: [(&str, &dyn Fn()); 9] = [
             ("cut off by 1 px", &|| label(26, 20, "Too long", 101)),
             ("outside the window", &|| label(390, 20, "Edge", 40)),
-            ("too close to the edge", &|| { card(); label(20, 60, "Near the border", 40) }),
+            ("too close to the edge", &|| { card_at(10, 190); label(20, 60, "Near the border", 40) }),
             ("overlap", &|| { label(26, 20, "One", 60); label(80, 20, "Two", 60) }),
             ("only 2.0 px between", &|| { label(26, 20, "Title", 60); label(88, 20, "Time", 20) }),
             ("left edges are 2 px apart", &|| { label(26, 20, "One", 60); label(28, 60, "Two", 60) }),
             ("not on one line", &|| { label(26, 20, "One", 60); label(120, 22, "Two", 60) }),
             ("\"Go\" is 80x32", &|| { button(Rect::new(26, 20, 106, 52), "Go"); button(Rect::new(200, 80, 288, 112), "Go") }),
-            ("uneven distances", &|| for (y0, y1) in [(0, 50), (62, 100), (110, 150)] { shape(Rect::new(10, y0, 390, y1)) }),
+            ("uneven distances", &|| for (y0, y1) in [(0, 50), (62, 100), (110, 150)] { card_at(y0, y1) }),
         ];
         for (want, draw) in cases {
             let found = check(draw);

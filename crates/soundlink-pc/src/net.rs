@@ -560,7 +560,8 @@ fn serve(sock: &UdpSocket, port: u16) {
     let mut beacon_seq: u32 = 1;
 
     while STATE.running.load(Ordering::Relaxed) {
-        let now = monotonic_ms();
+        // 0 stands for "never" in the slots.
+        let now = monotonic_ms().max(1);
         // Keep discovering additional phones/tablets even while 1..3 devices are already connected!
         let interval = if list_connected_sources().is_empty() { 2500 } else { 4000 };
         if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= interval {

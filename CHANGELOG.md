@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.9.0](https://github.com/PubCyBerry/soundlink/compare/v0.8.0...v0.9.0) (2026-12-31)
+
+
+### Features
+
+* **core:** add the update schedule and its texts ([19a1156](https://github.com/PubCyBerry/soundlink/commit/19a11567c697d3123af4a9f2ff28904fb7291037))
+* **core:** add X25519, ChaCha20-Poly1305 and HMAC-SHA256 ([cc8d7be](https://github.com/PubCyBerry/soundlink/commit/cc8d7be9397a5066d8ea401b1a93cf24928c7862))
+* encrypt connections and ask on the phone before a new PC connects ([46e3cd6](https://github.com/PubCyBerry/soundlink/commit/46e3cd6bb93c891b5d42e4d109caf306a8fae864))
+* encrypt connections and ask on the phone before a new PC connects ([7f3726b](https://github.com/PubCyBerry/soundlink/commit/7f3726b7e3a370518d13395b0b84a3cd345ebbd5))
+* find and install new versions ([7cec2d0](https://github.com/PubCyBerry/soundlink/commit/7cec2d051b134f5959265f954c3e2c5a5fea9e2a))
+* measure the delay from the microphone to the PC output ([2109512](https://github.com/PubCyBerry/soundlink/commit/21095121f29e5e59bea296131845706ef1cc8b95))
+* **mobile:** find and install new versions ([7a8aa9d](https://github.com/PubCyBerry/soundlink/commit/7a8aa9d4a1fe9c5d592d25209e2ab73de5e8a985))
+* **pc:** add a shortcut that mutes from any window ([0b7b05f](https://github.com/PubCyBerry/soundlink/commit/0b7b05f807f075777c289b0fd25064cedacb43df))
+* **pc:** add a shortcut that mutes from any window ([effc992](https://github.com/PubCyBerry/soundlink/commit/effc99208ce77fc3a61759b577ccbdaf01efcbd0))
+* **pc:** find and install new versions ([bf02242](https://github.com/PubCyBerry/soundlink/commit/bf0224223efbaab9f68769f18f1de93483dd6e3e))
+
+
+### Bug Fixes
+
+* **pc:** count a phone that connects within the first millisecond ([0ec2dbd](https://github.com/PubCyBerry/soundlink/commit/0ec2dbd4bc2d0228c746cd7909f34b58925af20e))
+
+
+### Performance Improvements
+
+* shorten the delay and show it in both apps ([5abb008](https://github.com/PubCyBerry/soundlink/commit/5abb0081928d181100a9d9bd39010505bea0ff76))
+* shorten the delay from the microphone to the PC output ([07fa01a](https://github.com/PubCyBerry/soundlink/commit/07fa01ac41fceca72e10b187873a950b54fb4744))
+
 ## [0.8.0](https://github.com/PubCyBerry/soundlink/compare/v0.7.0...v0.8.0) (2026-12-31)
 
 

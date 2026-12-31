@@ -70,6 +70,22 @@ pub struct Strings {
     pub mob_device_name: &'static str,
     pub toast_name_saved: &'static str,
 
+    // Updates. `{}` stands for a version
+    pub update_title: &'static str,
+    pub update_new: &'static str,
+    pub update_auto: &'static str,
+    pub update_check: &'static str,
+    pub update_checking: &'static str,
+    pub update_latest: &'static str,
+    pub update_install: &'static str,
+    pub update_installing: &'static str,
+    pub update_retry: &'static str,
+    pub update_found: &'static str,
+    pub update_where: &'static str,
+    pub update_done: &'static str,
+    pub update_reopen: &'static str,
+    pub toast_update_failed: &'static str,
+
     // PC Player tab
     pub pc_audio_output: &'static str,
     pub pc_virtual_mic: &'static str,
@@ -233,6 +249,9 @@ pub struct Strings {
     pub about_screen_off: &'static str,
     pub about_battery: &'static str,
     pub about_known_pcs: &'static str,
+    pub about_update: &'static str,
+    pub about_auto_pc: &'static str,
+    pub about_auto_phone: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -256,6 +275,21 @@ pub const EN: Strings = Strings {
     pc_device_name: "This PC's Name",
     mob_device_name: "Name",
     toast_name_saved: "Saved device name",
+
+    update_title: "Updates",
+    update_new: "New version",
+    update_auto: "Automatic updates",
+    update_check: "Check",
+    update_checking: "Checking",
+    update_latest: "Up to date",
+    update_install: "Install {}",
+    update_installing: "Installing",
+    update_retry: "Try again",
+    update_found: "Version {} is available",
+    update_where: "Install it in the settings",
+    update_done: "Updated to version {}",
+    update_reopen: "Tap to open the app again",
+    toast_update_failed: "Could not get the new version",
 
     pc_audio_output: "Output",
     pc_virtual_mic: "Virtual Mic",
@@ -412,6 +446,9 @@ pub const EN: Strings = Strings {
     about_screen_off: "Keeps sending while the screen is off.",
     about_battery: "Keeps Android from pausing the app.",
     about_known_pcs: "They connect without asking again.\nForget them to be asked again.",
+    about_update: "Asks GitHub for a new version once a day.\nTells you when there is one.",
+    about_auto_pc: "Installs while the window is closed.\nWaits while a phone is connected.",
+    about_auto_phone: "Installs while the app is not in use.\nOpen the app again afterwards.",
 };
 
 pub const KO: Strings = Strings {
@@ -435,6 +472,21 @@ pub const KO: Strings = Strings {
     pc_device_name: "이 PC의 이름",
     mob_device_name: "기기 이름",
     toast_name_saved: "기기 이름을 저장했습니다",
+
+    update_title: "업데이트",
+    update_new: "새 버전",
+    update_auto: "자동 업데이트",
+    update_check: "확인",
+    update_checking: "확인 중",
+    update_latest: "최신 버전",
+    update_install: "{} 설치",
+    update_installing: "설치 중",
+    update_retry: "다시 시도",
+    update_found: "새 버전이 나왔습니다 ({})",
+    update_where: "설정에서 설치할 수 있습니다",
+    update_done: "{} 버전으로 업데이트했습니다",
+    update_reopen: "눌러서 앱을 다시 엽니다",
+    toast_update_failed: "새 버전을 받지 못했습니다",
 
     pc_audio_output: "출력",
     pc_virtual_mic: "가상 마이크",
@@ -591,6 +643,9 @@ pub const KO: Strings = Strings {
     about_screen_off: "화면이 꺼져도 소리를 계속 보냅니다.",
     about_battery: "Android가 앱을 멈추지 않게 합니다.",
     about_known_pcs: "다시 묻지 않고 연결하는 PC입니다.\n해제하면 다음에 연결할 때 다시 물어봅니다.",
+    about_update: "하루에 한 번 GitHub에서 새 버전을 찾습니다.\n새 버전이 있으면 알려 줍니다.",
+    about_auto_pc: "창이 닫혀 있을 때 설치합니다.\n연결된 기기가 있으면 기다립니다.",
+    about_auto_phone: "앱을 쓰지 않을 때 설치합니다.\n설치한 뒤에는 앱을 다시 열어야 합니다.",
 };
 
 #[inline]
@@ -637,6 +692,9 @@ mod tests {
             s.about_screen_off,
             s.about_battery,
             s.about_known_pcs,
+            s.about_update,
+            s.about_auto_pc,
+            s.about_auto_phone,
         ];
         // The narrowest column is 266 dp wide with 12 dp text. Hangul is twice as wide as Latin.
         let width = |line: &str| line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();

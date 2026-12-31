@@ -43,6 +43,7 @@ pub enum Icon {
     AutoStart,
     Reconnect,
     Refresh,
+    Download,
     ScreenOff,
     Theme,
     Globe,
@@ -279,6 +280,9 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
         Icon::Refresh => const { Arc::new(11.8, 12.6, 6.4, -46.0, 236.0, STROKE) }
             .sdf(x, y)
             .min(path(&[(16.6, 4.4), (16.3, 8.0), (12.7, 8.2)])),
+        Icon::Download => line((12.0, 4.8), (12.0, 14.8))
+            .min(path(&[(8.0, 11.0), (12.0, 15.0), (16.0, 11.0)]))
+            .min(line((5.6, 19.0), (18.4, 19.0))),
         Icon::ScreenOff => {
             let slash = seg(x, y, (5.0, 5.0), (19.0, 19.0), 1.1);
             icon_sdf(Icon::Phone, x, y).max(-(slash - 1.3)).min(slash)
@@ -375,12 +379,12 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 41] = [
+    const ALL: [Icon; 42] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
         Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::Minimize, Icon::Close,
         Icon::AutoStart,
-        Icon::Reconnect, Icon::Refresh, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
+        Icon::Reconnect, Icon::Refresh, Icon::Download, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
         Icon::Previous, Icon::Next, Icon::Wifi,
         Icon::Usb, Icon::Shield, Icon::Help, Icon::Hash,

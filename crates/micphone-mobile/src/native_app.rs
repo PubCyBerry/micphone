@@ -1,8 +1,11 @@
 //! 100% Pure Rust + AArch64 NEON `ANativeActivity` for Android 13+ (`arm64-v8a`).
 //!
-//! - Shared design tokens (`micphone_core::design`) & static KO/EN i18n (`micphone_core::i18n`)
-//! - Native Android Skia glyph cache via `libjnigraphics.so` (full Korean Hangul + Latin + real 600 SemiBold, <100 KB RAM)
-//! - Silky 60 FPS spring physics for every interaction & transition, dropping to `ALooper_pollOnce(-1)` (0.00% CPU) when idle/off
+//! - Hardware display Vsync pacing via `AChoreographer_postFrameCallback64` (locked 120 Hz on S25 while animating,
+//!   dropping straight to `ALooper_pollOnce(500)` / `-1` for 0.00% idle battery usage)
+//! - Corner-only SDF + clipped momentum scrolling + authentic press-on-down / fire-on-up touch physics
+//! - Multi-PC simulcast toggle list (`1 Phone -> up to 4 PCs`), Audio Quality (`16/24/48 kHz`),
+//!   Uncompressed PCM16 toggle, Latency (`5/10/20 ms`), Ambient Noise Removal, and Keyboard Sound Suppression
+//! - Native Android Skia glyph cache via `libjnigraphics.so` (full Korean + Latin + real 600 SemiBold)
 //! - Zero Java, zero Kotlin, zero `classes.dex` (`android:hasCode="false"`)
 
 #![cfg(target_os = "android")]
@@ -12,20 +15,24 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use micphone_core::design::{approach, ease_out_cubic, palette, radius, Spring};
 use micphone_core::i18n::{strings, Lang, LangPref, Strings};
+use micphone_core::protocol::DEFAULT_UDP_PORT;
 
 use crate::font_renderer::{FrameCanvas, UiRect};
 use crate::ttf::{CachedGlyph, TtfFont};
 use crate::{
-    poll_discovery_internal, read_telemetry_internal, set_dtx_enabled_internal,
-    set_gain_and_gate_internal, set_muted_internal, start_discovery_internal, start_engine,
-    stop_discovery_internal, stop_engine, PowerMode, SHARED,
+    active_targets_internal, list_discovered_pcs_internal, read_telemetry_internal,
+    send_bye_to_pc_internal, set_active_targets_internal, set_denoise_internal,
+    set_dtx_enabled_internal, set_gain_and_gate_internal, set_muted_internal,
+    set_uncompressed_internal, start_discovery_internal, start_engine_multi,
+    stop_discovery_internal, stop_engine, take_pending_invite_internal, DiscoveredPc,
+    StreamConfig, MAX_PC_TARGETS, SHARED,
 };
 
 // ============================================================================
@@ -101,6 +108,8 @@ pub type ANativeWindow = c_void;
 pub type AInputQueue = c_void;
 pub type AInputEvent = c_void;
 pub type ALooper = c_void;
+pub type AChoreographer = c_void;
+type AChoreographer_frameCallback64 = unsafe extern "C" fn(frame_time_nanos: i64, data: *mut c_void);
 
 #[repr(C)]
 struct ANativeWindow_Buffer {
@@ -135,6 +144,13 @@ extern "C" {
     fn ALooper_prepare(opts: i32) -> *mut ALooper;
     fn ALooper_addFd(looper: *mut ALooper, fd: i32, ident: i32, events: i32, callback: *const c_void, data: *mut c_void) -> i32;
     fn ALooper_pollOnce(timeout_millis: i32, out_fd: *mut i32, out_events: *mut i32, out_data: *mut *mut c_void) -> i32;
+
+    fn AChoreographer_getInstance() -> *mut AChoreographer;
+    fn AChoreographer_postFrameCallback64(
+        choreographer: *mut AChoreographer,
+        callback: AChoreographer_frameCallback64,
+        data: *mut c_void,
+    );
 
     fn AInputQueue_attachLooper(queue: *mut AInputQueue, looper: *mut ALooper, ident: i32, callback: *const c_void, data: *mut c_void);
     fn AInputQueue_detachLooper(queue: *mut AInputQueue);
@@ -187,6 +203,14 @@ extern "C" {
     fn __system_property_get(name: *const u8, value: *mut u8) -> i32;
 }
 
+static VSYNC_FIRED: AtomicBool = AtomicBool::new(false);
+static VSYNC_ARMED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn choreographer_vsync_cb(_frame_time_nanos: i64, _data: *mut c_void) {
+    VSYNC_FIRED.store(true, Ordering::Release);
+    VSYNC_ARMED.store(false, Ordering::Release);
+}
+
 fn detect_android_locale() -> Lang {
     let keys: [&[u8]; 2] = [b"persist.sys.locale\0", b"ro.product.locale\0"];
     for key in keys {
@@ -206,7 +230,7 @@ fn detect_android_locale() -> Lang {
 }
 
 // ============================================================================
-// Minimal Raw C JNI OS Service & Native Skia Glyph Bridge (Zero Java Files!)
+// Raw C JNI OS Service & Native Skia Glyph Bridge (Zero Java Files!)
 // ============================================================================
 
 struct OsBridge {
@@ -349,7 +373,7 @@ unsafe fn jni_del_local(env: *mut JNIEnv, obj: jobject) {
 }
 
 // ============================================================================
-// Zero-Bloat Native Android Skia Glyph Rasterizer (Full Korean + Latin + 600 SemiBold)
+// Native Android Skia Glyph Rasterizer (Korean Hangul + Latin + 600 SemiBold)
 // ============================================================================
 
 const GLYPH_BMP_DIM: i32 = 160;
@@ -439,7 +463,6 @@ unsafe fn init_skia_glyph_engine() -> Option<SkiaGlyphState> {
     let cvs_args = [jvalue { l: bmp_loc }];
     let cvs_loc = jni_new_object(env, cvs_cls, m_cvs_ctor, cvs_args.as_ptr());
 
-    // ANTI_ALIAS_FLAG (1) | SUBPIXEL_TEXT_FLAG (128) = 129
     let p_flags = [jvalue { i: 129 }];
     let p_reg_loc = jni_new_object(env, pnt_cls, m_pnt_ctor, p_flags.as_ptr());
     let p_bld_loc = jni_new_object(env, pnt_cls, m_pnt_ctor, p_flags.as_ptr());
@@ -447,11 +470,10 @@ unsafe fn init_skia_glyph_engine() -> Option<SkiaGlyphState> {
         return None;
     }
 
-    let white = [jvalue { i: -1 }]; // 0xFFFFFFFF
+    let white = [jvalue { i: -1 }];
     jni_call_void(env, p_reg_loc, m_set_col, white.as_ptr());
     jni_call_void(env, p_bld_loc, m_set_col, white.as_ptr());
 
-    // Native Android 13+ variable weights: 400 (Regular) and 600 (SemiBold)
     if !m_tf_create.is_null() && !m_set_tf.is_null() {
         let tf_r_args = [jvalue { l: null_mut() }, jvalue { i: 400 }, jvalue { z: 0 }];
         let tf_r = jni_call_static_obj(env, tf_cls, m_tf_create, tf_r_args.as_ptr());
@@ -851,7 +873,7 @@ fn post_cmd_and_wait(cmd: AppCmd) {
         unsafe {
             let _ = write(h.cmd_write_fd, b.as_ptr().cast(), 1);
         }
-        let _ = h.sync_cv.wait_timeout_while(g, std::time::Duration::from_millis(500), |seq| *seq == before);
+        let _ = h.sync_cv.wait_timeout_while(g, Duration::from_millis(500), |seq| *seq == before);
     }
 }
 
@@ -864,7 +886,7 @@ fn signal_sync_ack() {
 }
 
 // ============================================================================
-// Mobile UI Model, Spring Motion Engine & Localization
+// Mobile UI Model, Spring Motion Engine, Multi-PC Targets & Audio Config
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -903,15 +925,18 @@ enum TouchAction {
     Tab(MobileTab),
     ToggleStream,
     ToggleMute,
-    CycleMode,
-    ConnectDiscovered,
+    TogglePcTarget(Ipv4Addr, u16),
     OpenKeypad(KeypadTarget),
     CloseKeypad,
     KeyChar(char),
     KeyBackspace,
     KeyClear,
     Drag(DragSlider),
-    SetPowerMode(i32),
+    SetSampleRate(u32),
+    ToggleUncompressed,
+    SetFrameMs(u32),
+    SetDenoiseLevel(u8),
+    ToggleKeyboardSuppress,
     ToggleVoiceDsp,
     ToggleDtxSleep,
     ToggleAutoStart,
@@ -927,15 +952,19 @@ struct MobileMotion {
     tab_enter: f32,
     tab_dir: f32,
     lang_pill: Spring,
+    sr_pill: Spring,
+    buf_pill: Spring,
+    denoise_pill: Spring,
     orb_live: Spring,
     orb_muted: Spring,
     orb_scale: Spring,
+    sw_uncomp: Spring,
+    sw_kb: Spring,
     sw_dsp: Spring,
     sw_dtx: Spring,
     sw_autostart: Spring,
     sw_autoaccept: Spring,
     sw_wakelock: Spring,
-    radio_anim: [Spring; 3],
     keypad_anim: Spring,
     drag_halo: Spring,
     press_anim: Spring,
@@ -947,6 +976,13 @@ struct MobileMotion {
     pulse_phase: f32,
 }
 
+#[derive(Clone)]
+struct SavedPc {
+    ip: Ipv4Addr,
+    port: u16,
+    name: String,
+}
+
 struct AppUiModel {
     os_lang: Lang,
     lang_pref: LangPref,
@@ -955,20 +991,34 @@ struct AppUiModel {
     last_keypad: KeypadTarget,
     dragging: DragSlider,
     pressed: Option<TouchAction>,
+    touch_down_pos: Option<(i32, i32)>,
+    touch_last_y: i32,
+    touch_last_time: Instant,
+    touch_scrolling: bool,
+    scroll_y: f32,
+    scroll_vel: f32,
+    max_scroll: f32,
+    last_win_w: i32,
+    last_content_y0: i32,
+    last_bbar_y0: i32,
+
     addr_input: String,
     pin_input: String,
-    power_mode: i32,
+    saved_pcs: Vec<SavedPc>,
+    active_pcs: Vec<(Ipv4Addr, u16)>,
+    discovered_pcs: Vec<DiscoveredPc>,
+
+    stream_cfg: StreamConfig,
+    denoise_level: u8,
+    keyboard_suppress: bool,
     gain_pct: i32,
     gate_peak: i32,
-    voice_dsp: bool,
     dtx_enabled: bool,
     auto_start_on_launch: bool,
     auto_accept_pc: bool,
     use_wakelock: bool,
     battery_ok: bool,
-    discovered_ip: Option<Ipv4Addr>,
-    discovered_port: u16,
-    discovered_pc_name: String,
+
     phone_ips: Vec<(&'static str, Ipv4Addr)>,
     zones: Vec<(UiRect, TouchAction)>,
     vol_rect: UiRect,
@@ -978,6 +1028,37 @@ struct AppUiModel {
     did_auto_start: bool,
     toast_msg: String,
     anim: MobileMotion,
+}
+
+fn parse_ip_port(raw: &str) -> Option<(Ipv4Addr, u16)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((ip_s, port_s)) = s.split_once(':') {
+        let ip = ip_s.trim().parse::<Ipv4Addr>().ok()?;
+        let port = port_s.trim().parse::<u16>().unwrap_or(DEFAULT_UDP_PORT).max(1);
+        Some((ip, port))
+    } else {
+        let ip = s.parse::<Ipv4Addr>().ok()?;
+        Some((ip, DEFAULT_UDP_PORT))
+    }
+}
+
+fn sr_index(sr: u32) -> f32 {
+    match sr {
+        16_000 => 0.0,
+        24_000 => 1.0,
+        _ => 2.0,
+    }
+}
+
+fn fms_index(fms: u32) -> f32 {
+    match fms {
+        5 => 0.0,
+        10 => 1.0,
+        _ => 2.0,
+    }
 }
 
 impl AppUiModel {
@@ -997,15 +1078,6 @@ impl AppUiModel {
         self.anim.toast_anim.set_target(1.0);
     }
 
-    fn mode_short_label(&self) -> &'static str {
-        let tr = self.tr();
-        match self.power_mode {
-            0 => tr.mob_mode_eco_short,
-            2 => tr.mob_mode_low_short,
-            _ => tr.mob_mode_bal_short,
-        }
-    }
-
     fn press_for(&self, act: TouchAction) -> f32 {
         if self.pressed == Some(act) {
             self.anim.press_anim.value
@@ -1014,16 +1086,71 @@ impl AppUiModel {
         }
     }
 
+    fn upsert_saved_pc(&mut self, ip: Ipv4Addr, port: u16, name: Option<String>) {
+        if let Some(p) = self.saved_pcs.iter_mut().find(|x| x.ip == ip) {
+            p.port = port;
+            if let Some(n) = name {
+                if !n.is_empty() {
+                    p.name = n;
+                }
+            }
+        } else {
+            let n = name.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("PC ({ip})"));
+            if self.saved_pcs.len() >= 6 {
+                self.saved_pcs.remove(0);
+            }
+            self.saved_pcs.push(SavedPc { ip, port, name: n });
+        }
+    }
+
+    fn activate_pc(&mut self, ip: Ipv4Addr, port: u16) {
+        if let Some(existing) = self.active_pcs.iter_mut().find(|(eip, _)| *eip == ip) {
+            existing.1 = port;
+        } else {
+            if self.active_pcs.len() >= MAX_PC_TARGETS {
+                self.active_pcs.remove(0);
+            }
+            self.active_pcs.push((ip, port));
+        }
+    }
+
+    fn is_pc_active(&self, ip: Ipv4Addr) -> bool {
+        self.active_pcs.iter().any(|(aip, _)| *aip == ip)
+    }
+
+    /// Unified list of discovered + saved PCs for 1-tap multi-PC selection.
+    fn unified_pcs(&self) -> Vec<(Ipv4Addr, u16, String, bool)> {
+        let mut out: Vec<(Ipv4Addr, u16, String, bool)> = Vec::new();
+        for d in &self.discovered_pcs {
+            out.push((d.ip, d.port, d.name.clone(), true));
+        }
+        for s in &self.saved_pcs {
+            if !out.iter().any(|(ip, _, _, _)| *ip == s.ip) {
+                out.push((s.ip, s.port, s.name.clone(), false));
+            }
+        }
+        for &(ip, port) in &self.active_pcs {
+            if !out.iter().any(|(eip, _, _, _)| *eip == ip) {
+                out.push((ip, port, format!("PC ({ip})"), false));
+            }
+        }
+        out
+    }
+
     fn load(data_dir: PathBuf) -> Self {
         let config_file = data_dir.join("micphone_cfg.txt");
         let os_lang = detect_android_locale();
         let mut lang_pref = LangPref::Auto;
         let mut addr_input = String::new();
         let mut pin_input = String::new();
-        let mut power_mode = 1i32;
+        let mut active_pcs: Vec<(Ipv4Addr, u16)> = Vec::new();
+        let mut saved_pcs: Vec<SavedPc> = Vec::new();
+
+        let mut stream_cfg = StreamConfig::default();
+        let mut denoise_level = 0u8;
+        let mut keyboard_suppress = false;
         let mut gain_pct = 100i32;
         let mut gate_peak = 180i32;
-        let mut voice_dsp = true;
         let mut dtx_enabled = true;
         let mut auto_start_on_launch = false;
         let mut auto_accept_pc = true;
@@ -1034,12 +1161,47 @@ impl AppUiModel {
                 if let Some((k, v)) = line.split_once('=') {
                     match k {
                         "lang" => lang_pref = LangPref::from_str(v),
-                        "addr" => addr_input = v.to_string(),
+                        "addr" => {
+                            for part in v.split(',') {
+                                if let Some((ip, port)) = parse_ip_port(part) {
+                                    if active_pcs.len() < MAX_PC_TARGETS && !active_pcs.iter().any(|(x, _)| *x == ip) {
+                                        active_pcs.push((ip, port));
+                                    }
+                                    if !saved_pcs.iter().any(|x| x.ip == ip) {
+                                        saved_pcs.push(SavedPc { ip, port, name: format!("PC ({ip})") });
+                                    }
+                                }
+                            }
+                            if let Some((ip, port)) = active_pcs.first() {
+                                addr_input = format!("{ip}:{port}");
+                            }
+                        }
+                        "saved_pcs" => {
+                            for part in v.split(',') {
+                                if let Some((ip, port)) = parse_ip_port(part) {
+                                    if !saved_pcs.iter().any(|x| x.ip == ip) && saved_pcs.len() < 6 {
+                                        saved_pcs.push(SavedPc { ip, port, name: format!("PC ({ip})") });
+                                    }
+                                }
+                            }
+                        }
                         "pin" => pin_input = v.to_string(),
-                        "mode" => power_mode = v.parse().unwrap_or(1).clamp(0, 2),
+                        "sr" => stream_cfg.sample_rate = v.parse().unwrap_or(48_000),
+                        "uncomp" => stream_cfg.uncompressed = v == "1",
+                        "fms" => stream_cfg.frame_ms = v.parse().unwrap_or(10),
+                        "mode" => {
+                            // Backward-compatible migration from v0.4.0 presets
+                            match v.parse::<i32>().unwrap_or(1) {
+                                0 => { stream_cfg.sample_rate = 24_000; stream_cfg.uncompressed = false; stream_cfg.frame_ms = 20; }
+                                2 => { stream_cfg.sample_rate = 48_000; stream_cfg.uncompressed = true; stream_cfg.frame_ms = 5; }
+                                _ => {}
+                            }
+                        }
+                        "denoise" => denoise_level = v.parse::<u8>().unwrap_or(0).min(2),
+                        "kb" => keyboard_suppress = v == "1",
                         "gain" => gain_pct = v.parse().unwrap_or(100).clamp(25, 300),
                         "gate" => gate_peak = v.parse().unwrap_or(180).clamp(0, 1500),
-                        "dsp" => voice_dsp = v == "1",
+                        "dsp" => stream_cfg.voice_dsp = v == "1",
                         "dtx" => dtx_enabled = v == "1",
                         "autostart" => auto_start_on_launch = v == "1",
                         "auto" => auto_accept_pc = v == "1",
@@ -1049,8 +1211,11 @@ impl AppUiModel {
                 }
             }
         }
+        stream_cfg = stream_cfg.sanitized();
         set_gain_and_gate_internal(gain_pct, gate_peak);
         set_dtx_enabled_internal(dtx_enabled);
+        set_uncompressed_internal(stream_cfg.uncompressed);
+        set_denoise_internal(denoise_level, keyboard_suppress);
 
         let lp = match lang_pref {
             LangPref::Auto => 0.0,
@@ -1063,19 +1228,19 @@ impl AppUiModel {
             tab_enter: 1.0,
             tab_dir: 1.0,
             lang_pill: Spring::control(lp),
+            sr_pill: Spring::control(sr_index(stream_cfg.sample_rate)),
+            buf_pill: Spring::control(fms_index(stream_cfg.frame_ms)),
+            denoise_pill: Spring::control(denoise_level as f32),
             orb_live: Spring::control(0.0),
             orb_muted: Spring::control(0.0),
             orb_scale: Spring::micro(1.0),
-            sw_dsp: Spring::control(if voice_dsp { 1.0 } else { 0.0 }),
+            sw_uncomp: Spring::control(if stream_cfg.uncompressed { 1.0 } else { 0.0 }),
+            sw_kb: Spring::control(if keyboard_suppress { 1.0 } else { 0.0 }),
+            sw_dsp: Spring::control(if stream_cfg.voice_dsp { 1.0 } else { 0.0 }),
             sw_dtx: Spring::control(if dtx_enabled { 1.0 } else { 0.0 }),
             sw_autostart: Spring::control(if auto_start_on_launch { 1.0 } else { 0.0 }),
             sw_autoaccept: Spring::control(if auto_accept_pc { 1.0 } else { 0.0 }),
             sw_wakelock: Spring::control(if use_wakelock { 1.0 } else { 0.0 }),
-            radio_anim: [
-                Spring::control(if power_mode == 0 { 1.0 } else { 0.0 }),
-                Spring::control(if power_mode == 1 { 1.0 } else { 0.0 }),
-                Spring::control(if power_mode == 2 { 1.0 } else { 0.0 }),
-            ],
             keypad_anim: Spring::nav(0.0),
             drag_halo: Spring::micro(0.0),
             press_anim: Spring::micro(0.0),
@@ -1087,7 +1252,6 @@ impl AppUiModel {
             pulse_phase: 0.0,
         };
 
-        // Prefer native Android Skia glyph engine (Korean Hangul + Latin + real 600 SemiBold)
         let font = Some(TtfFont::from_external(rasterize_android_skia_glyph));
 
         Self {
@@ -1098,22 +1262,33 @@ impl AppUiModel {
             last_keypad: KeypadTarget::None,
             dragging: DragSlider::None,
             pressed: None,
+            touch_down_pos: None,
+            touch_last_y: 0,
+            touch_last_time: Instant::now(),
+            touch_scrolling: false,
+            scroll_y: 0.0,
+            scroll_vel: 0.0,
+            max_scroll: 0.0,
+            last_win_w: 1080,
+            last_content_y0: 260,
+            last_bbar_y0: 2000,
             addr_input,
             pin_input,
-            power_mode,
+            saved_pcs,
+            active_pcs,
+            discovered_pcs: Vec::new(),
+            stream_cfg,
+            denoise_level,
+            keyboard_suppress,
             gain_pct,
             gate_peak,
-            voice_dsp,
             dtx_enabled,
             auto_start_on_launch,
             auto_accept_pc,
             use_wakelock,
             battery_ok: false,
-            discovered_ip: None,
-            discovered_port: 48765,
-            discovered_pc_name: String::new(),
             phone_ips: Vec::with_capacity(4),
-            zones: Vec::with_capacity(48),
+            zones: Vec::with_capacity(64),
             vol_rect: UiRect::new(0, 0, 0, 0),
             gate_rect: UiRect::new(0, 0, 0, 0),
             config_file,
@@ -1125,15 +1300,22 @@ impl AppUiModel {
     }
 
     fn save(&self) {
+        let active_str: Vec<String> = self.active_pcs.iter().map(|(ip, p)| format!("{ip}:{p}")).collect();
+        let saved_str: Vec<String> = self.saved_pcs.iter().map(|s| format!("{}:{}", s.ip, s.port)).collect();
         let data = format!(
-            "lang={}\naddr={}\npin={}\nmode={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\n",
+            "lang={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\n",
             self.lang_pref.as_str(),
-            self.addr_input,
+            active_str.join(","),
+            saved_str.join(","),
             self.pin_input,
-            self.power_mode,
+            self.stream_cfg.sample_rate,
+            if self.stream_cfg.uncompressed { 1 } else { 0 },
+            self.stream_cfg.frame_ms,
+            self.denoise_level,
+            if self.keyboard_suppress { 1 } else { 0 },
             self.gain_pct,
             self.gate_peak,
-            if self.voice_dsp { 1 } else { 0 },
+            if self.stream_cfg.voice_dsp { 1 } else { 0 },
             if self.dtx_enabled { 1 } else { 0 },
             if self.auto_start_on_launch { 1 } else { 0 },
             if self.auto_accept_pc { 1 } else { 0 },
@@ -1146,24 +1328,9 @@ impl AppUiModel {
         self.pin_input.trim().parse::<u32>().unwrap_or(0)
     }
 
-    fn parse_addr(&self) -> Option<(Ipv4Addr, u16)> {
-        let s = self.addr_input.trim();
-        if s.is_empty() {
-            return self.discovered_ip.map(|ip| (ip, self.discovered_port));
-        }
-        if let Some((ip_s, port_s)) = s.split_once(':') {
-            let ip = ip_s.trim().parse::<Ipv4Addr>().ok()?;
-            let port = port_s.trim().parse::<u16>().unwrap_or(48765).max(1);
-            Some((ip, port))
-        } else {
-            let ip = s.parse::<Ipv4Addr>().ok()?;
-            Some((ip, 48765))
-        }
-    }
-
     fn step_animations(&mut self) -> bool {
         let now = Instant::now();
-        let dt = now.duration_since(self.anim.last_tick).as_secs_f32().clamp(0.001, 0.050);
+        let dt = now.duration_since(self.anim.last_tick).as_secs_f32().clamp(0.002, 0.033);
         self.anim.last_tick = now;
 
         let streaming = SHARED.running.load(Ordering::Relaxed);
@@ -1174,24 +1341,43 @@ impl AppUiModel {
         let mut moving = false;
         moving |= self.anim.tab_pill.step(dt);
         if self.anim.tab_enter < 1.0 {
-            self.anim.tab_enter = (self.anim.tab_enter + dt * 4.6).min(1.0);
+            self.anim.tab_enter = (self.anim.tab_enter + dt * 5.0).min(1.0);
             moving = true;
         }
         moving |= self.anim.lang_pill.step(dt);
+        moving |= self.anim.sr_pill.step(dt);
+        moving |= self.anim.buf_pill.step(dt);
+        moving |= self.anim.denoise_pill.step(dt);
         moving |= self.anim.orb_live.step(dt);
         moving |= self.anim.orb_muted.step(dt);
         moving |= self.anim.orb_scale.step(dt);
+        moving |= self.anim.sw_uncomp.step(dt);
+        moving |= self.anim.sw_kb.step(dt);
         moving |= self.anim.sw_dsp.step(dt);
         moving |= self.anim.sw_dtx.step(dt);
         moving |= self.anim.sw_autostart.step(dt);
         moving |= self.anim.sw_autoaccept.step(dt);
         moving |= self.anim.sw_wakelock.step(dt);
-        for r in &mut self.anim.radio_anim {
-            moving |= r.step(dt);
-        }
         moving |= self.anim.keypad_anim.step(dt);
         moving |= self.anim.drag_halo.step(dt);
         moving |= self.anim.press_anim.step(dt);
+
+        // Smooth inertial scroll momentum decay
+        if !self.touch_scrolling && self.scroll_vel.abs() > 8.0 {
+            self.scroll_y = (self.scroll_y + self.scroll_vel * dt).clamp(0.0, self.max_scroll);
+            self.scroll_vel *= (-7.5 * dt).exp();
+            if self.scroll_y <= 0.0 || self.scroll_y >= self.max_scroll {
+                self.scroll_vel = 0.0;
+            }
+            moving = true;
+        } else if !self.touch_scrolling {
+            self.scroll_vel = 0.0;
+            if self.scroll_y > self.max_scroll {
+                let (ns, sm) = approach(self.scroll_y, self.max_scroll, 18.0, dt);
+                self.scroll_y = ns;
+                moving |= sm;
+            }
+        }
 
         if self.anim.toast_hold_sec > 0.0 {
             self.anim.toast_hold_sec = (self.anim.toast_hold_sec - dt).max(0.0);
@@ -1202,7 +1388,7 @@ impl AppUiModel {
         }
         moving |= self.anim.toast_anim.step(dt);
 
-        let (_, _, _, _, peak, _) = read_telemetry_internal();
+        let (_, _, _, _, _, peak, _) = read_telemetry_internal();
         let target_vu = if streaming && !muted {
             ((peak.min(1000) as f32) / 1000.0).powf(0.68)
         } else {
@@ -1233,8 +1419,16 @@ impl AppUiModel {
     }
 }
 
+fn push_clipped_zone(zones: &mut Vec<(UiRect, TouchAction)>, rc: UiRect, clip_y0: i32, clip_y1: i32, act: TouchAction) {
+    let y0 = rc.y0.max(clip_y0);
+    let y1 = rc.y1.min(clip_y1);
+    if y1 > y0 && rc.x1 > rc.x0 {
+        zones.push((UiRect::new(rc.x0, y0, rc.x1, y1), act));
+    }
+}
+
 // ============================================================================
-// Animated, Tokenized Mobile Frame Renderer
+// Animated, Tokenized Mobile Frame Renderer (Locked 120 Hz Hardware Vsync)
 // ============================================================================
 
 unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
@@ -1253,6 +1447,8 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
         width: buf.width,
         height: buf.height,
         stride: buf.stride,
+        clip_y0: 0,
+        clip_y1: buf.height,
     };
 
     cv.clear(palette::CANVAS);
@@ -1270,13 +1466,18 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     let pad = dp(16);
     let top_inset = dp(44);
     let nav_h = dp(58);
+    let content_y0 = top_inset + nav_h;
     let bottom_inset = dp(20);
     let bbar_h = dp(68);
     let bbar_y0 = h - bottom_inset - bbar_h;
 
+    ui.last_win_w = w;
+    ui.last_content_y0 = content_y0;
+    ui.last_bbar_y0 = bbar_y0;
+
     // Top Chrome Bar
-    cv.fill_rect(UiRect::new(0, 0, w, top_inset + nav_h), palette::CHROME);
-    cv.fill_rect(UiRect::new(0, top_inset + nav_h - 2, w, top_inset + nav_h), palette::BORDER);
+    cv.fill_rect(UiRect::new(0, 0, w, content_y0), palette::CHROME);
+    cv.fill_rect(UiRect::new(0, content_y0 - 2, w, content_y0), palette::BORDER);
 
     let logo = UiRect::new(pad, top_inset + dp(10), pad + dp(38), top_inset + dp(48));
     cv.fill_round_card(logo, palette::ACCENT, palette::ACCENT, dp(radius::MD) as f32);
@@ -1284,10 +1485,10 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     cv.draw_text_ttf(&mut ui.font, pad + dp(48), top_inset + dp(9), "MicPhone", fs_title, true, palette::TEXT_PRIMARY);
     cv.draw_text_ttf(&mut ui.font, pad + dp(48), top_inset + dp(34), tr.app_subtitle, fs_sub, false, palette::TEXT_TERTIARY);
 
-    // Status Pill with smooth color interpolation
+    // Status Pill
     let streaming = SHARED.running.load(Ordering::Relaxed);
     let muted = SHARED.muted.load(Ordering::Relaxed);
-    let (alive, dtx, _, rtt_tenths, _, _) = read_telemetry_internal();
+    let (alive, dtx, _, _, rtt_tenths, _, _) = read_telemetry_internal();
     let pill = UiRect::new(w - pad - dp(96), top_inset + dp(14), w - pad, top_inset + dp(44));
     let (p_bg, p_bd, p_dot, p_txt) = if streaming && muted {
         (palette::WARN_SOFT, palette::WARN_BORDER, palette::WARN, tr.mob_muted)
@@ -1302,17 +1503,21 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     cv.fill_circle((pill.x0 + dp(14)) as f32, ((pill.y0 + pill.y1) / 2) as f32, dp(4) as f32, p_dot);
     cv.draw_text_centered_ttf(&mut ui.font, UiRect::new(pill.x0 + dp(16), pill.y0, pill.x1 - dp(4), pill.y1), p_txt, fs_sub, true, palette::TEXT_PRIMARY);
 
-    // Directional smooth page entrance transition
-    let enter_eased = ease_out_cubic(ui.anim.tab_enter);
-    let dx = ((1.0 - enter_eased) * ui.anim.tab_dir * (dp(18) as f32)).round() as i32;
-    let alpha = 0.25 + 0.75 * enter_eased;
+    // Clipped Scrollable Tab Content Area
+    cv.set_clip_y(content_y0, bbar_y0);
 
-    let mut y = top_inset + nav_h + dp(14);
+    let enter_eased = ease_out_cubic(ui.anim.tab_enter);
+    let dx = ((1.0 - enter_eased) * ui.anim.tab_dir * (dp(16) as f32)).round() as i32;
+    let alpha = 0.28 + 0.72 * enter_eased;
+
+    let scroll_px = ui.scroll_y.round() as i32;
+    let start_y = content_y0 + dp(14) - scroll_px;
+    let mut y = start_y;
 
     match ui.tab {
         MobileTab::Connect => {
             // Card 1: Animated Hero Start/Stop Orb + Smooth VU + Quick Action Row
-            let hero_h = dp(254);
+            let hero_h = dp(248);
             let hero = UiRect::new(pad, y, w - pad, y + hero_h).offset(dx, 0);
             cv.fill_round_card_alpha(hero, palette::SURFACE, palette::BORDER, dp(radius::XL) as f32, alpha);
 
@@ -1321,8 +1526,8 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             let orb_sc = ui.anim.orb_scale.value.clamp(0.88, 1.04);
 
             let orb_cx = (w / 2 + dx) as f32;
-            let orb_cy = (y + dp(66)) as f32;
-            let orb_r = (dp(42) as f32) * orb_sc;
+            let orb_cy = (y + dp(64)) as f32;
+            let orb_r = (dp(41) as f32) * orb_sc;
 
             let breath = if streaming { (0.5 + 0.5 * ui.anim.pulse_phase.sin()) * (dp(5) as f32) } else { 0.0 };
             let peak_boost = ui.anim.vu_level * (dp(9) as f32);
@@ -1335,12 +1540,12 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             cv.fill_circle_alpha(orb_cx, orb_cy, orb_r + (dp(7) as f32) + breath * 0.5 + peak_boost * 0.5, inner_halo, alpha);
             cv.fill_circle_alpha(orb_cx, orb_cy, orb_r, orb_col, alpha);
 
-            let icon_s = (dp(33) as f32 * orb_sc).round() as i32;
+            let icon_s = (dp(32) as f32 * orb_sc).round() as i32;
             let orb_icon_rc = UiRect::new(
                 (orb_cx as i32) - icon_s / 2,
-                (orb_cy as i32) - dp(27),
+                (orb_cy as i32) - dp(26),
                 (orb_cx as i32) + icon_s / 2,
-                (orb_cy as i32) - dp(27) + icon_s,
+                (orb_cy as i32) - dp(26) + icon_s,
             );
             cv.draw_beacon_mic(orb_icon_rc, palette::KNOB, alpha);
 
@@ -1366,7 +1571,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 (orb_cx + orb_r + dp(10) as f32) as i32,
                 (orb_cy + orb_r + dp(10) as f32) as i32,
             );
-            ui.zones.push((orb_rc, TouchAction::ToggleStream));
+            push_clipped_zone(&mut ui.zones, orb_rc, content_y0, bbar_y0, TouchAction::ToggleStream);
 
             let st_title = if !streaming {
                 tr.mob_tap_start
@@ -1377,16 +1582,19 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             } else {
                 tr.mob_streaming
             };
-            cv.draw_text_centered_ttf_alpha(&mut ui.font, UiRect::new(pad + dp(12) + dx, y + dp(119), w - pad - dp(12) + dx, y + dp(143)), st_title, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            cv.draw_text_centered_ttf_alpha(&mut ui.font, UiRect::new(pad + dp(12) + dx, y + dp(115), w - pad - dp(12) + dx, y + dp(139)), st_title, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
+            let active_cnt = ui.active_pcs.len();
             let telemetry_line = if streaming {
                 let rtt_ms = (rtt_tenths as f32) / 10.0;
-                let link = if alive {
-                    if !ui.discovered_pc_name.is_empty() {
-                        ui.discovered_pc_name.clone()
-                    } else {
-                        tr.mob_connected_pc.to_string()
-                    }
+                let link = if active_cnt >= 2 {
+                    format!("{active_cnt} {}", tr.mob_streaming_to)
+                } else if alive {
+                    ui.discovered_pcs
+                        .iter()
+                        .find(|d| ui.is_pc_active(d.ip))
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| tr.mob_connected_pc.to_string())
                 } else {
                     tr.mob_sending.to_string()
                 };
@@ -1398,10 +1606,10 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             } else {
                 tr.mob_ready_sub.to_string()
             };
-            cv.draw_text_centered_ttf_alpha(&mut ui.font, UiRect::new(pad + dp(12) + dx, y + dp(144), w - pad - dp(12) + dx, y + dp(164)), &telemetry_line, fs_sub, false, palette::TEXT_SECONDARY, alpha);
+            cv.draw_text_centered_ttf_alpha(&mut ui.font, UiRect::new(pad + dp(12) + dx, y + dp(140), w - pad - dp(12) + dx, y + dp(160)), &telemetry_line, fs_sub, false, palette::TEXT_SECONDARY, alpha);
 
             // Smooth Animated VU Meter with Peak-Hold
-            let vu_rc = UiRect::new(pad + dp(16), y + dp(172), w - pad - dp(16), y + dp(192)).offset(dx, 0);
+            let vu_rc = UiRect::new(pad + dp(16), y + dp(168), w - pad - dp(16), y + dp(188)).offset(dx, 0);
             cv.fill_round_card_alpha(vu_rc, palette::WELL, palette::BORDER, dp(7) as f32, alpha);
             let segs = 30;
             let gap = dp(2).max(2);
@@ -1423,8 +1631,8 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                 cv.fill_round_card_alpha(sr, col, col, 2.5, alpha);
             }
 
-            // Smart Action Row with Press Feedback
-            let by = y + dp(202);
+            // Smart Action Row
+            let by = y + dp(198);
             let bh = dp(38);
             let mid = w / 2;
             let b_left = UiRect::new(pad + dp(16), by, mid - dp(5), by + bh).offset(dx, 0);
@@ -1438,7 +1646,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             let l_bd = if streaming { palette::DANGER_BORDER } else { l_bg };
             cv.fill_round_card_alpha(b_left, l_bg, l_bd, dp(radius::MD) as f32, alpha);
             cv.draw_text_centered_ttf_alpha(&mut ui.font, b_left, if streaming { tr.mob_stop_mic } else { tr.mob_start_mic }, fs_body, true, palette::KNOB, alpha);
-            ui.zones.push((b_left, TouchAction::ToggleStream));
+            push_clipped_zone(&mut ui.zones, b_left, content_y0, bbar_y0, TouchAction::ToggleStream);
 
             if streaming {
                 let rp = ui.press_for(TouchAction::ToggleMute);
@@ -1450,49 +1658,92 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                     alpha,
                 );
                 cv.draw_text_centered_ttf_alpha(&mut ui.font, b_right, if muted { tr.btn_unmute } else { tr.btn_mute }, fs_body, true, if muted { palette::WARN } else { palette::TEXT_PRIMARY }, alpha);
-                ui.zones.push((b_right, TouchAction::ToggleMute));
+                push_clipped_zone(&mut ui.zones, b_right, content_y0, bbar_y0, TouchAction::ToggleMute);
             } else {
-                let rp = ui.press_for(TouchAction::CycleMode);
-                let mode_lbl = ui.mode_short_label();
+                let rp = ui.press_for(TouchAction::Tab(MobileTab::Audio));
+                let codec = if ui.stream_cfg.uncompressed { "PCM" } else { "ADPCM" };
+                let summary = format!("{} kHz · {codec} · {} ms", ui.stream_cfg.sample_rate / 1000, ui.stream_cfg.frame_ms);
                 cv.fill_round_card_alpha(b_right, palette::SUBTLE.lerp(palette::SUBTLE_PRESSED, rp), palette::BORDER, dp(radius::MD) as f32, alpha);
-                cv.draw_text_centered_ttf_alpha(&mut ui.font, b_right, mode_lbl, fs_sub, true, palette::TEXT_PRIMARY, alpha);
-                ui.zones.push((b_right, TouchAction::CycleMode));
+                cv.draw_text_centered_ttf_alpha(&mut ui.font, b_right, &summary, fs_sub, true, palette::TEXT_PRIMARY, alpha);
+                push_clipped_zone(&mut ui.zones, b_right, content_y0, bbar_y0, TouchAction::Tab(MobileTab::Audio));
             }
 
-            y += hero_h + dp(14);
+            y += hero_h + dp(12);
 
-            // Card 2: Target Computer + Smooth Animated Keypad Drawer
+            // Card 2: Multi-PC Target Selector (tap any PC to stream to 1..4 PCs simultaneously!)
+            let pcs = ui.unified_pcs();
+            let shown_pcs = pcs.len().min(4);
             let kp_t = if ui.keypad == KeypadTarget::PcAddr || ui.last_keypad == KeypadTarget::PcAddr {
                 ui.anim.keypad_anim.value.clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let pc_card_h = dp(142) + ((dp(134) as f32) * kp_t).round() as i32;
-            let pcard = UiRect::new(pad, y, w - pad, (y + pc_card_h).min(bbar_y0 - dp(10))).offset(dx, 0);
+            let rows_h = if shown_pcs == 0 { dp(36) } else { (shown_pcs as i32) * dp(50) + dp(18) };
+            let pc_card_h = dp(102) + rows_h + ((dp(134) as f32) * kp_t).round() as i32;
+            let pcard = UiRect::new(pad, y, w - pad, y + pc_card_h).offset(dx, 0);
             cv.fill_round_card_alpha(pcard, palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(13), w - pad - dp(16), tr.mob_target_pc, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(13), w - pad - dp(120), tr.mob_target_pc, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
-            if let Some(dip) = ui.discovered_ip {
-                let db = UiRect::new(pad + dp(16), y + dp(42), w - pad - dp(16), y + dp(80)).offset(dx, 0);
-                let dp_p = ui.press_for(TouchAction::ConnectDiscovered);
-                cv.fill_round_card_alpha(db, palette::LIVE_SOFT.lerp(palette::LIVE, dp_p * 0.15), palette::LIVE_BORDER, dp(radius::MD) as f32, alpha);
-                let host_tag = if !ui.discovered_pc_name.is_empty() {
-                    if ui.lang() == Lang::Ko {
-                        format!("{} {}  ·  {dip}", ui.discovered_pc_name, tr.mob_connect_to)
-                    } else {
-                        format!("{} {}  ·  {dip}", tr.mob_connect_to, ui.discovered_pc_name)
-                    }
-                } else {
-                    format!("{}  ·  {dip}:{}", tr.mob_connect_to, ui.discovered_port)
-                };
-                cv.fill_circle_alpha((db.x0 + dp(16)) as f32, ((db.y0 + db.y1) / 2) as f32, dp(4) as f32, palette::LIVE, alpha);
-                cv.draw_text_centered_ttf_alpha(&mut ui.font, UiRect::new(db.x0 + dp(16), db.y0, db.x1 - dp(6), db.y1), &host_tag, fs_body, true, palette::TEXT_PRIMARY, alpha);
-                ui.zones.push((db, TouchAction::ConnectDiscovered));
-            } else {
-                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(50), w - pad - dp(16), tr.mob_listening_pc, fs_sub, false, palette::TEXT_SECONDARY, alpha);
+            if active_cnt > 0 {
+                let badge_rc = UiRect::new(w - pad - dp(96), y + dp(11), w - pad - dp(16), y + dp(33)).offset(dx, 0);
+                cv.fill_round_card_alpha(badge_rc, palette::LIVE_SOFT, palette::LIVE_BORDER, dp(11) as f32, alpha);
+                cv.draw_text_centered_ttf_alpha(&mut ui.font, badge_rc, &format!("{active_cnt} {}", tr.mob_targets_active), fs_sub, true, palette::LIVE_TEXT, alpha);
             }
 
-            let ip_y = y + dp(90);
+            let mut cur_y = y + dp(42);
+            if shown_pcs == 0 {
+                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, cur_y + dp(6), w - pad - dp(16), tr.mob_listening_pc, fs_sub, false, palette::TEXT_SECONDARY, alpha);
+                cur_y += dp(36);
+            } else {
+                for (ip, port, name, online) in pcs.iter().take(4) {
+                    let selected = ui.is_pc_active(*ip);
+                    let row = UiRect::new(pad + dp(16), cur_y, w - pad - dp(16), cur_y + dp(42)).offset(dx, 0);
+                    let act = TouchAction::TogglePcTarget(*ip, *port);
+                    let rp = ui.press_for(act);
+                    let bg = if selected {
+                        palette::LIVE_SOFT.lerp(palette::LIVE, rp * 0.14)
+                    } else {
+                        palette::WELL.lerp(palette::SUBTLE, rp * 0.5)
+                    };
+                    let bd = if selected { palette::LIVE_BORDER } else { palette::BORDER };
+                    cv.fill_round_card_alpha(row, bg, bd, dp(radius::MD) as f32, alpha);
+
+                    let dot_c = if selected {
+                        palette::LIVE
+                    } else if *online {
+                        palette::ACCENT
+                    } else {
+                        palette::TEXT_TERTIARY
+                    };
+                    cv.fill_circle_alpha((row.x0 + dp(15)) as f32, ((row.y0 + row.y1) / 2) as f32, dp(4) as f32, dot_c, alpha);
+                    let label = format!("{name}  ·  {ip}");
+                    cv.draw_text_ttf_alpha(&mut ui.font, row.x0 + dp(28), row.y0 + dp(12), row.x1 - dp(72), &label, fs_body, selected, palette::TEXT_PRIMARY, alpha);
+
+                    let pill_rc = UiRect::new(row.x1 - dp(66), row.y0 + dp(8), row.x1 - dp(8), row.y1 - dp(8));
+                    cv.fill_round_card_alpha(
+                        pill_rc,
+                        if selected { palette::LIVE } else { palette::SUBTLE },
+                        if selected { palette::LIVE } else { palette::BORDER },
+                        dp(7) as f32,
+                        alpha,
+                    );
+                    cv.draw_text_centered_ttf_alpha(
+                        &mut ui.font,
+                        pill_rc,
+                        if selected { tr.btn_active } else { tr.mob_add_pc },
+                        fs_sub,
+                        true,
+                        if selected { palette::CANVAS } else { palette::TEXT_SECONDARY },
+                        alpha,
+                    );
+                    push_clipped_zone(&mut ui.zones, row, content_y0, bbar_y0, act);
+                    cur_y += dp(50);
+                }
+                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, cur_y - dp(2), w - pad - dp(16), tr.mob_tap_toggle_pc, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+                cur_y += dp(18);
+            }
+
+            let ip_y = cur_y + dp(4);
             let k_btn_w = dp(82);
             let ip_box = UiRect::new(pad + dp(16), ip_y, w - pad - dp(24) - k_btn_w, ip_y + dp(40)).offset(dx, 0);
             let k_btn = UiRect::new(ip_box.x1 + dp(8), ip_y, w - pad - dp(16) + dx, ip_y + dp(40));
@@ -1503,78 +1754,141 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             cv.fill_round_card_alpha(k_btn, if kp_open { palette::ACCENT } else { palette::SUBTLE }, if kp_open { palette::ACCENT } else { palette::BORDER }, dp(radius::MD) as f32, alpha);
             cv.draw_text_centered_ttf_alpha(&mut ui.font, k_btn, if kp_open { tr.btn_done } else { tr.btn_keypad }, fs_sub, true, palette::KNOB, alpha);
             let kp_act = if kp_open { TouchAction::CloseKeypad } else { TouchAction::OpenKeypad(KeypadTarget::PcAddr) };
-            ui.zones.push((ip_box, kp_act));
-            ui.zones.push((k_btn, kp_act));
+            push_clipped_zone(&mut ui.zones, ip_box, content_y0, bbar_y0, kp_act);
+            push_clipped_zone(&mut ui.zones, k_btn, content_y0, bbar_y0, kp_act);
 
             if kp_t > 0.15 {
                 let kh = ((dp(126) as f32) * kp_t).round() as i32;
-                draw_touch_keypad(&mut cv, ui, pad + dp(16) + dx, ip_y + dp(48), w - pad * 2 - dp(32), kh, dp(6), fs_body, kp_t * alpha);
+                draw_touch_keypad(&mut cv, ui, pad + dp(16) + dx, ip_y + dp(48), w - pad * 2 - dp(32), kh, dp(6), fs_body, kp_t * alpha, content_y0, bbar_y0);
             }
 
-            if kp_t < 0.85 {
-                y += pc_card_h + dp(14);
-                let rem = bbar_y0 - y - dp(12);
-                let card_a = (1.0 - kp_t * 1.4).clamp(0.0, 1.0) * alpha;
-                if rem >= dp(86) && card_a > 0.05 {
-                    let icard = UiRect::new(pad, y, w - pad, y + dp(104).min(rem)).offset(dx, 0);
-                    cv.fill_round_card_alpha(icard, palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, card_a);
-                    cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(12), w - pad - dp(16), tr.mob_this_phone_ip, fs_h2, true, palette::TEXT_PRIMARY, card_a);
-                    if ui.phone_ips.is_empty() {
-                        cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(44), w - pad - dp(16), tr.mob_no_network, fs_body, false, palette::TEXT_SECONDARY, card_a);
-                    } else {
-                        let count = ui.phone_ips.len().min(2);
-                        let chip_gap = dp(8);
-                        let chip_w = (w - pad * 2 - dp(32) - chip_gap * ((count as i32) - 1)) / (count as i32);
-                        for (idx, (k, ip)) in ui.phone_ips.iter().take(2).enumerate() {
-                            let cx0 = pad + dp(16) + (idx as i32) * (chip_w + chip_gap) + dx;
-                            let chip = UiRect::new(cx0, y + dp(40), cx0 + chip_w, y + dp(70));
-                            cv.fill_round_card_alpha(chip, palette::WELL, palette::BORDER, dp(radius::SM) as f32, card_a);
-                            cv.draw_text_centered_ttf_alpha(&mut ui.font, chip, &format!("{k}  ·  {ip}"), fs_sub, true, palette::LIVE_TEXT, card_a);
-                        }
-                        cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(78), w - pad - dp(16), tr.mob_phone_ip_hint, fs_sub, false, palette::TEXT_TERTIARY, card_a);
-                    }
+            y += pc_card_h + dp(12);
+
+            // Card 3: This Phone's IP
+            let icard_h = dp(100);
+            let icard = UiRect::new(pad, y, w - pad, y + icard_h).offset(dx, 0);
+            cv.fill_round_card_alpha(icard, palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(12), w - pad - dp(16), tr.mob_this_phone_ip, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            if ui.phone_ips.is_empty() {
+                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(44), w - pad - dp(16), tr.mob_no_network, fs_body, false, palette::TEXT_SECONDARY, alpha);
+            } else {
+                let count = ui.phone_ips.len().min(2);
+                let chip_gap = dp(8);
+                let chip_w = (w - pad * 2 - dp(32) - chip_gap * ((count as i32) - 1)) / (count as i32);
+                for (idx, (k, ip)) in ui.phone_ips.iter().take(2).enumerate() {
+                    let cx0 = pad + dp(16) + (idx as i32) * (chip_w + chip_gap) + dx;
+                    let chip = UiRect::new(cx0, y + dp(38), cx0 + chip_w, y + dp(68));
+                    cv.fill_round_card_alpha(chip, palette::WELL, palette::BORDER, dp(radius::SM) as f32, alpha);
+                    cv.draw_text_centered_ttf_alpha(&mut ui.font, chip, &format!("{k}  ·  {ip}"), fs_sub, true, palette::LIVE_TEXT, alpha);
                 }
+                cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(75), w - pad - dp(16), tr.mob_phone_ip_hint, fs_sub, false, palette::TEXT_TERTIARY, alpha);
             }
+            y += icard_h + dp(16);
         }
 
         MobileTab::Audio => {
-            // Card 1: Sound Quality Profiles with Spring Radio Indicators
-            let c1_h = dp(214);
+            // Card 1: Audio Quality, Uncompressed Option & Latency Frame Buffer
+            let c1_h = dp(200);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c1_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(14), w - pad - dp(16), tr.mob_sound_quality, fs_h2, true, palette::TEXT_PRIMARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(13), w - pad - dp(16), tr.mob_sound_quality, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
-            let modes = [
-                (0, tr.mob_mode_eco, tr.mob_mode_eco_sub),
-                (1, tr.mob_mode_bal, tr.mob_mode_bal_sub),
-                (2, tr.mob_mode_low, tr.mob_mode_low_sub),
-            ];
-            for (idx, (mv, title, sub)) in modes.iter().enumerate() {
-                let my = y + dp(46) + (idx as i32) * dp(54);
-                let rc = UiRect::new(pad + dp(16), my, w - pad - dp(16), my + dp(46)).offset(dx, 0);
-                let rt = ui.anim.radio_anim[idx].value.clamp(0.0, 1.0);
-                let bg = palette::SUBTLE.lerp(palette::ACCENT_SOFT, rt);
-                let bd = palette::BORDER.lerp(palette::ACCENT_BORDER, rt);
-                cv.fill_round_card_alpha(rc, bg, bd, dp(radius::MD) as f32, alpha);
-                let max_tx = rc.x1 - dp(40);
-                cv.draw_text_ttf_alpha(&mut ui.font, rc.x0 + dp(14), rc.y0 + dp(6), max_tx, title, fs_body, true, palette::TEXT_PRIMARY, alpha);
-                cv.draw_text_ttf_alpha(&mut ui.font, rc.x0 + dp(14), rc.y0 + dp(25), max_tx, sub, fs_sub, false, palette::TEXT_SECONDARY, alpha);
-                cv.draw_radio_dot((rc.x1 - dp(20)) as f32, ((rc.y0 + rc.y1) / 2) as f32, dp(8) as f32, rt, alpha);
-                ui.zones.push((rc, TouchAction::SetPowerMode(*mv)));
-            }
-            y += c1_h + dp(14);
+            // Row 1: Sample Rate (16 kHz | 24 kHz | 48 kHz)
+            let sr_y = y + dp(44);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, sr_y + dp(7), pad + dp(116) + dx, tr.mob_quality_rate, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let sr_seg = UiRect::new(w - pad - dp(210), sr_y, w - pad - dp(16), sr_y + dp(34)).offset(dx, 0);
+            draw_gliding_seg3(
+                &mut cv,
+                ui,
+                sr_seg,
+                ui.anim.sr_pill.value,
+                [
+                    (tr.mob_q_voice, ui.stream_cfg.sample_rate == 16_000, TouchAction::SetSampleRate(16_000)),
+                    (tr.mob_q_compact, ui.stream_cfg.sample_rate == 24_000, TouchAction::SetSampleRate(24_000)),
+                    (tr.mob_q_studio, ui.stream_cfg.sample_rate == 48_000, TouchAction::SetSampleRate(48_000)),
+                ],
+                fs_sub,
+                alpha,
+                content_y0,
+                bbar_y0,
+            );
 
-            // Card 2: Gain & Noise Gate Sliders with Drag Halos
-            let c2_h = dp(188);
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(86), palette::DIVIDER);
+
+            // Row 2: Uncompressed Audio (PCM16 lossless vs ADPCM 4:1)
+            let uncomp_pos = ui.anim.sw_uncomp.value;
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(92), w - pad * 2 - dp(32), dp(46), tr.mob_uncompressed, tr.mob_uncompressed_sub, uncomp_pos, TouchAction::ToggleUncompressed, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(144), palette::DIVIDER);
+
+            // Row 3: Latency & Frame Buffer (5 ms | 10 ms | 20 ms)
+            let bf_y = y + dp(153);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, bf_y + dp(7), pad + dp(136) + dx, tr.mob_latency_buf, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let bf_seg = UiRect::new(w - pad - dp(188), bf_y, w - pad - dp(16), bf_y + dp(34)).offset(dx, 0);
+            draw_gliding_seg3(
+                &mut cv,
+                ui,
+                bf_seg,
+                ui.anim.buf_pill.value,
+                [
+                    (tr.mob_buf_low, ui.stream_cfg.frame_ms == 5, TouchAction::SetFrameMs(5)),
+                    (tr.mob_buf_bal, ui.stream_cfg.frame_ms == 10, TouchAction::SetFrameMs(10)),
+                    (tr.mob_buf_safe, ui.stream_cfg.frame_ms == 20, TouchAction::SetFrameMs(20)),
+                ],
+                fs_sub,
+                alpha,
+                content_y0,
+                bbar_y0,
+            );
+            y += c1_h + dp(12);
+
+            // Card 2: Noise Suppression (Ambient Spectral Denoise + Keyboard Click Suppression + SoC Voice NS + DTX)
+            let c2_h = dp(224);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c2_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(14), w - pad - dp(16), &format!("{}:  {}%", tr.mob_mic_gain, ui.gain_pct), fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let vol_rc = UiRect::new(pad + dp(16), y + dp(38), w - pad - dp(16), y + dp(70)).offset(dx, 0);
+
+            let dn_y = y + dp(14);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, dn_y + dp(7), pad + dp(136) + dx, tr.mob_env_denoise, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let dn_seg = UiRect::new(w - pad - dp(188), dn_y, w - pad - dp(16), dn_y + dp(34)).offset(dx, 0);
+            draw_gliding_seg3(
+                &mut cv,
+                ui,
+                dn_seg,
+                ui.anim.denoise_pill.value,
+                [
+                    (tr.label_off, ui.denoise_level == 0, TouchAction::SetDenoiseLevel(0)),
+                    (tr.pc_denoise_bal, ui.denoise_level == 1, TouchAction::SetDenoiseLevel(1)),
+                    (tr.pc_denoise_strong, ui.denoise_level == 2, TouchAction::SetDenoiseLevel(2)),
+                ],
+                fs_sub,
+                alpha,
+                content_y0,
+                bbar_y0,
+            );
+
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(56), palette::DIVIDER);
+            let kb_pos = ui.anim.sw_kb.value;
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(62), w - pad * 2 - dp(32), dp(46), tr.mob_kb_suppress, tr.mob_kb_suppress_sub, kb_pos, TouchAction::ToggleKeyboardSuppress, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(114), palette::DIVIDER);
+            let dsp_pos = ui.anim.sw_dsp.value;
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(120), w - pad * 2 - dp(32), dp(46), tr.mob_voice_ns, tr.mob_voice_ns_sub, dsp_pos, TouchAction::ToggleVoiceDsp, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+
+            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(172), palette::DIVIDER);
+            let dtx_pos = ui.anim.sw_dtx.value;
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(176), w - pad * 2 - dp(32), dp(44), tr.mob_pause_silence, tr.mob_pause_silence_sub, dtx_pos, TouchAction::ToggleDtxSleep, fs_body, fs_sub, alpha, content_y0, bbar_y0);
+            y += c2_h + dp(12);
+
+            // Card 3: Gain & Noise Gate Sliders
+            let c3_h = dp(180);
+            cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c3_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(12), w - pad - dp(16), &format!("{}:  {}%", tr.mob_mic_gain, ui.gain_pct), fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let vol_rc = UiRect::new(pad + dp(16), y + dp(36), w - pad - dp(16), y + dp(68)).offset(dx, 0);
             ui.vol_rect = vol_rc;
             let vol_halo = if ui.dragging == DragSlider::Volume { ui.anim.drag_halo.value } else { 0.0 };
             cv.slider(vol_rc, ((ui.gain_pct - 25) as f32) / 275.0, palette::ACCENT, vol_halo, alpha);
-            ui.zones.push((vol_rc, TouchAction::Drag(DragSlider::Volume)));
+            push_clipped_zone(&mut ui.zones, vol_rc, content_y0, bbar_y0, TouchAction::Drag(DragSlider::Volume));
             let w_300 = ui.font.as_mut().map(|f| f.measure_width("300%", fs_sub, false)).unwrap_or(dp(34));
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(72), w - pad, "25%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_300 + dx, y + dp(72), w - pad + dx, "300%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(70), w - pad, "25%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_300 + dx, y + dp(70), w - pad + dx, "300%", fs_sub, false, palette::TEXT_TERTIARY, alpha);
 
             let gate_pct = (ui.gate_peak * 100 + 750) / 1500;
             let gate_lbl = if ui.gate_peak == 0 {
@@ -1582,29 +1896,20 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             } else {
                 format!("{}:  {gate_pct}%", tr.mob_noise_gate)
             };
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(100), w - pad - dp(16), &gate_lbl, fs_body, true, palette::TEXT_PRIMARY, alpha);
-            let gate_rc = UiRect::new(pad + dp(16), y + dp(124), w - pad - dp(16), y + dp(156)).offset(dx, 0);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(96), w - pad - dp(16), &gate_lbl, fs_body, true, palette::TEXT_PRIMARY, alpha);
+            let gate_rc = UiRect::new(pad + dp(16), y + dp(120), w - pad - dp(16), y + dp(152)).offset(dx, 0);
             ui.gate_rect = gate_rc;
             let gate_halo = if ui.dragging == DragSlider::Gate { ui.anim.drag_halo.value } else { 0.0 };
             cv.slider(gate_rc, (ui.gate_peak as f32) / 1500.0, palette::LIVE, gate_halo, alpha);
-            ui.zones.push((gate_rc, TouchAction::Drag(DragSlider::Gate)));
+            push_clipped_zone(&mut ui.zones, gate_rc, content_y0, bbar_y0, TouchAction::Drag(DragSlider::Gate));
             let w_hi = ui.font.as_mut().map(|f| f.measure_width(tr.label_high, fs_sub, false)).unwrap_or(dp(30));
-            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(158), w - pad, tr.label_off, fs_sub, false, palette::TEXT_TERTIARY, alpha);
-            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_hi + dx, y + dp(158), w - pad + dx, tr.label_high, fs_sub, false, palette::TEXT_TERTIARY, alpha);
-            y += c2_h + dp(14);
-
-            // Card 3: Audio Switches with Spring Animation
-            let c3_h = dp(136);
-            cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c3_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
-            let dsp_pos = ui.anim.sw_dsp.value;
-            let dtx_pos = ui.anim.sw_dtx.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(14), w - pad * 2 - dp(32), dp(48), tr.mob_voice_ns, tr.mob_voice_ns_sub, dsp_pos, TouchAction::ToggleVoiceDsp, fs_body, fs_sub, alpha);
-            cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(68), palette::DIVIDER);
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(76), w - pad * 2 - dp(32), dp(48), tr.mob_pause_silence, tr.mob_pause_silence_sub, dtx_pos, TouchAction::ToggleDtxSleep, fs_body, fs_sub, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(154), w - pad, tr.label_off, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            cv.draw_text_ttf_alpha(&mut ui.font, w - pad - dp(16) - w_hi + dx, y + dp(154), w - pad + dx, tr.label_high, fs_sub, false, palette::TEXT_TERTIARY, alpha);
+            y += c3_h + dp(16);
         }
 
         MobileTab::Settings => {
-            // Card 1: Preferences + Gliding Language Segmented Pill
+            // Card 1: Preferences + Gliding Language Switcher
             let c1_h = dp(264);
             cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c1_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
             cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(14), w - pad - dp(16), tr.mob_preferences, fs_h2, true, palette::TEXT_PRIMARY, alpha);
@@ -1612,44 +1917,34 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             let p_auto = ui.anim.sw_autostart.value;
             let p_acc = ui.anim.sw_autoaccept.value;
             let p_wl = ui.anim.sw_wakelock.value;
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(46), w - pad * 2 - dp(32), dp(46), tr.mob_auto_start, tr.mob_auto_start_sub, p_auto, TouchAction::ToggleAutoStart, fs_body, fs_sub, alpha);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(46), w - pad * 2 - dp(32), dp(46), tr.mob_auto_start, tr.mob_auto_start_sub, p_auto, TouchAction::ToggleAutoStart, fs_body, fs_sub, alpha, content_y0, bbar_y0);
             cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(97), palette::DIVIDER);
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(102), w - pad * 2 - dp(32), dp(46), tr.mob_allow_pc, tr.mob_allow_pc_sub, p_acc, TouchAction::ToggleAutoAccept, fs_body, fs_sub, alpha);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(102), w - pad * 2 - dp(32), dp(46), tr.mob_allow_pc, tr.mob_allow_pc_sub, p_acc, TouchAction::ToggleAutoAccept, fs_body, fs_sub, alpha, content_y0, bbar_y0);
             cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(153), palette::DIVIDER);
-            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(158), w - pad * 2 - dp(32), dp(46), tr.mob_screen_off, tr.mob_screen_off_sub, p_wl, TouchAction::ToggleWakeLock, fs_body, fs_sub, alpha);
+            draw_mobile_toggle_row(&mut cv, ui, pad + dp(16) + dx, y + dp(158), w - pad * 2 - dp(32), dp(46), tr.mob_screen_off, tr.mob_screen_off_sub, p_wl, TouchAction::ToggleWakeLock, fs_body, fs_sub, alpha, content_y0, bbar_y0);
 
-            // Gliding 3-way Language Switcher (Auto | 한국어 | English)
             cv.draw_divider(pad + dp(16) + dx, w - pad - dp(16) + dx, y + dp(209), palette::DIVIDER);
             let ly = y + dp(218);
             cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, ly + dp(7), pad + dp(116) + dx, tr.lang_section, fs_body, true, palette::TEXT_PRIMARY, alpha);
-
             let l_seg = UiRect::new(w - pad - dp(214), ly, w - pad - dp(16), ly + dp(34)).offset(dx, 0);
-            let l_pad = dp(3);
-            let l_item_w = (l_seg.w() - l_pad * 2) / 3;
-            cv.fill_round_card_alpha(l_seg, palette::WELL, palette::BORDER, dp(radius::SM) as f32, alpha);
-            let l_px = l_seg.x0 + l_pad + (ui.anim.lang_pill.value * (l_item_w as f32)).round() as i32;
-            cv.fill_round_card_alpha(
-                UiRect::new(l_px, l_seg.y0 + l_pad, l_px + l_item_w, l_seg.y1 - l_pad),
-                palette::ACCENT_SOFT,
-                palette::ACCENT_BORDER,
-                dp(6) as f32,
+            draw_gliding_seg3(
+                &mut cv,
+                ui,
+                l_seg,
+                ui.anim.lang_pill.value,
+                [
+                    (tr.lang_auto, ui.lang_pref == LangPref::Auto, TouchAction::SetLangPref(LangPref::Auto)),
+                    (tr.lang_ko, ui.lang_pref == LangPref::Ko, TouchAction::SetLangPref(LangPref::Ko)),
+                    (tr.lang_en, ui.lang_pref == LangPref::En, TouchAction::SetLangPref(LangPref::En)),
+                ],
+                fs_sub,
                 alpha,
+                content_y0,
+                bbar_y0,
             );
-            let langs = [
-                (LangPref::Auto, tr.lang_auto),
-                (LangPref::Ko, tr.lang_ko),
-                (LangPref::En, tr.lang_en),
-            ];
-            for (i, (pref, lbl)) in langs.iter().enumerate() {
-                let bx = l_seg.x0 + l_pad + (i as i32) * l_item_w;
-                let rc = UiRect::new(bx, l_seg.y0 + l_pad, bx + l_item_w, l_seg.y1 - l_pad);
-                let active = ui.lang_pref == *pref;
-                cv.draw_text_centered_ttf_alpha(&mut ui.font, rc, lbl, fs_sub, active, if active { palette::TEXT_PRIMARY } else { palette::TEXT_SECONDARY }, alpha);
-                ui.zones.push((rc, TouchAction::SetLangPref(*pref)));
-            }
             y += c1_h + dp(14);
 
-            // Card 2: Security & Background with Animated Keypad Drawer
+            // Card 2: Security & Background
             let kp_t = if ui.keypad == KeypadTarget::Pin || ui.last_keypad == KeypadTarget::Pin {
                 ui.anim.keypad_anim.value.clamp(0.0, 1.0)
             } else {
@@ -1657,7 +1952,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             };
             let pin_open = ui.keypad == KeypadTarget::Pin;
             let c2_h = dp(164) + ((dp(118) as f32) * kp_t).round() as i32;
-            cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, (y + c2_h).min(bbar_y0 - dp(10))).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
+            cv.fill_round_card_alpha(UiRect::new(pad, y, w - pad, y + c2_h).offset(dx, 0), palette::SURFACE, palette::BORDER, dp(radius::LG) as f32, alpha);
             cv.draw_text_ttf_alpha(&mut ui.font, pad + dp(16) + dx, y + dp(14), w - pad - dp(16), tr.mob_sec_bg, fs_h2, true, palette::TEXT_PRIMARY, alpha);
 
             let pin_box = UiRect::new(pad + dp(16), y + dp(46), w - pad - dp(104), y + dp(86)).offset(dx, 0);
@@ -1668,12 +1963,12 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
             cv.fill_round_card_alpha(pin_btn, if pin_open { palette::ACCENT } else { palette::SUBTLE }, if pin_open { palette::ACCENT } else { palette::BORDER }, dp(radius::MD) as f32, alpha);
             cv.draw_text_centered_ttf_alpha(&mut ui.font, pin_btn, if pin_open { tr.btn_save } else { tr.mob_edit_pin }, fs_sub, true, palette::KNOB, alpha);
             let p_act = if pin_open { TouchAction::CloseKeypad } else { TouchAction::OpenKeypad(KeypadTarget::Pin) };
-            ui.zones.push((pin_box, p_act));
-            ui.zones.push((pin_btn, p_act));
+            push_clipped_zone(&mut ui.zones, pin_box, content_y0, bbar_y0, p_act);
+            push_clipped_zone(&mut ui.zones, pin_btn, content_y0, bbar_y0, p_act);
 
             if kp_t > 0.15 {
                 let kh = ((dp(126) as f32) * kp_t).round() as i32;
-                draw_touch_keypad(&mut cv, ui, pad + dp(16) + dx, y + dp(94), w - pad * 2 - dp(32), kh, dp(6), fs_body, kp_t * alpha);
+                draw_touch_keypad(&mut cv, ui, pad + dp(16) + dx, y + dp(94), w - pad * 2 - dp(32), kh, dp(6), fs_body, kp_t * alpha, content_y0, bbar_y0);
             } else {
                 let bat_rc = UiRect::new(pad + dp(16), y + dp(104), w - pad - dp(16), y + dp(148)).offset(dx, 0);
                 cv.fill_round_card_alpha(
@@ -1684,26 +1979,30 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
                     alpha,
                 );
                 cv.draw_text_centered_ttf_alpha(&mut ui.font, bat_rc, if ui.battery_ok { tr.mob_bat_ok } else { tr.mob_bat_req }, fs_body, true, palette::TEXT_PRIMARY, alpha);
-                ui.zones.push((bat_rc, TouchAction::RequestBatteryUnrestricted));
+                push_clipped_zone(&mut ui.zones, bat_rc, content_y0, bbar_y0, TouchAction::RequestBatteryUnrestricted);
             }
 
-            // Quiet Version-Only Footer (zero engineering jargon)
-            let ver_y = bbar_y0 - dp(34);
-            if ver_y > y + c2_h + dp(8) {
-                cv.draw_text_centered_ttf_alpha(
-                    &mut ui.font,
-                    UiRect::new(pad + dx, ver_y, w - pad + dx, ver_y + dp(22)),
-                    concat!("MicPhone v", env!("CARGO_PKG_VERSION")),
-                    fs_sub,
-                    false,
-                    palette::TEXT_TERTIARY,
-                    alpha,
-                );
-            }
+            y += c2_h + dp(18);
+            cv.draw_text_centered_ttf_alpha(
+                &mut ui.font,
+                UiRect::new(pad + dx, y, w - pad + dx, y + dp(22)),
+                concat!("MicPhone v", env!("CARGO_PKG_VERSION")),
+                fs_sub,
+                false,
+                palette::TEXT_TERTIARY,
+                alpha,
+            );
+            y += dp(32);
         }
     }
 
-    // Smoothly Sliding Toast Banner
+    let content_total_h = (y - start_y).max(0);
+    let viewport_h = (bbar_y0 - content_y0 - dp(14)).max(1);
+    ui.max_scroll = (content_total_h - viewport_h).max(0) as f32;
+
+    // Reset clip for Toast & Fixed Bottom Navigation Bar
+    cv.reset_clip_y();
+
     let toast_t = ui.anim.toast_anim.value.clamp(0.0, 1.0);
     if toast_t > 0.02 && !ui.toast_msg.is_empty() {
         let slide = ((1.0 - toast_t) * (dp(22) as f32)).round() as i32;
@@ -1712,7 +2011,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
         cv.draw_text_centered_ttf_alpha(&mut ui.font, trc, &ui.toast_msg, fs_sub, true, palette::TEXT_PRIMARY, toast_t);
     }
 
-    // Bottom Navigation Bar with Spring-Gliding Active Pill & Vector Icons
+    // Bottom Navigation Bar with Spring-Gliding Active Pill
     cv.fill_rect(UiRect::new(0, bbar_y0, w, h), palette::CHROME);
     cv.fill_rect(UiRect::new(0, bbar_y0, w, bbar_y0 + 2), palette::BORDER);
 
@@ -1742,6 +2041,44 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     let _ = ANativeWindow_unlockAndPost(win);
 }
 
+fn draw_gliding_seg3(
+    cv: &mut FrameCanvas<'_>,
+    ui: &mut AppUiModel,
+    seg: UiRect,
+    pill_val: f32,
+    items: [(&str, bool, TouchAction); 3],
+    fs: u16,
+    alpha: f32,
+    clip_y0: i32,
+    clip_y1: i32,
+) {
+    let pad = (seg.h() / 11).max(3);
+    let item_w = (seg.w() - pad * 2) / 3;
+    cv.fill_round_card_alpha(seg, palette::WELL, palette::BORDER, (seg.h() as f32) * 0.25, alpha);
+    let px = seg.x0 + pad + (pill_val.clamp(0.0, 2.0) * (item_w as f32)).round() as i32;
+    cv.fill_round_card_alpha(
+        UiRect::new(px, seg.y0 + pad, px + item_w, seg.y1 - pad),
+        palette::ACCENT_SOFT,
+        palette::ACCENT_BORDER,
+        (seg.h() as f32) * 0.19,
+        alpha,
+    );
+    for (i, (lbl, active, act)) in items.iter().enumerate() {
+        let bx = seg.x0 + pad + (i as i32) * item_w;
+        let rc = UiRect::new(bx, seg.y0 + pad, bx + item_w, seg.y1 - pad);
+        cv.draw_text_centered_ttf_alpha(
+            &mut ui.font,
+            rc,
+            lbl,
+            fs,
+            *active,
+            if *active { palette::TEXT_PRIMARY } else { palette::TEXT_SECONDARY },
+            alpha,
+        );
+        push_clipped_zone(&mut ui.zones, rc, clip_y0, clip_y1, *act);
+    }
+}
+
 fn draw_mobile_toggle_row(
     cv: &mut FrameCanvas<'_>,
     ui: &mut AppUiModel,
@@ -1756,6 +2093,8 @@ fn draw_mobile_toggle_row(
     fs_body: u16,
     fs_sub: u16,
     alpha: f32,
+    clip_y0: i32,
+    clip_y1: i32,
 ) {
     let sw_w = (h * 11) / 10;
     let sw_h = (h * 6) / 10;
@@ -1764,7 +2103,7 @@ fn draw_mobile_toggle_row(
     cv.draw_text_ttf_alpha(&mut ui.font, x, y + 4, max_text_x, title, fs_body, true, palette::TEXT_PRIMARY, alpha);
     cv.draw_text_ttf_alpha(&mut ui.font, x, y + (h / 2) + 2, max_text_x, sub, fs_sub, false, palette::TEXT_SECONDARY, alpha);
     cv.toggle_switch(sw_rc, anim_pos, alpha);
-    ui.zones.push((UiRect::new(x, y, x + w, y + h), act));
+    push_clipped_zone(&mut ui.zones, UiRect::new(x, y, x + w, y + h), clip_y0, clip_y1, act);
 }
 
 fn draw_touch_keypad(
@@ -1777,6 +2116,8 @@ fn draw_touch_keypad(
     gap: i32,
     fs: u16,
     alpha: f32,
+    clip_y0: i32,
+    clip_y1: i32,
 ) {
     let keys: [[(&str, TouchAction); 4]; 4] = [
         [("1", TouchAction::KeyChar('1')), ("2", TouchAction::KeyChar('2')), ("3", TouchAction::KeyChar('3')), ("Del", TouchAction::KeyBackspace)],
@@ -1801,7 +2142,7 @@ fn draw_touch_keypad(
             cv.fill_round_card_alpha(krc, bg, if is_ok { bg } else { palette::BORDER }, (kh as f32) * 0.28, alpha);
             cv.draw_text_centered_ttf_alpha(&mut ui.font, krc, lbl, fs, true, palette::TEXT_PRIMARY, alpha);
             if alpha > 0.5 {
-                ui.zones.push((krc, *act));
+                push_clipped_zone(&mut ui.zones, krc, clip_y0, clip_y1, *act);
             }
         }
     }
@@ -1825,7 +2166,18 @@ fn apply_mobile_slider(ui: &mut AppUiModel, which: DragSlider, x: i32) {
     }
 }
 
-unsafe fn start_stream_with_ui(ui: &AppUiModel, ip: Ipv4Addr, port: u16) {
+unsafe fn start_stream_with_ui(ui: &mut AppUiModel) {
+    if ui.active_pcs.is_empty() {
+        if let Some((ip, port)) = parse_ip_port(&ui.addr_input) {
+            ui.upsert_saved_pc(ip, port, None);
+            ui.activate_pc(ip, port);
+        } else if let Some(d) = ui.discovered_pcs.first().cloned() {
+            ui.activate_pc(d.ip, d.port);
+        }
+    }
+    if ui.active_pcs.is_empty() {
+        return;
+    }
     if !os_ensure_mic_permission() {
         return;
     }
@@ -1833,21 +2185,20 @@ unsafe fn start_stream_with_ui(ui: &AppUiModel, ip: Ipv4Addr, port: u16) {
         os_set_wakelock(true);
     }
     set_dtx_enabled_internal(ui.dtx_enabled);
-    if start_engine(ip, port, ui.pin_u32(), PowerMode::from_i32(ui.power_mode), ui.voice_dsp).is_err() {
+    set_uncompressed_internal(ui.stream_cfg.uncompressed);
+    set_denoise_internal(ui.denoise_level, ui.keyboard_suppress);
+    if start_engine_multi(&ui.active_pcs, ui.pin_u32(), ui.stream_cfg).is_err() {
         os_set_wakelock(false);
     }
 }
 
-unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
-    let hit = ui.zones.iter().find(|(rc, _)| rc.contains(x, y)).map(|(_, a)| *a);
-    let Some(act) = hit else { return; };
-
-    ui.pressed = Some(act);
-    ui.anim.press_anim.set_target(1.0);
-    if act == TouchAction::ToggleStream {
-        ui.anim.orb_scale.set_target(0.92);
+unsafe fn restart_if_streaming(ui: &mut AppUiModel) {
+    if SHARED.running.load(Ordering::Relaxed) && !ui.active_pcs.is_empty() {
+        start_stream_with_ui(ui);
     }
+}
 
+unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
     let tr = ui.tr();
     match act {
         TouchAction::Tab(t) => {
@@ -1856,6 +2207,8 @@ unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
                 ui.tab = t;
                 ui.anim.tab_pill.set_target(t.index());
                 ui.anim.tab_enter = 0.0;
+                ui.scroll_y = 0.0;
+                ui.scroll_vel = 0.0;
                 ui.keypad = KeypadTarget::None;
                 ui.anim.keypad_anim.set_target(0.0);
                 if t == MobileTab::Settings {
@@ -1867,12 +2220,13 @@ unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
             if SHARED.running.load(Ordering::Relaxed) {
                 stop_engine();
                 os_set_wakelock(false);
-            } else if let Some((ip, port)) = ui.parse_addr() {
-                start_stream_with_ui(ui, ip, port);
             } else {
-                ui.keypad = KeypadTarget::PcAddr;
-                ui.last_keypad = KeypadTarget::PcAddr;
-                ui.anim.keypad_anim.set_target(1.0);
+                start_stream_with_ui(ui);
+                if !SHARED.running.load(Ordering::Relaxed) && ui.active_pcs.is_empty() {
+                    ui.keypad = KeypadTarget::PcAddr;
+                    ui.last_keypad = KeypadTarget::PcAddr;
+                    ui.anim.keypad_anim.set_target(1.0);
+                }
             }
         }
         TouchAction::ToggleMute => {
@@ -1880,21 +2234,25 @@ unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
             set_muted_internal(next);
             ui.show_toast(if next { tr.mob_toast_muted } else { tr.mob_toast_unmuted });
         }
-        TouchAction::CycleMode => {
-            ui.power_mode = (ui.power_mode + 1) % 3;
-            for i in 0..3 {
-                ui.anim.radio_anim[i].set_target(if ui.power_mode as usize == i { 1.0 } else { 0.0 });
+        TouchAction::TogglePcTarget(ip, port) => {
+            let was_active = ui.is_pc_active(ip);
+            if was_active {
+                ui.active_pcs.retain(|(aip, _)| *aip != ip);
+                if SHARED.running.load(Ordering::Relaxed) {
+                    send_bye_to_pc_internal(ip, port, ui.pin_u32());
+                    set_active_targets_internal(&ui.active_pcs);
+                    if ui.active_pcs.is_empty() {
+                        stop_engine();
+                        os_set_wakelock(false);
+                    }
+                }
+            } else {
+                ui.activate_pc(ip, port);
+                if SHARED.running.load(Ordering::Relaxed) {
+                    set_active_targets_internal(&ui.active_pcs);
+                }
             }
             ui.save();
-            ui.show_toast(ui.mode_short_label());
-        }
-        TouchAction::ConnectDiscovered => {
-            if let Some(ip) = ui.discovered_ip {
-                ui.addr_input = format!("{ip}:{}", ui.discovered_port);
-                ui.save();
-                start_stream_with_ui(ui, ip, ui.discovered_port);
-                ui.show_toast(tr.mob_toast_connecting);
-            }
         }
         TouchAction::OpenKeypad(target) => {
             ui.keypad = target;
@@ -1905,13 +2263,20 @@ unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
             let prev = ui.keypad;
             ui.keypad = KeypadTarget::None;
             ui.anim.keypad_anim.set_target(0.0);
-            ui.save();
-            start_discovery_internal(ui.pin_u32());
-            if prev == KeypadTarget::Pin {
+            if prev == KeypadTarget::PcAddr {
+                if let Some((ip, port)) = parse_ip_port(&ui.addr_input) {
+                    ui.upsert_saved_pc(ip, port, None);
+                    ui.activate_pc(ip, port);
+                    if SHARED.running.load(Ordering::Relaxed) {
+                        set_active_targets_internal(&ui.active_pcs);
+                    }
+                    ui.show_toast(tr.mob_toast_addr_saved);
+                }
+            } else if prev == KeypadTarget::Pin {
+                start_discovery_internal(ui.pin_u32());
                 ui.show_toast(if ui.pin_u32() > 0 { tr.mob_toast_pin_saved } else { tr.mob_toast_pin_off });
-            } else if prev == KeypadTarget::PcAddr {
-                ui.show_toast(tr.mob_toast_addr_saved);
             }
+            ui.save();
         }
         TouchAction::KeyChar('L') => {
             if ui.keypad == KeypadTarget::PcAddr && ui.addr_input.len() <= 17 {
@@ -1933,22 +2298,46 @@ unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
             KeypadTarget::Pin => ui.pin_input.clear(),
             KeypadTarget::None => {}
         },
-        TouchAction::Drag(which) => {
-            ui.dragging = which;
-            ui.anim.drag_halo.set_target(1.0);
-            apply_mobile_slider(ui, which, x);
-        }
-        TouchAction::SetPowerMode(m) => {
-            ui.power_mode = m;
-            for i in 0..3 {
-                ui.anim.radio_anim[i].set_target(if m as usize == i { 1.0 } else { 0.0 });
+        TouchAction::SetSampleRate(sr) => {
+            if ui.stream_cfg.sample_rate != sr {
+                ui.stream_cfg.sample_rate = sr;
+                ui.anim.sr_pill.set_target(sr_index(sr));
+                ui.save();
+                restart_if_streaming(ui);
             }
+        }
+        TouchAction::ToggleUncompressed => {
+            ui.stream_cfg.uncompressed = !ui.stream_cfg.uncompressed;
+            ui.anim.sw_uncomp.set_target(if ui.stream_cfg.uncompressed { 1.0 } else { 0.0 });
+            set_uncompressed_internal(ui.stream_cfg.uncompressed);
+            ui.save();
+        }
+        TouchAction::SetFrameMs(fms) => {
+            if ui.stream_cfg.frame_ms != fms {
+                ui.stream_cfg.frame_ms = fms;
+                ui.anim.buf_pill.set_target(fms_index(fms));
+                ui.save();
+                restart_if_streaming(ui);
+            }
+        }
+        TouchAction::SetDenoiseLevel(lvl) => {
+            let v = lvl.min(2);
+            ui.denoise_level = v;
+            ui.anim.denoise_pill.set_target(v as f32);
+            set_denoise_internal(v, ui.keyboard_suppress);
+            ui.save();
+        }
+        TouchAction::ToggleKeyboardSuppress => {
+            ui.keyboard_suppress = !ui.keyboard_suppress;
+            ui.anim.sw_kb.set_target(if ui.keyboard_suppress { 1.0 } else { 0.0 });
+            set_denoise_internal(ui.denoise_level, ui.keyboard_suppress);
             ui.save();
         }
         TouchAction::ToggleVoiceDsp => {
-            ui.voice_dsp = !ui.voice_dsp;
-            ui.anim.sw_dsp.set_target(if ui.voice_dsp { 1.0 } else { 0.0 });
+            ui.stream_cfg.voice_dsp = !ui.stream_cfg.voice_dsp;
+            ui.anim.sw_dsp.set_target(if ui.stream_cfg.voice_dsp { 1.0 } else { 0.0 });
             ui.save();
+            restart_if_streaming(ui);
         }
         TouchAction::ToggleDtxSleep => {
             ui.dtx_enabled = !ui.dtx_enabled;
@@ -1989,12 +2378,14 @@ unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
         TouchAction::RequestBatteryUnrestricted => {
             os_request_unrestricted_battery();
         }
+        TouchAction::Drag(_) => {}
     }
 }
 
 unsafe fn native_event_loop(cmd_read_fd: i32) {
     let looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     ALooper_addFd(looper, cmd_read_fd, IDENT_PIPE, 1, null(), null_mut());
+    let choreo = AChoreographer_getInstance();
 
     let handles = HANDLES.get().unwrap();
     let mut ui = AppUiModel::load(handles.data_dir.clone());
@@ -2013,19 +2404,28 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     loop {
         if ui.auto_start_on_launch && !ui.did_auto_start {
             ui.did_auto_start = true;
-            if let Some((ip, port)) = ui.parse_addr() {
-                start_stream_with_ui(&ui, ip, port);
+            if !ui.active_pcs.is_empty() {
+                start_stream_with_ui(&mut ui);
                 dirty = true;
             }
         }
 
-        // Dynamic Vsync pacing: -1 (0% CPU) when background/off, 16 ms (60 FPS) while animating/live, 500 ms standby
+        let streaming = SHARED.running.load(Ordering::Relaxed);
+        let want_frame = visible && !cur_win.is_null() && (dirty || animating || streaming);
+
+        if want_frame && !choreo.is_null() && !VSYNC_ARMED.load(Ordering::Acquire) && !VSYNC_FIRED.load(Ordering::Acquire) {
+            VSYNC_ARMED.store(true, Ordering::Release);
+            AChoreographer_postFrameCallback64(choreo, choreographer_vsync_cb, null_mut());
+        }
+
+        // Hardware Vsync paced wait: wakes cleanly on Choreographer Vsync edge (8.33 ms @ 120 Hz),
+        // input events, or lifecycle pipe; drops to 500 ms / -1 (0.00% CPU) when settled!
         let timeout_ms = if !visible || cur_win.is_null() {
             -1
-        } else if dirty {
+        } else if VSYNC_FIRED.load(Ordering::Acquire) {
             0
-        } else if animating || SHARED.running.load(Ordering::Relaxed) {
-            16
+        } else if want_frame {
+            if choreo.is_null() { 12 } else { 20 }
         } else {
             500
         };
@@ -2116,18 +2516,97 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                     let action = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
                     let tx = AMotionEvent_getX(ev, 0) as i32;
                     let ty = AMotionEvent_getY(ev, 0) as i32;
+                    let slop = ((12 * ui.last_win_w + 180) / 360).max(16);
+
                     match action {
                         AMOTION_EVENT_ACTION_DOWN => {
-                            handle_touch_down(tx, ty, &mut ui);
+                            let hit = ui.zones.iter().rev().find(|(rc, _)| rc.contains(tx, ty)).map(|(_, a)| *a);
+                            ui.scroll_vel = 0.0;
+                            ui.touch_down_pos = Some((tx, ty));
+                            ui.touch_last_y = ty;
+                            ui.touch_last_time = Instant::now();
+                            ui.touch_scrolling = false;
+
+                            match hit {
+                                Some(TouchAction::Drag(which)) => {
+                                    ui.dragging = which;
+                                    ui.pressed = None;
+                                    ui.anim.drag_halo.set_target(1.0);
+                                    apply_mobile_slider(&mut ui, which, tx);
+                                }
+                                Some(act) => {
+                                    ui.pressed = Some(act);
+                                    ui.anim.press_anim.set_target(1.0);
+                                    if act == TouchAction::ToggleStream {
+                                        ui.anim.orb_scale.set_target(0.92);
+                                    }
+                                }
+                                None => {
+                                    ui.pressed = None;
+                                }
+                            }
                             dirty = true;
                         }
-                        AMOTION_EVENT_ACTION_MOVE if ui.dragging != DragSlider::None => {
-                            let which = ui.dragging;
-                            apply_mobile_slider(&mut ui, which, tx);
+                        AMOTION_EVENT_ACTION_MOVE => {
+                            if ui.dragging != DragSlider::None {
+                                let which = ui.dragging;
+                                apply_mobile_slider(&mut ui, which, tx);
+                                dirty = true;
+                            } else if let Some((dx0, dy0)) = ui.touch_down_pos {
+                                let dist_y = (ty - dy0).abs();
+                                let dist_x = (tx - dx0).abs();
+                                let in_viewport = dy0 >= ui.last_content_y0 && dy0 < ui.last_bbar_y0;
+                                if !ui.touch_scrolling && in_viewport && ui.max_scroll > 0.0 && dist_y > slop && dist_y > dist_x {
+                                    ui.touch_scrolling = true;
+                                    ui.pressed = None;
+                                    ui.anim.press_anim.set_target(0.0);
+                                    ui.anim.orb_scale.set_target(1.0);
+                                } else if !ui.touch_scrolling && (dist_x > slop * 2 || dist_y > slop * 2) {
+                                    if let Some(p) = ui.pressed {
+                                        let still_in = ui.zones.iter().any(|(rc, a)| *a == p && rc.contains(tx, ty));
+                                        if !still_in {
+                                            ui.pressed = None;
+                                            ui.anim.press_anim.set_target(0.0);
+                                            ui.anim.orb_scale.set_target(1.0);
+                                        }
+                                    }
+                                }
+
+                                if ui.touch_scrolling {
+                                    let dy = ty - ui.touch_last_y;
+                                    let now = Instant::now();
+                                    let dt = now.duration_since(ui.touch_last_time).as_secs_f32().clamp(0.004, 0.05);
+                                    ui.scroll_y = (ui.scroll_y - (dy as f32)).clamp(0.0, ui.max_scroll);
+                                    ui.scroll_vel = (-dy as f32) / dt;
+                                    ui.touch_last_y = ty;
+                                    ui.touch_last_time = now;
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        AMOTION_EVENT_ACTION_UP => {
+                            ui.anim.press_anim.set_target(0.0);
+                            ui.anim.orb_scale.set_target(1.0);
+                            if ui.dragging != DragSlider::None {
+                                ui.dragging = DragSlider::None;
+                                ui.anim.drag_halo.set_target(0.0);
+                                ui.save();
+                            } else if !ui.touch_scrolling {
+                                if let Some(act) = ui.pressed.take() {
+                                    let still_in = ui.zones.iter().any(|(rc, a)| *a == act && rc.contains(tx, ty));
+                                    if still_in {
+                                        execute_touch_action(act, &mut ui);
+                                    }
+                                }
+                            }
+                            ui.touch_down_pos = None;
+                            ui.touch_scrolling = false;
                             dirty = true;
                         }
-                        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_CANCEL => {
+                        AMOTION_EVENT_ACTION_CANCEL => {
                             ui.pressed = None;
+                            ui.touch_down_pos = None;
+                            ui.touch_scrolling = false;
                             ui.anim.press_anim.set_target(0.0);
                             ui.anim.orb_scale.set_target(1.0);
                             if ui.dragging != DragSlider::None {
@@ -2145,36 +2624,67 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             }
         }
 
-        if let Some((is_invite, port, ip, pc_name)) = poll_discovery_internal() {
-            let changed = ui.discovered_ip != Some(ip)
-                || ui.discovered_port != port
-                || (!pc_name.is_empty() && ui.discovered_pc_name != pc_name);
-            ui.discovered_ip = Some(ip);
-            ui.discovered_port = port;
-            if !pc_name.is_empty() {
-                ui.discovered_pc_name = pc_name;
+        // Poll multi-PC discovery list & incoming invites
+        let fresh_pcs = list_discovered_pcs_internal();
+        if fresh_pcs.len() != ui.discovered_pcs.len()
+            || fresh_pcs.iter().zip(ui.discovered_pcs.iter()).any(|(a, b)| a.ip != b.ip || a.port != b.port || a.name != b.name)
+        {
+            ui.discovered_pcs = fresh_pcs;
+            if ui.active_pcs.is_empty() {
+                if let Some(first) = ui.discovered_pcs.first().cloned() {
+                    ui.activate_pc(first.ip, first.port);
+                    if ui.addr_input.is_empty() {
+                        ui.addr_input = format!("{}:{}", first.ip, first.port);
+                    }
+                }
             }
-            if ui.addr_input.is_empty() {
-                ui.addr_input = format!("{ip}:{port}");
+            dirty = true;
+        }
+
+        if let Some((ip, port, pc_name)) = take_pending_invite_internal() {
+            ui.upsert_saved_pc(ip, port, if pc_name.is_empty() { None } else { Some(pc_name) });
+            ui.activate_pc(ip, port);
+            ui.save();
+            if ui.auto_accept_pc {
+                if SHARED.running.load(Ordering::Relaxed) {
+                    set_active_targets_internal(&ui.active_pcs);
+                } else {
+                    start_stream_with_ui(&mut ui);
+                }
             }
-            if is_invite && ui.auto_accept_pc && !SHARED.running.load(Ordering::Relaxed) {
-                start_stream_with_ui(&ui, ip, port);
-                dirty = true;
-            } else if changed {
+            dirty = true;
+        }
+
+        // Keep active_pcs synced if a specific PC sent Bye while streaming
+        if SHARED.running.load(Ordering::Relaxed) {
+            let live_t = active_targets_internal();
+            if live_t != ui.active_pcs {
+                ui.active_pcs = live_t;
                 dirty = true;
             }
         }
 
-        let (_, _, remote_stop, _, _, _) = read_telemetry_internal();
+        let (_, _, remote_stop, restart_req, _, _, _) = read_telemetry_internal();
         if remote_stop && SHARED.running.load(Ordering::Relaxed) {
             stop_engine();
             os_set_wakelock(false);
             dirty = true;
+        } else if restart_req && SHARED.running.load(Ordering::Relaxed) {
+            // Auto-recover from Bluetooth/headphone audio route disconnect!
+            SHARED.stream_restart_req.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(120));
+            start_stream_with_ui(&mut ui);
+            dirty = true;
         }
 
         if visible && !cur_win.is_null() {
-            animating = ui.step_animations();
-            if dirty || animating || SHARED.running.load(Ordering::Relaxed) {
+            let vsync_ready = VSYNC_FIRED.swap(false, Ordering::AcqRel);
+            let timed_out_waiting = ident == -4 && (dirty || animating || SHARED.running.load(Ordering::Relaxed));
+            if timed_out_waiting {
+                VSYNC_ARMED.store(false, Ordering::Release);
+            }
+            if vsync_ready || timed_out_waiting || (choreo.is_null() && (dirty || animating || SHARED.running.load(Ordering::Relaxed))) {
+                animating = ui.step_animations();
                 draw_frame(cur_win, &mut ui);
                 dirty = false;
             }

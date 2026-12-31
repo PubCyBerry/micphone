@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub gain_pct: u32,
     pub target_buffer_ms: u32,
     pub noise_gate_permille: u32, // 0 = off, 1..150 (0.001..0.150 amplitude)
+    pub denoise_level: u8,        // 0 = Off, 1 = Balanced, 2 = Strong
+    pub keyboard_suppress: bool,
     pub soft_limiter: bool,
     pub use_iaudioclient3: bool,
     pub preferred_device_id: String,
@@ -38,6 +40,8 @@ impl Default for AppConfig {
             gain_pct: 100,
             target_buffer_ms: 25,
             noise_gate_permille: 0,
+            denoise_level: 1,
+            keyboard_suppress: true,
             soft_limiter: true,
             use_iaudioclient3: true,
             preferred_device_id: String::new(),
@@ -77,6 +81,8 @@ impl AppConfig {
                     "noise_gate_permille" => {
                         cfg.noise_gate_permille = v.trim().parse().unwrap_or(0).min(150)
                     }
+                    "denoise_level" => cfg.denoise_level = v.trim().parse().unwrap_or(1).min(2),
+                    "keyboard_suppress" => cfg.keyboard_suppress = v.trim() == "1",
                     "soft_limiter" => cfg.soft_limiter = v.trim() == "1",
                     "use_iaudioclient3" => cfg.use_iaudioclient3 = v.trim() == "1",
                     "preferred_device_id" => cfg.preferred_device_id = v.trim().to_string(),
@@ -114,6 +120,8 @@ impl AppConfig {
              gain_pct={}\n\
              target_buffer_ms={}\n\
              noise_gate_permille={}\n\
+             denoise_level={}\n\
+             keyboard_suppress={}\n\
              soft_limiter={}\n\
              use_iaudioclient3={}\n\
              preferred_device_id={}\n\
@@ -128,6 +136,8 @@ impl AppConfig {
             self.gain_pct,
             self.target_buffer_ms,
             self.noise_gate_permille,
+            self.denoise_level,
+            if self.keyboard_suppress { 1 } else { 0 },
             if self.soft_limiter { 1 } else { 0 },
             if self.use_iaudioclient3 { 1 } else { 0 },
             self.preferred_device_id,

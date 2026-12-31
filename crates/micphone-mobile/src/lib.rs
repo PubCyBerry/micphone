@@ -3,14 +3,14 @@
 //! Zero Java, zero Kotlin, zero C/C++, zero `classes.dex` (`android:hasCode="false"`).
 //!
 //! Native Android 13+ & ARMv8-A platform features utilized:
-//! 1. `ANativeActivity` + `ANativeWindow` + `ALooper` (`epoll`) + `AInputQueue` (`libandroid.so`)
-//! 2. `AAudio` API 33+ native speech stream (`setPackageName`, `setUsage(VOICE_COMMUNICATION)`,
-//!    `setContentType(SPEECH)`, `setSpatializationBehavior(NEVER)`, `setPrivacySensitive(true)`,
-//!    `setPerformanceMode(POWER_SAVING | LOW_LATENCY)`, `setInputPreset(VOICE_COMMUNICATION | UNPROCESSED)`)
+//! 1. `ANativeActivity` + `ANativeWindow` + `ALooper` + `AChoreographer` hardware Vsync (`libandroid.so`)
+//! 2. `AAudio` API 33+ native speech stream (`setPackageName`, `setUsage`, `setContentType`,
+//!    `setSpatializationBehavior`, `setPrivacySensitive`, `setPerformanceMode`, `setInputPreset`)
+//!    with automatic disconnect/route-change recovery
 //! 3. Handwritten `aarch64` NEON assembly (`core::arch::asm!`) for single-pass Q12 gain, i16 saturation,
 //!    peak metering, exact 64-bit sum-of-squares VAD energy, and RGBA8888 UI scanline fills
-//! 4. Linux kernel low-delay socket QoS (`IP_TOS` DSCP Expedited Forwarding `0xB8`) + `getifaddrs()`
-//! 5. Discontinuous Transmission (DTX) radio-sleep silence suppression + 4:1 IMA ADPCM Eco mode
+//! 4. Real-time zero-allocation spectral ambient denoiser + keyboard click transient suppressor
+//! 5. Lock-free multi-PC simulcast (`1 Phone/Tablet -> up to 4 PCs simultaneously`) with live add/remove
 
 #[cfg(target_os = "android")]
 mod aaudio;
@@ -21,73 +21,96 @@ pub mod ttf;
 
 #[cfg(target_os = "android")]
 use core::ffi::c_void;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use micphone_core::adpcm::{self, AdpcmState};
 use micphone_core::asm_dsp::process_i16_capture_asm;
+use micphone_core::denoise::{DenoiseLevel, SpeechEnhancer};
 use micphone_core::protocol::{
     build_packet, build_pcm16_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT,
-    DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, HEADER_SIZE, MAX_SAMPLES_PER_PACKET,
-    MAX_UDP_PACKET_SIZE,
+    DEFAULT_UDP_PORT, DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, HEADER_SIZE,
+    MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
 };
 
-#[repr(u8)]
+pub const MAX_PC_TARGETS: usize = 4;
+
+/// User-selectable stream audio & latency configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PowerMode {
-    /// 24 kHz, 20 ms bursts, AAudio POWER_SAVING, 4:1 IMA ADPCM, DTX Silence Suppression
-    Eco = 0,
-    /// 48 kHz, 10 ms bursts, AAudio NONE, PCM16, DTX Silence Suppression
-    Balanced = 1,
-    /// 48 kHz, 5 ms bursts, AAudio LOW_LATENCY, PCM16, Always-on stream
-    UltraLowLatency = 2,
+pub struct StreamConfig {
+    /// Sample rate in Hz: `16_000` (Voice), `24_000` (Compact), or `48_000` (Studio).
+    pub sample_rate: u32,
+    /// `true` = lossless uncompressed PCM16; `false` = 4:1 IMA ADPCM compressed.
+    pub uncompressed: bool,
+    /// Capture burst / frame duration in ms: `5` (Low-Latency), `10` (Balanced), or `20` (Battery Saver).
+    pub frame_ms: u32,
+    /// Enable Android SoC voice communication DSP (AEC/NS) vs raw unprocessed mic input.
+    pub voice_dsp: bool,
 }
 
-impl PowerMode {
-    pub fn from_i32(v: i32) -> Self {
-        match v {
-            0 => Self::Eco,
-            2 => Self::UltraLowLatency,
-            _ => Self::Balanced,
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            uncompressed: true,
+            frame_ms: 10,
+            voice_dsp: true,
         }
     }
+}
 
-    pub fn requested_sample_rate(self) -> u32 {
-        match self {
-            Self::Eco => 24_000,
-            Self::Balanced | Self::UltraLowLatency => 48_000,
+impl StreamConfig {
+    pub fn sanitized(self) -> Self {
+        let sr = match self.sample_rate {
+            16_000 | 24_000 | 48_000 => self.sample_rate,
+            _ => 48_000,
+        };
+        let fms = match self.frame_ms {
+            5 | 10 | 20 => self.frame_ms,
+            _ => 10,
+        };
+        Self {
+            sample_rate: sr,
+            uncompressed: self.uncompressed,
+            frame_ms: fms,
+            voice_dsp: self.voice_dsp,
         }
     }
+}
 
-    pub fn frame_duration_ms(self) -> u32 {
-        match self {
-            Self::Eco => 20,
-            Self::Balanced => 10,
-            Self::UltraLowLatency => 5,
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct DiscoveredPc {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+    pub name: String,
+    pub last_seen_ms: u64,
 }
 
 #[allow(dead_code)]
 pub(crate) struct MobileShared {
     pub running: AtomicBool,
     pub discovery_running: AtomicBool,
+    pub discovery_pin: AtomicU32,
     pub muted: AtomicBool,
     pub dtx_enabled: AtomicBool,
     pub dtx_active: AtomicBool,
+    pub uncompressed_live: AtomicBool,
+    pub denoise_level: AtomicU8, // 0=Off, 1=Balanced, 2=Strong
+    pub keyboard_suppress: AtomicBool,
     pub server_alive: AtomicBool,
     pub remote_stop_req: AtomicBool,
-    pub gain_q12: AtomicI32,         // 4096 = 100%
-    pub gate_peak: AtomicU32,        // 0..8000 in i16 amplitude units
-    pub peak_permille: AtomicU32,    // 0..1000
-    pub rtt_tenths_ms: AtomicU32,    // 0.1 ms units
+    pub stream_restart_req: AtomicBool,
+    pub gain_q12: AtomicI32,      // 4096 = 100%
+    pub gate_peak: AtomicU32,     // 0..8000 in i16 amplitude units
+    pub peak_permille: AtomicU32, // 0..1000
+    pub rtt_tenths_ms: AtomicU32, // 0.1 ms units
     pub tx_packets: AtomicU32,
     pub last_pong_ms: AtomicU64,
-    pub discovered_pc_ip: AtomicU32,
-    pub discovered_pc_port: AtomicU32,
+    pub target_ips: [AtomicU32; MAX_PC_TARGETS],
+    pub target_ports: [AtomicU16; MAX_PC_TARGETS],
     pub invite_pc_ip: AtomicU32,
     pub invite_pc_port: AtomicU32,
 }
@@ -95,19 +118,34 @@ pub(crate) struct MobileShared {
 pub(crate) static SHARED: MobileShared = MobileShared {
     running: AtomicBool::new(false),
     discovery_running: AtomicBool::new(false),
+    discovery_pin: AtomicU32::new(0),
     muted: AtomicBool::new(false),
     dtx_enabled: AtomicBool::new(true),
     dtx_active: AtomicBool::new(false),
+    uncompressed_live: AtomicBool::new(true),
+    denoise_level: AtomicU8::new(0),
+    keyboard_suppress: AtomicBool::new(false),
     server_alive: AtomicBool::new(false),
     remote_stop_req: AtomicBool::new(false),
+    stream_restart_req: AtomicBool::new(false),
     gain_q12: AtomicI32::new(4096),
     gate_peak: AtomicU32::new(180),
     peak_permille: AtomicU32::new(0),
     rtt_tenths_ms: AtomicU32::new(0),
     tx_packets: AtomicU32::new(0),
     last_pong_ms: AtomicU64::new(0),
-    discovered_pc_ip: AtomicU32::new(0),
-    discovered_pc_port: AtomicU32::new(0),
+    target_ips: [
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ],
+    target_ports: [
+        AtomicU16::new(0),
+        AtomicU16::new(0),
+        AtomicU16::new(0),
+        AtomicU16::new(0),
+    ],
     invite_pc_ip: AtomicU32::new(0),
     invite_pc_port: AtomicU32::new(0),
 };
@@ -124,6 +162,58 @@ fn now_us_u32() -> u32 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u32
 }
 
+/// Atomically updates the lock-free multi-PC simulcast target list (up to 4 PCs at once).
+pub fn set_active_targets_internal(targets: &[(Ipv4Addr, u16)]) {
+    for i in 0..MAX_PC_TARGETS {
+        if let Some(&(ip, port)) = targets.get(i) {
+            SHARED.target_ports[i].store(port.max(1), Ordering::Relaxed);
+            SHARED.target_ips[i].store(u32::from(ip), Ordering::Release);
+        } else {
+            SHARED.target_ips[i].store(0, Ordering::Release);
+            SHARED.target_ports[i].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn active_targets_internal() -> Vec<(Ipv4Addr, u16)> {
+    let mut out = Vec::with_capacity(MAX_PC_TARGETS);
+    for i in 0..MAX_PC_TARGETS {
+        let ip_u32 = SHARED.target_ips[i].load(Ordering::Acquire);
+        if ip_u32 != 0 {
+            let port = SHARED.target_ports[i].load(Ordering::Relaxed);
+            if port > 0 {
+                out.push((Ipv4Addr::from(ip_u32), port));
+            }
+        }
+    }
+    out
+}
+
+pub fn remove_active_target_ip(ip: Ipv4Addr) -> usize {
+    let target_u32 = u32::from(ip);
+    let mut remaining = 0usize;
+    for i in 0..MAX_PC_TARGETS {
+        let cur = SHARED.target_ips[i].load(Ordering::Acquire);
+        if cur == target_u32 {
+            SHARED.target_ips[i].store(0, Ordering::Release);
+            SHARED.target_ports[i].store(0, Ordering::Relaxed);
+        } else if cur != 0 {
+            remaining += 1;
+        }
+    }
+    remaining
+}
+
+pub fn send_bye_to_pc_internal(ip: Ipv4Addr, port: u16, pin: u32) {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        let mut bye = [0u8; HEADER_SIZE];
+        let n = build_packet(PacketType::Bye, 0, 48_000, 0, 0, now_us_u32(), pin, &[], &mut bye);
+        if n > 0 {
+            let _ = sock.send_to(&bye[..n], SocketAddrV4::new(ip, port.max(1)));
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 fn configure_android_lowdelay_udp_socket(sock: &UdpSocket) {
     use std::os::fd::AsRawFd;
@@ -136,10 +226,10 @@ fn configure_android_lowdelay_udp_socket(sock: &UdpSocket) {
     const SO_SNDBUF: i32 = 7;
     unsafe {
         let fd = sock.as_raw_fd();
-        // DSCP EF (Expedited Forwarding 0xB8) tells Linux kernel & Wi-Fi WMM to use Voice AC_VO queue!
+        // DSCP EF (0xB8) places UDP voice packets in Wi-Fi WMM AC_VO priority queue
         let tos: i32 = 0xB8;
         let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, (&tos as *const i32).cast(), 4);
-        let snd_buf: i32 = 131_072;
+        let snd_buf: i32 = 262_144;
         let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (&snd_buf as *const i32).cast(), 4);
     }
 }
@@ -147,14 +237,16 @@ fn configure_android_lowdelay_udp_socket(sock: &UdpSocket) {
 /// Pre-allocated real-time audio callback state (zero heap allocations inside AAudio callback!).
 pub struct RealtimeCaptureProcessor {
     socket: UdpSocket,
-    target: SocketAddrV4,
     pin: u32,
-    power_mode: PowerMode,
+    frame_ms: u32,
     sample_rate: u32,
     frame_samples: usize,
 
     accum_buf: [i16; MAX_SAMPLES_PER_PACKET],
     accum_len: usize,
+    f32_scratch: [f32; MAX_SAMPLES_PER_PACKET],
+    enhancer: SpeechEnhancer,
+
     tx_buf: [u8; MAX_UDP_PACKET_SIZE],
     adpcm_payload: [u8; MAX_SAMPLES_PER_PACKET],
     adpcm_state: AdpcmState,
@@ -165,30 +257,26 @@ pub struct RealtimeCaptureProcessor {
 }
 
 impl RealtimeCaptureProcessor {
-    pub fn new(
-        socket: UdpSocket,
-        target: SocketAddrV4,
-        pin: u32,
-        power_mode: PowerMode,
-        actual_sample_rate: u32,
-    ) -> Self {
+    pub fn new(socket: UdpSocket, pin: u32, cfg: StreamConfig, actual_sample_rate: u32) -> Self {
+        let cfg = cfg.sanitized();
         let sr = if actual_sample_rate >= 8000 {
             actual_sample_rate
         } else {
-            power_mode.requested_sample_rate()
+            cfg.sample_rate
         };
-        let frame_samples = (((sr * power_mode.frame_duration_ms()) / 1000) as usize)
-            .clamp(120, MAX_SAMPLES_PER_PACKET);
+        let frame_samples =
+            (((sr * cfg.frame_ms) / 1000) as usize).clamp(80, MAX_SAMPLES_PER_PACKET);
 
         Self {
             socket,
-            target,
             pin,
-            power_mode,
+            frame_ms: cfg.frame_ms,
             sample_rate: sr,
             frame_samples,
             accum_buf: [0i16; MAX_SAMPLES_PER_PACKET],
             accum_len: 0,
+            f32_scratch: [0.0f32; MAX_SAMPLES_PER_PACKET],
+            enhancer: SpeechEnhancer::new(),
             tx_buf: [0u8; MAX_UDP_PACKET_SIZE],
             adpcm_payload: [0u8; MAX_SAMPLES_PER_PACKET],
             adpcm_state: AdpcmState::default(),
@@ -196,6 +284,37 @@ impl RealtimeCaptureProcessor {
             hangover_frames: 15,
             last_heartbeat_ms: 0,
         }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn reconfigure_rate(&mut self, actual_sr: u32) {
+        if actual_sr >= 8000 && actual_sr != self.sample_rate {
+            self.sample_rate = actual_sr;
+            self.frame_samples =
+                (((actual_sr * self.frame_ms) / 1000) as usize).clamp(80, MAX_SAMPLES_PER_PACKET);
+            self.enhancer.reset();
+        }
+    }
+
+    #[inline]
+    fn send_to_all_targets(&self, data: &[u8]) -> bool {
+        let mut sent_any = false;
+        for i in 0..MAX_PC_TARGETS {
+            let ip_u32 = SHARED.target_ips[i].load(Ordering::Acquire);
+            if ip_u32 == 0 {
+                continue;
+            }
+            let port = SHARED.target_ports[i].load(Ordering::Relaxed);
+            if port == 0 {
+                continue;
+            }
+            let addr = SocketAddrV4::new(Ipv4Addr::from(ip_u32), port);
+            if self.socket.send_to(data, addr).is_ok() {
+                sent_any = true;
+            }
+        }
+        sent_any
     }
 
     #[inline]
@@ -223,7 +342,7 @@ impl RealtimeCaptureProcessor {
                     &mut self.tx_buf[..HEADER_SIZE],
                 );
                 if n > 0 {
-                    let _ = self.socket.send_to(&self.tx_buf[..n], self.target);
+                    let _ = self.send_to_all_targets(&self.tx_buf[..n]);
                 }
             }
             return;
@@ -247,20 +366,34 @@ impl RealtimeCaptureProcessor {
     #[inline]
     fn flush_one_frame(&mut self) {
         let n = self.frame_samples;
+
+        // Optional on-device spectral ambient noise removal & keyboard click suppression
+        let denoise = DenoiseLevel::from_u8(SHARED.denoise_level.load(Ordering::Relaxed));
+        let kb_sup = SHARED.keyboard_suppress.load(Ordering::Relaxed);
+        if denoise != DenoiseLevel::Off || kb_sup {
+            let inv = 1.0f32 / 32768.0f32;
+            for i in 0..n {
+                self.f32_scratch[i] = (self.accum_buf[i] as f32) * inv;
+            }
+            self.enhancer.process_in_place(&mut self.f32_scratch[..n], denoise, kb_sup);
+            for i in 0..n {
+                self.accum_buf[i] = (self.f32_scratch[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+            }
+        }
+
         let gain_q12 = SHARED.gain_q12.load(Ordering::Relaxed);
         let gate_peak = SHARED.gate_peak.load(Ordering::Relaxed) as u16;
 
-        // Handwritten AArch64 NEON single-pass assembly kernel
+        // Handwritten AArch64 NEON single-pass assembly kernel (gain + saturate + peak + VAD energy)
         let metrics = process_i16_capture_asm(&mut self.accum_buf[..n], gain_q12, gate_peak);
         let permille = ((metrics.peak as u32) * 1000) / 32767;
         SHARED.peak_permille.store(permille, Ordering::Relaxed);
 
-        let dtx_enabled =
-            self.power_mode != PowerMode::UltraLowLatency && SHARED.dtx_enabled.load(Ordering::Relaxed);
+        let dtx_enabled = self.frame_ms > 5 && SHARED.dtx_enabled.load(Ordering::Relaxed);
         if dtx_enabled {
             let energy_floor = ((gate_peak as u64) * (gate_peak as u64)) / 4;
             if !metrics.gated && metrics.mean_square >= energy_floor.max(1600) {
-                self.hangover_frames = if self.power_mode == PowerMode::Eco { 10 } else { 18 };
+                self.hangover_frames = if self.frame_ms >= 20 { 10 } else { 18 };
             } else if self.hangover_frames > 0 {
                 self.hangover_frames -= 1;
             }
@@ -282,7 +415,7 @@ impl RealtimeCaptureProcessor {
                         &mut self.tx_buf[..HEADER_SIZE],
                     );
                     if pkt_len > 0 {
-                        let _ = self.socket.send_to(&self.tx_buf[..pkt_len], self.target);
+                        let _ = self.send_to_all_targets(&self.tx_buf[..pkt_len]);
                     }
                 }
                 return;
@@ -290,17 +423,40 @@ impl RealtimeCaptureProcessor {
         }
 
         SHARED.dtx_active.store(false, Ordering::Relaxed);
-        let seq = self.seq;
-        self.seq = self.seq.wrapping_add(1);
         let ts = now_us_u32();
+        let uncompressed = SHARED.uncompressed_live.load(Ordering::Relaxed);
 
-        let pkt_len = if self.power_mode == PowerMode::Eco {
+        if uncompressed {
+            // Keep each uncompressed UDP datagram <= 980 bytes (480 samples) so zero IP fragmentation over VPN/Wi-Fi
+            const MTU_SAFE_PCM_CHUNK: usize = 480;
+            let mut offset = 0usize;
+            while offset < n {
+                let chunk_len = (n - offset).min(MTU_SAFE_PCM_CHUNK);
+                let seq = self.seq;
+                self.seq = self.seq.wrapping_add(1);
+                let pkt_len = build_pcm16_packet(
+                    0,
+                    self.sample_rate,
+                    seq,
+                    ts,
+                    self.pin,
+                    &self.accum_buf[offset..offset + chunk_len],
+                    &mut self.tx_buf,
+                );
+                if pkt_len > 0 && self.send_to_all_targets(&self.tx_buf[..pkt_len]) {
+                    SHARED.tx_packets.fetch_add(1, Ordering::Relaxed);
+                }
+                offset += chunk_len;
+            }
+        } else {
+            let seq = self.seq;
+            self.seq = self.seq.wrapping_add(1);
             let adpcm_bytes = adpcm::encode_block(
                 &self.accum_buf[..n],
                 &mut self.adpcm_state,
                 &mut self.adpcm_payload,
             );
-            build_packet(
+            let pkt_len = build_packet(
                 PacketType::AudioAdpcm4,
                 0,
                 self.sample_rate,
@@ -310,21 +466,10 @@ impl RealtimeCaptureProcessor {
                 self.pin,
                 &self.adpcm_payload[..adpcm_bytes],
                 &mut self.tx_buf,
-            )
-        } else {
-            build_pcm16_packet(
-                0,
-                self.sample_rate,
-                seq,
-                ts,
-                self.pin,
-                &self.accum_buf[..n],
-                &mut self.tx_buf,
-            )
-        };
-
-        if pkt_len > 0 && self.socket.send_to(&self.tx_buf[..pkt_len], self.target).is_ok() {
-            SHARED.tx_packets.fetch_add(1, Ordering::Relaxed);
+            );
+            if pkt_len > 0 && self.send_to_all_targets(&self.tx_buf[..pkt_len]) {
+                SHARED.tx_packets.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -335,15 +480,49 @@ struct ActiveSession {
     #[cfg(target_os = "android")]
     processor_ptr: usize,
     socket: UdpSocket,
-    target: SocketAddrV4,
     pin: u32,
 }
 
 static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
-static DISCOVERED_PC_NAME: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+static DISCOVERED_PCS: OnceLock<Mutex<Vec<DiscoveredPc>>> = OnceLock::new();
+static INVITE_PC_NAME: OnceLock<Mutex<String>> = OnceLock::new();
 
-fn discovered_pc_name_lock() -> &'static Mutex<String> {
-    DISCOVERED_PC_NAME.get_or_init(|| Mutex::new(String::new()))
+fn discovered_pcs_lock() -> &'static Mutex<Vec<DiscoveredPc>> {
+    DISCOVERED_PCS.get_or_init(|| Mutex::new(Vec::with_capacity(6)))
+}
+
+fn invite_pc_name_lock() -> &'static Mutex<String> {
+    INVITE_PC_NAME.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn upsert_discovered_pc(ip: Ipv4Addr, port: u16, name: String) {
+    let now = now_ms();
+    let mut list = discovered_pcs_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = list.iter_mut().find(|x| x.ip == ip) {
+        item.port = port;
+        if !name.is_empty() {
+            item.name = name;
+        }
+        item.last_seen_ms = now;
+    } else {
+        if list.len() >= 6 {
+            list.remove(0);
+        }
+        list.push(DiscoveredPc {
+            ip,
+            port,
+            name: if name.is_empty() { format!("PC ({ip})") } else { name },
+            last_seen_ms: now,
+        });
+    }
+}
+
+#[allow(dead_code)]
+pub fn list_discovered_pcs_internal() -> Vec<DiscoveredPc> {
+    let now = now_ms();
+    let mut list = discovered_pcs_lock().lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|pc| now.saturating_sub(pc.last_seen_ms) <= 15_000);
+    list.clone()
 }
 
 #[cfg(target_os = "android")]
@@ -400,11 +579,14 @@ unsafe extern "C" fn aaudio_error_callback(
     _user_data: *mut c_void,
     _error: aaudio::aaudio_result_t,
 ) {
-    SHARED.running.store(false, Ordering::Release);
+    // Request a clean automatic stream restart on audio route change (headset/Bluetooth plug/unplug)
+    if SHARED.running.load(Ordering::Relaxed) {
+        SHARED.stream_restart_req.store(true, Ordering::Release);
+    }
 }
 
-fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32) {
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
+fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
 
     let rx_sock = match sock.try_clone() {
         Ok(s) => s,
@@ -412,42 +594,57 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
     };
 
     thread::spawn(move || {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 96];
         let mut ping_seq: u32 = 1;
-        let hello_len = build_packet(
-            PacketType::Hello,
-            0,
-            48_000,
-            0,
-            0,
-            now_us_u32(),
-            pin,
-            b"MicPhone-ARM64",
-            &mut buf,
-        );
-        if hello_len > 0 {
-            let _ = sock.send_to(&buf[..hello_len], target);
-        }
+        let dev_name = read_android_device_name();
+        let dev_bytes = dev_name.as_bytes();
+        let dev_slice = &dev_bytes[..dev_bytes.len().min(48)];
+        let mut greeted_ips: [u32; MAX_PC_TARGETS] = [0; MAX_PC_TARGETS];
 
         while SHARED.running.load(Ordering::Relaxed) {
+            let targets = active_targets_internal();
             let last_rtt = SHARED.rtt_tenths_ms.load(Ordering::Relaxed).min(65535) as u16;
-            let n = build_packet(
-                PacketType::Ping,
-                0,
-                48_000,
-                last_rtt,
-                ping_seq,
-                now_us_u32(),
-                pin,
-                &[],
-                &mut buf,
-            );
-            ping_seq = ping_seq.wrapping_add(1);
-            if n > 0 {
-                let _ = sock.send_to(&buf[..n], target);
-            }
 
-            for _ in 0..10 {
+            for (idx, &(ip, port)) in targets.iter().enumerate() {
+                let ip_u32 = u32::from(ip);
+                if greeted_ips[idx] != ip_u32 {
+                    greeted_ips[idx] = ip_u32;
+                    let hlen = build_packet(
+                        PacketType::Hello,
+                        0,
+                        48_000,
+                        0,
+                        0,
+                        now_us_u32(),
+                        pin,
+                        dev_slice,
+                        &mut buf,
+                    );
+                    if hlen > 0 {
+                        let _ = sock.send_to(&buf[..hlen], SocketAddrV4::new(ip, port));
+                    }
+                }
+                let n = build_packet(
+                    PacketType::Ping,
+                    0,
+                    48_000,
+                    last_rtt,
+                    ping_seq,
+                    now_us_u32(),
+                    pin,
+                    &[],
+                    &mut buf,
+                );
+                if n > 0 {
+                    let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, port));
+                }
+            }
+            for slot in greeted_ips.iter_mut().skip(targets.len()) {
+                *slot = 0;
+            }
+            ping_seq = ping_seq.wrapping_add(1);
+
+            for _ in 0..8 {
                 if !SHARED.running.load(Ordering::Relaxed) {
                     return;
                 }
@@ -462,19 +659,24 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
     });
 
     thread::spawn(move || {
-        let mut rx = [0u8; 128];
+        let mut rx = [0u8; 160];
         while SHARED.running.load(Ordering::Relaxed) {
-            let Ok((len, _)) = rx_sock.recv_from(&mut rx) else {
+            let Ok((len, src)) = rx_sock.recv_from(&mut rx) else {
                 continue;
             };
-            let Ok((hdr, _)) = parse_packet(&rx[..len], pin) else {
+            let Ok((hdr, payload)) = parse_packet(&rx[..len], pin) else {
                 continue;
             };
             match hdr.pkt_type {
                 PacketType::Welcome | PacketType::Pong => {
                     SHARED.last_pong_ms.store(now_ms(), Ordering::Relaxed);
                     SHARED.server_alive.store(true, Ordering::Relaxed);
-                    if hdr.pkt_type == PacketType::Pong {
+                    if hdr.pkt_type == PacketType::Welcome {
+                        if let SocketAddr::V4(v4) = src {
+                            let name = String::from_utf8_lossy(payload).trim().to_string();
+                            upsert_discovered_pc(*v4.ip(), v4.port(), name);
+                        }
+                    } else {
                         let rtt_us = now_us_u32().wrapping_sub(hdr.timestamp_us);
                         if rtt_us < 5_000_000 {
                             SHARED.rtt_tenths_ms.store(rtt_us / 100, Ordering::Relaxed);
@@ -482,8 +684,13 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
                     }
                 }
                 PacketType::Bye => {
-                    SHARED.remote_stop_req.store(true, Ordering::Release);
-                    break;
+                    if let SocketAddr::V4(v4) = src {
+                        let remaining = remove_active_target_ip(*v4.ip());
+                        if remaining == 0 {
+                            SHARED.remote_stop_req.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -493,6 +700,7 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, target: SocketAddrV4, pin: u32
 
 pub fn stop_engine() {
     SHARED.running.store(false, Ordering::Release);
+    SHARED.stream_restart_req.store(false, Ordering::Relaxed);
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sess) = guard.take() {
         #[cfg(target_os = "android")]
@@ -508,19 +716,11 @@ pub fn stop_engine() {
         }
 
         let mut bye = [0u8; HEADER_SIZE];
-        let n = build_packet(
-            PacketType::Bye,
-            0,
-            48_000,
-            0,
-            0,
-            now_us_u32(),
-            sess.pin,
-            &[],
-            &mut bye,
-        );
+        let n = build_packet(PacketType::Bye, 0, 48_000, 0, 0, now_us_u32(), sess.pin, &[], &mut bye);
         if n > 0 {
-            let _ = sess.socket.send_to(&bye[..n], sess.target);
+            for (ip, port) in active_targets_internal() {
+                let _ = sess.socket.send_to(&bye[..n], SocketAddrV4::new(ip, port));
+            }
         }
     }
     SHARED.peak_permille.store(0, Ordering::Relaxed);
@@ -528,14 +728,18 @@ pub fn stop_engine() {
     SHARED.dtx_active.store(false, Ordering::Relaxed);
 }
 
-pub fn start_engine(
-    target_ip: Ipv4Addr,
-    port: u16,
+pub fn start_engine_multi(
+    targets: &[(Ipv4Addr, u16)],
     pin: u32,
-    power_mode: PowerMode,
-    voice_dsp: bool,
+    cfg: StreamConfig,
 ) -> Result<(), i32> {
+    if targets.is_empty() {
+        return Err(-1);
+    }
     stop_engine();
+
+    let cfg = cfg.sanitized();
+    set_active_targets_internal(targets);
 
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, AUDIO_SOURCE_UDP_PORT))
         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
@@ -543,7 +747,6 @@ pub fn start_engine(
     #[cfg(target_os = "android")]
     configure_android_lowdelay_udp_socket(&sock);
     let _ = sock.set_nonblocking(true);
-    let target = SocketAddrV4::new(target_ip, port);
 
     SHARED.tx_packets.store(0, Ordering::Relaxed);
     SHARED.rtt_tenths_ms.store(0, Ordering::Relaxed);
@@ -551,7 +754,9 @@ pub fn start_engine(
     SHARED.server_alive.store(false, Ordering::Relaxed);
     SHARED.dtx_active.store(false, Ordering::Relaxed);
     SHARED.remote_stop_req.store(false, Ordering::Relaxed);
+    SHARED.stream_restart_req.store(false, Ordering::Relaxed);
     SHARED.muted.store(false, Ordering::Relaxed);
+    SHARED.uncompressed_live.store(cfg.uncompressed, Ordering::Relaxed);
     SHARED.running.store(true, Ordering::Release);
 
     #[cfg(target_os = "android")]
@@ -563,14 +768,14 @@ pub fn start_engine(
             return Err(-20);
         }
 
-        let req_sr = power_mode.requested_sample_rate() as i32;
-        let frames_cb = ((req_sr as u32 * power_mode.frame_duration_ms()) / 1000) as i32;
-        let perf = match power_mode {
-            PowerMode::Eco => aaudio::AAUDIO_PERFORMANCE_MODE_POWER_SAVING,
-            PowerMode::Balanced => aaudio::AAUDIO_PERFORMANCE_MODE_NONE,
-            PowerMode::UltraLowLatency => aaudio::AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+        let req_sr = cfg.sample_rate as i32;
+        let frames_cb = ((cfg.sample_rate * cfg.frame_ms) / 1000) as i32;
+        let perf = match cfg.frame_ms {
+            5 => aaudio::AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+            20 => aaudio::AAUDIO_PERFORMANCE_MODE_POWER_SAVING,
+            _ => aaudio::AAUDIO_PERFORMANCE_MODE_NONE,
         };
-        let preset = if voice_dsp {
+        let preset = if cfg.voice_dsp {
             aaudio::AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION
         } else {
             aaudio::AAUDIO_INPUT_PRESET_UNPROCESSED
@@ -600,13 +805,7 @@ pub fn start_engine(
             SHARED.running.store(false, Ordering::Release);
             -11
         })?;
-        let proc_box = Box::new(RealtimeCaptureProcessor::new(
-            cb_sock,
-            target,
-            pin,
-            power_mode,
-            req_sr as u32,
-        ));
+        let proc_box = Box::new(RealtimeCaptureProcessor::new(cb_sock, pin, cfg, cfg.sample_rate));
         let proc_raw = Box::into_raw(proc_box);
 
         aaudio::AAudioStreamBuilder_setDataCallback(
@@ -631,10 +830,7 @@ pub fn start_engine(
 
         let actual_sr = aaudio::AAudioStream_getSampleRate(stream);
         if actual_sr >= 8000 {
-            (*proc_raw).sample_rate = actual_sr as u32;
-            (*proc_raw).frame_samples =
-                (((actual_sr as u32 * power_mode.frame_duration_ms()) / 1000) as usize)
-                    .clamp(120, MAX_SAMPLES_PER_PACKET);
+            (*proc_raw).reconfigure_rate(actual_sr as u32);
         }
 
         let start_rc = aaudio::AAudioStream_requestStart(stream);
@@ -648,12 +844,9 @@ pub fn start_engine(
         (stream as usize, proc_raw as usize)
     };
 
-    #[cfg(not(target_os = "android"))]
-    let _ = (power_mode, voice_dsp);
-
     if let Ok(ctrl_sock) = sock.try_clone() {
         let _ = ctrl_sock.set_nonblocking(false);
-        spawn_keepalive_and_ping_loop(ctrl_sock, target, pin);
+        spawn_keepalive_and_ping_loop(ctrl_sock, pin);
     }
 
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -663,7 +856,6 @@ pub fn start_engine(
         #[cfg(target_os = "android")]
         processor_ptr,
         socket: sock,
-        target,
         pin,
     });
 
@@ -681,6 +873,17 @@ pub(crate) fn set_dtx_enabled_internal(enabled: bool) {
 }
 
 #[allow(dead_code)]
+pub(crate) fn set_uncompressed_internal(uncompressed: bool) {
+    SHARED.uncompressed_live.store(uncompressed, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_denoise_internal(level: u8, keyboard_suppress: bool) {
+    SHARED.denoise_level.store(level.min(2), Ordering::Relaxed);
+    SHARED.keyboard_suppress.store(keyboard_suppress, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
 pub(crate) fn set_gain_and_gate_internal(gain_pct: i32, gate_peak: i32) {
     let q12 = ((gain_pct.clamp(0, 400) * 4096) / 100).clamp(0, 16384);
     SHARED.gain_q12.store(q12, Ordering::Relaxed);
@@ -688,11 +891,12 @@ pub(crate) fn set_gain_and_gate_internal(gain_pct: i32, gate_peak: i32) {
 }
 
 #[allow(dead_code)]
-pub(crate) fn read_telemetry_internal() -> (bool, bool, bool, u32, u32, u32) {
+pub(crate) fn read_telemetry_internal() -> (bool, bool, bool, bool, u32, u32, u32) {
     (
         SHARED.server_alive.load(Ordering::Relaxed),
         SHARED.dtx_active.load(Ordering::Relaxed),
         SHARED.remote_stop_req.load(Ordering::Relaxed),
+        SHARED.stream_restart_req.load(Ordering::Relaxed),
         SHARED.rtt_tenths_ms.load(Ordering::Relaxed),
         SHARED.peak_permille.load(Ordering::Relaxed),
         SHARED.tx_packets.load(Ordering::Relaxed),
@@ -701,6 +905,7 @@ pub(crate) fn read_telemetry_internal() -> (bool, bool, bool, u32, u32, u32) {
 
 #[allow(dead_code)]
 pub(crate) fn start_discovery_internal(pin: u32) {
+    SHARED.discovery_pin.store(pin, Ordering::Relaxed);
     if SHARED.discovery_running.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -722,32 +927,24 @@ pub(crate) fn start_discovery_internal(pin: u32) {
             let Ok((len, src)) = sock.recv_from(&mut rx) else {
                 continue;
             };
-            let std::net::SocketAddr::V4(src_v4) = src else {
+            let SocketAddr::V4(src_v4) = src else {
                 continue;
             };
-            let Ok((hdr, payload)) = parse_packet(&rx[..len], pin) else {
+            let cur_pin = SHARED.discovery_pin.load(Ordering::Relaxed);
+            let Ok((hdr, payload)) = parse_packet(&rx[..len], cur_pin) else {
                 continue;
             };
-            let pc_ip_u32 = u32::from(*src_v4.ip());
+            let pc_ip = *src_v4.ip();
             let pc_port = if hdr.sample_count > 0 {
-                hdr.sample_count as u32
+                hdr.sample_count
             } else {
-                48765
+                DEFAULT_UDP_PORT
             };
-            if !payload.is_empty() {
-                let pc_name = String::from_utf8_lossy(payload).trim().to_string();
-                if !pc_name.is_empty() {
-                    *discovered_pc_name_lock()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = pc_name;
-                }
-            }
+            let pc_name = String::from_utf8_lossy(payload).trim().to_string();
 
             match hdr.pkt_type {
                 PacketType::PcBeacon | PacketType::DiscoverResp => {
-                    SHARED.discovered_pc_ip.store(pc_ip_u32, Ordering::Relaxed);
-                    SHARED.discovered_pc_port.store(pc_port, Ordering::Relaxed);
-
+                    upsert_discovered_pc(pc_ip, pc_port, pc_name);
                     let n = build_packet(
                         PacketType::PhoneReady,
                         0,
@@ -755,26 +952,26 @@ pub(crate) fn start_discovery_internal(pin: u32) {
                         0,
                         1,
                         now_us_u32(),
-                        pin,
+                        cur_pin,
                         dev_slice,
                         &mut tx,
                     );
                     if n > 0 {
-                        let _ = sock.send_to(
-                            &tx[..n],
-                            SocketAddrV4::new(*src_v4.ip(), pc_port as u16),
-                        );
+                        let _ = sock.send_to(&tx[..n], SocketAddrV4::new(pc_ip, pc_port));
                     }
                 }
                 PacketType::ConnectInvite => {
-                    SHARED.discovered_pc_ip.store(pc_ip_u32, Ordering::Relaxed);
-                    SHARED.discovered_pc_port.store(pc_port, Ordering::Relaxed);
-                    SHARED.invite_pc_ip.store(pc_ip_u32, Ordering::Relaxed);
-                    SHARED.invite_pc_port.store(pc_port, Ordering::Release);
+                    upsert_discovered_pc(pc_ip, pc_port, pc_name.clone());
+                    *invite_pc_name_lock().lock().unwrap_or_else(|e| e.into_inner()) = pc_name;
+                    SHARED.invite_pc_ip.store(u32::from(pc_ip), Ordering::Relaxed);
+                    SHARED.invite_pc_port.store(pc_port as u32, Ordering::Release);
                 }
                 PacketType::Bye => {
                     if SHARED.running.load(Ordering::Relaxed) {
-                        SHARED.remote_stop_req.store(true, Ordering::Release);
+                        let remaining = remove_active_target_ip(pc_ip);
+                        if remaining == 0 {
+                            SHARED.remote_stop_req.store(true, Ordering::Release);
+                        }
                     }
                 }
                 _ => {}
@@ -789,47 +986,56 @@ pub(crate) fn stop_discovery_internal() {
 }
 
 #[allow(dead_code)]
-pub(crate) fn poll_discovery_internal() -> Option<(bool, u16, Ipv4Addr, String)> {
-    let pc_name = discovered_pc_name_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+pub(crate) fn take_pending_invite_internal() -> Option<(Ipv4Addr, u16, String)> {
     let inv_port = SHARED.invite_pc_port.swap(0, Ordering::AcqRel);
     if inv_port > 0 {
         let inv_ip = SHARED.invite_pc_ip.swap(0, Ordering::Relaxed);
         if inv_ip != 0 {
-            return Some((true, inv_port as u16, Ipv4Addr::from(inv_ip), pc_name));
+            let name = invite_pc_name_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return Some((Ipv4Addr::from(inv_ip), inv_port as u16, name));
         }
     }
-    let ip = SHARED.discovered_pc_ip.load(Ordering::Relaxed);
-    let port = SHARED.discovered_pc_port.load(Ordering::Relaxed);
-    if ip == 0 {
-        return None;
-    }
-    Some((false, (port as u16).max(1), Ipv4Addr::from(ip), pc_name))
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+
     #[test]
     fn processor_dtx_suppresses_silent_packets() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
-        let target = match rx.local_addr().unwrap() {
-            std::net::SocketAddr::V4(v4) => v4,
+        let port = match rx.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
             _ => unreachable!(),
         };
 
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_active_targets_internal(&[(Ipv4Addr::LOCALHOST, port)]);
         SHARED.running.store(true, Ordering::Release);
         SHARED.muted.store(false, Ordering::Relaxed);
+        SHARED.dtx_enabled.store(true, Ordering::Relaxed);
+        SHARED.uncompressed_live.store(false, Ordering::Relaxed);
+        SHARED.denoise_level.store(0, Ordering::Relaxed);
+        SHARED.keyboard_suppress.store(false, Ordering::Relaxed);
         SHARED.gain_q12.store(4096, Ordering::Relaxed);
         SHARED.gate_peak.store(200, Ordering::Relaxed);
         SHARED.tx_packets.store(0, Ordering::Relaxed);
 
-        let mut proc = RealtimeCaptureProcessor::new(tx, target, 0, PowerMode::Eco, 24_000);
+        let cfg = StreamConfig {
+            sample_rate: 24_000,
+            uncompressed: false,
+            frame_ms: 20,
+            voice_dsp: true,
+        };
+        let mut proc = RealtimeCaptureProcessor::new(tx, 0, cfg, 24_000);
         proc.hangover_frames = 0;
 
         let silent = [10i16; 480];
@@ -843,5 +1049,65 @@ mod tests {
         proc.on_audio_samples(&voice);
         assert_eq!(SHARED.tx_packets.load(Ordering::Relaxed), 1);
         assert!(!SHARED.dtx_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn processor_simulcasts_to_two_pcs_and_switches_uncompressed_live() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let rx1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx1.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        rx2.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        let p1 = match rx1.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
+            _ => unreachable!(),
+        };
+        let p2 = match rx2.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
+            _ => unreachable!(),
+        };
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_active_targets_internal(&[(Ipv4Addr::LOCALHOST, p1), (Ipv4Addr::LOCALHOST, p2)]);
+        SHARED.running.store(true, Ordering::Release);
+        SHARED.muted.store(false, Ordering::Relaxed);
+        SHARED.dtx_enabled.store(false, Ordering::Relaxed);
+        SHARED.uncompressed_live.store(true, Ordering::Relaxed);
+        SHARED.denoise_level.store(1, Ordering::Relaxed);
+        SHARED.keyboard_suppress.store(true, Ordering::Relaxed);
+        SHARED.gain_q12.store(4096, Ordering::Relaxed);
+        SHARED.gate_peak.store(0, Ordering::Relaxed);
+
+        let cfg = StreamConfig {
+            sample_rate: 48_000,
+            uncompressed: true,
+            frame_ms: 10,
+            voice_dsp: true,
+        };
+        let mut proc = RealtimeCaptureProcessor::new(tx, 0, cfg, 48_000);
+        let voice = [3200i16; 480];
+        proc.on_audio_samples(&voice);
+
+        let mut buf1 = [0u8; MAX_UDP_PACKET_SIZE];
+        let mut buf2 = [0u8; MAX_UDP_PACKET_SIZE];
+        let (n1, _) = rx1.recv_from(&mut buf1).expect("PC #1 must receive PCM16");
+        let (n2, _) = rx2.recv_from(&mut buf2).expect("PC #2 must receive PCM16 simultaneously");
+        let (h1, _) = parse_packet(&buf1[..n1], 0).unwrap();
+        let (h2, _) = parse_packet(&buf2[..n2], 0).unwrap();
+        assert_eq!(h1.pkt_type, PacketType::AudioPcm16);
+        assert_eq!(h2.pkt_type, PacketType::AudioPcm16);
+        assert_eq!(h1.sample_count, 480);
+        assert_eq!(h2.sample_count, 480);
+
+        // Live toggle from Uncompressed PCM16 -> Compressed ADPCM4 without restarting stream
+        set_uncompressed_internal(false);
+        proc.on_audio_samples(&voice);
+        let (n1b, _) = rx1.recv_from(&mut buf1).expect("PC #1 must receive ADPCM4");
+        let (n2b, _) = rx2.recv_from(&mut buf2).expect("PC #2 must receive ADPCM4");
+        let (h1b, _) = parse_packet(&buf1[..n1b], 0).unwrap();
+        let (h2b, _) = parse_packet(&buf2[..n2b], 0).unwrap();
+        assert_eq!(h1b.pkt_type, PacketType::AudioAdpcm4);
+        assert_eq!(h2b.pkt_type, PacketType::AudioAdpcm4);
+        assert!(n1b < n1 / 2, "ADPCM packet must be <50% size of PCM16");
     }
 }

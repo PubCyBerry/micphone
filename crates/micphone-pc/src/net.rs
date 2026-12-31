@@ -1,8 +1,13 @@
-//! Shared lock-free engine state, pure IP-based LAN/USB/VPN discovery, and zero-allocation UDP receiver.
+//! Lock-free 4-channel multi-device UDP receiver & audio mixer for Windows 10+.
+//!
+//! Supports all topologies seamlessly:
+//! - 1 PC <- 1 Phone
+//! - 1 PC <- 2..4 Phones / Tablets simultaneously (lock-free per-source jitter rings mixed in real time)
+//! - Continuous multi-interface IPv4 discovery even while devices are actively streaming
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,9 +21,88 @@ use micphone_core::ringbuf::LockFreeJitterBuffer;
 use crate::net_if::LocalInterface;
 
 pub const SAMPLE_RATE: u32 = 48_000;
+pub const MAX_REMOTE_SOURCES: usize = 4;
 
-/// Static 64 KB cache-line aligned lock-free jitter buffer (zero heap allocations).
-pub static JITTER_RING: LockFreeJitterBuffer = LockFreeJitterBuffer::new(1200); // 25ms @ 48kHz
+/// Lock-free per-device receiver slot (zero heap allocations on the audio or UDP hot paths).
+pub struct RemoteSourceSlot {
+    pub ring: LockFreeJitterBuffer,
+    pub ip: AtomicU32,
+    pub port: AtomicU16,
+    pub last_seen_ms: AtomicU64,
+    pub rtt_us: AtomicU32,
+    pub mode: AtomicU32, // 0=idle, 1=PCM16, 2=ADPCM4, 3=DTX, 4=Muted
+    pub sample_rate: AtomicU32,
+    pub muted: AtomicBool,
+    pub peak_permille: AtomicU32,
+}
+
+impl RemoteSourceSlot {
+    const fn new() -> Self {
+        Self {
+            ring: LockFreeJitterBuffer::new(1200), // 25 ms @ 48 kHz
+            ip: AtomicU32::new(0),
+            port: AtomicU16::new(0),
+            last_seen_ms: AtomicU64::new(0),
+            rtt_us: AtomicU32::new(0),
+            mode: AtomicU32::new(0),
+            sample_rate: AtomicU32::new(SAMPLE_RATE),
+            muted: AtomicBool::new(false),
+            peak_permille: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        let last = self.last_seen_ms.load(Ordering::Relaxed);
+        last != 0 && self.ip.load(Ordering::Relaxed) != 0 && now_ms.saturating_sub(last) <= 3500
+    }
+
+    pub fn clear(&self) {
+        self.ring.reset_counters_and_stream();
+        self.last_seen_ms.store(0, Ordering::Relaxed);
+        self.ip.store(0, Ordering::Relaxed);
+        self.port.store(0, Ordering::Relaxed);
+        self.mode.store(0, Ordering::Relaxed);
+        self.peak_permille.store(0, Ordering::Relaxed);
+        self.muted.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Static lock-free 4-channel remote microphone bank (mixed seamlessly on WASAPI thread).
+pub static SOURCES: [RemoteSourceSlot; MAX_REMOTE_SOURCES] = [
+    RemoteSourceSlot::new(),
+    RemoteSourceSlot::new(),
+    RemoteSourceSlot::new(),
+    RemoteSourceSlot::new(),
+];
+
+static SOURCE_NAMES: OnceLock<Mutex<[String; MAX_REMOTE_SOURCES]>> = OnceLock::new();
+
+fn source_names() -> &'static Mutex<[String; MAX_REMOTE_SOURCES]> {
+    SOURCE_NAMES.get_or_init(|| {
+        Mutex::new([
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ])
+    })
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct ConnectedSourceInfo {
+    pub slot: usize,
+    pub ip: Ipv4Addr,
+    pub port: u16,
+    pub name: String,
+    pub transport: &'static str,
+    pub rtt_ms: f32,
+    pub mode: u32,
+    pub sample_rate: u32,
+    pub muted: bool,
+    pub peak_permille: u32,
+}
 
 #[derive(Clone, Debug)]
 pub struct DiscoveredPhone {
@@ -61,7 +145,7 @@ pub fn seed_saved_peers(saved_ips: &[String]) {
             existing.saved = true;
         } else {
             reg.push(DiscoveredPhone {
-                name: format!("Saved Phone ({ip})"),
+                name: format!("Saved ({ip})"),
                 ip,
                 transport: classify_transport(ip),
                 app_ready: false,
@@ -113,7 +197,7 @@ fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
     } else {
         reg.push(DiscoveredPhone {
             name: if raw_name.is_empty() {
-                format!("Phone ({ip})")
+                format!("Device ({ip})")
             } else {
                 raw_name
             },
@@ -126,50 +210,92 @@ fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
     }
 }
 
+fn lookup_known_name(ip: Ipv4Addr) -> String {
+    if let Ok(reg) = phone_registry().lock() {
+        if let Some(d) = reg.iter().find(|x| x.ip == ip) {
+            return d.name.clone();
+        }
+    }
+    format!("Device ({ip})")
+}
+
+/// Finds or allocates a lock-free mixer slot for `ip` (reusing stale/inactive slots cleanly).
+fn acquire_slot_for(ip: Ipv4Addr, now: u64) -> usize {
+    let ip_u32 = u32::from(ip);
+    // 1. Existing slot for same IP
+    for (idx, s) in SOURCES.iter().enumerate() {
+        if s.ip.load(Ordering::Relaxed) == ip_u32 {
+            return idx;
+        }
+    }
+    // 2. First inactive/empty slot
+    for (idx, s) in SOURCES.iter().enumerate() {
+        if !s.is_active(now) {
+            s.clear();
+            s.ip.store(ip_u32, Ordering::Relaxed);
+            if let Ok(mut names) = source_names().lock() {
+                names[idx] = lookup_known_name(ip);
+            }
+            return idx;
+        }
+    }
+    // 3. Evict oldest active slot if all 4 slots are busy
+    let mut oldest_idx = 0usize;
+    let mut oldest_ts = u64::MAX;
+    for (idx, s) in SOURCES.iter().enumerate() {
+        let ts = s.last_seen_ms.load(Ordering::Relaxed);
+        if ts < oldest_ts {
+            oldest_ts = ts;
+            oldest_idx = idx;
+        }
+    }
+    SOURCES[oldest_idx].clear();
+    SOURCES[oldest_idx].ip.store(ip_u32, Ordering::Relaxed);
+    if let Ok(mut names) = source_names().lock() {
+        names[oldest_idx] = lookup_known_name(ip);
+    }
+    oldest_idx
+}
+
 pub struct EngineState {
     pub running: AtomicBool,
+    pub master_muted: AtomicBool,
     pub port: AtomicU16,
     pub pin: AtomicU32,
     pub gain_pct: AtomicU32,
     pub target_buffer_ms: AtomicU32,
     pub noise_gate_permille: AtomicU32,
+    pub denoise_level: AtomicU8, // 0=Off, 1=Balanced, 2=Strong
+    pub keyboard_suppress: AtomicBool,
     pub soft_limiter: AtomicBool,
     pub use_iaudioclient3: AtomicBool,
     pub selected_device_idx: AtomicUsize,
     pub device_switch_seq: AtomicU32,
 
     pub last_peak_permille: AtomicU32,
-    pub client_ip: AtomicU32,
-    pub client_port: AtomicU16,
-    pub client_last_seen_ms: AtomicU64,
-    pub client_rtt_us: AtomicU32,
-    pub client_mode: AtomicU32, // 0 = idle, 1 = PCM16, 2 = ADPCM4, 3 = DTX Silence, 4 = Muted
     pub active_wasapi_ac3: AtomicBool,
 }
 
 pub static STATE: EngineState = EngineState {
     running: AtomicBool::new(true),
+    master_muted: AtomicBool::new(false),
     port: AtomicU16::new(DEFAULT_UDP_PORT),
     pin: AtomicU32::new(0),
     gain_pct: AtomicU32::new(100),
     target_buffer_ms: AtomicU32::new(25),
     noise_gate_permille: AtomicU32::new(0),
+    denoise_level: AtomicU8::new(1),
+    keyboard_suppress: AtomicBool::new(true),
     soft_limiter: AtomicBool::new(true),
     use_iaudioclient3: AtomicBool::new(true),
     selected_device_idx: AtomicUsize::new(0),
     device_switch_seq: AtomicU32::new(0),
 
     last_peak_permille: AtomicU32::new(0),
-    client_ip: AtomicU32::new(0),
-    client_port: AtomicU16::new(0),
-    client_last_seen_ms: AtomicU64::new(0),
-    client_rtt_us: AtomicU32::new(0),
-    client_mode: AtomicU32::new(0),
     active_wasapi_ac3: AtomicBool::new(false),
 };
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
-static CLIENT_NAME: OnceLock<Mutex<String>> = OnceLock::new();
 
 #[inline]
 pub fn monotonic_ms() -> u64 {
@@ -182,36 +308,100 @@ pub fn monotonic_us_u32() -> u32 {
 }
 
 pub fn set_target_buffer_ms(ms: u32) {
-    let clamped = ms.clamp(10, 200);
+    let clamped = ms.clamp(5, 200);
     STATE.target_buffer_ms.store(clamped, Ordering::Relaxed);
     let samples = ((SAMPLE_RATE as usize) * (clamped as usize)) / 1000;
-    JITTER_RING.set_target_samples(samples);
+    for s in &SOURCES {
+        s.ring.set_target_samples(samples);
+    }
 }
 
-pub fn client_connected() -> Option<(Ipv4Addr, u16, String, &'static str)> {
-    let last = STATE.client_last_seen_ms.load(Ordering::Relaxed);
-    if last == 0 || monotonic_ms().saturating_sub(last) > 3500 {
-        return None;
+pub fn reset_all_source_rings() {
+    for s in &SOURCES {
+        s.ring.reset_counters_and_stream();
     }
-    let ip_u32 = STATE.client_ip.load(Ordering::Relaxed);
-    if ip_u32 == 0 {
-        return None;
-    }
-    let ip = Ipv4Addr::from(ip_u32);
-    let name = CLIENT_NAME
-        .get_or_init(|| Mutex::new(String::from("Phone")))
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_else(|_| String::from("Phone"));
-    Some((
-        ip,
-        STATE.client_port.load(Ordering::Relaxed),
-        name,
-        classify_transport(ip),
-    ))
 }
 
-/// Sends a direct IP `ConnectInvite` packet to invite a phone at `target_ip` to stream to this PC.
+pub fn total_dropped_packets() -> u64 {
+    let mut sum = 0u64;
+    for s in &SOURCES {
+        sum += s.ring.packets_lost.load(Ordering::Relaxed) as u64;
+    }
+    sum
+}
+
+pub fn list_connected_sources() -> Vec<ConnectedSourceInfo> {
+    let now = monotonic_ms();
+    let names = source_names().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (idx, s) in SOURCES.iter().enumerate() {
+        if !s.is_active(now) {
+            continue;
+        }
+        let ip = Ipv4Addr::from(s.ip.load(Ordering::Relaxed));
+        let name = if names[idx].is_empty() {
+            ip.to_string()
+        } else {
+            names[idx].clone()
+        };
+        out.push(ConnectedSourceInfo {
+            slot: idx,
+            ip,
+            port: s.port.load(Ordering::Relaxed),
+            name,
+            transport: classify_transport(ip),
+            rtt_ms: (s.rtt_us.load(Ordering::Relaxed) as f32) / 1000.0,
+            mode: s.mode.load(Ordering::Relaxed),
+            sample_rate: s.sample_rate.load(Ordering::Relaxed),
+            muted: s.muted.load(Ordering::Relaxed),
+            peak_permille: s.peak_permille.load(Ordering::Relaxed),
+        });
+    }
+    out
+}
+
+pub fn toggle_source_mute(ip: Ipv4Addr) {
+    let ip_u32 = u32::from(ip);
+    for s in &SOURCES {
+        if s.ip.load(Ordering::Relaxed) == ip_u32 {
+            let next = !s.muted.load(Ordering::Relaxed);
+            s.muted.store(next, Ordering::Relaxed);
+            break;
+        }
+    }
+}
+
+pub fn disconnect_source_by_ip(ip: Ipv4Addr) {
+    let ip_u32 = u32::from(ip);
+    let pin = STATE.pin.load(Ordering::Relaxed);
+    for s in &SOURCES {
+        if s.ip.load(Ordering::Relaxed) == ip_u32 {
+            let cport = s.port.load(Ordering::Relaxed);
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let mut buf = [0u8; 32];
+                let n = build_packet(PacketType::Bye, 0, SAMPLE_RATE, 0, 0, monotonic_us_u32(), pin, &[], &mut buf);
+                if n > 0 {
+                    if cport > 0 {
+                        let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, cport));
+                    }
+                    let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, DISCOVERY_UDP_PORT));
+                }
+            }
+            s.clear();
+            break;
+        }
+    }
+}
+
+pub fn disconnect_all_sources() {
+    let active = list_connected_sources();
+    for c in active {
+        disconnect_source_by_ip(c.ip);
+    }
+    STATE.last_peak_permille.store(0, Ordering::Relaxed);
+}
+
+/// Sends a direct IP `ConnectInvite` packet to invite a phone/tablet at `target_ip` to stream to this PC.
 pub fn send_connect_invite(target_ip: Ipv4Addr, hostname: &str) {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         return;
@@ -234,34 +424,6 @@ pub fn send_connect_invite(target_ip: Ipv4Addr, hostname: &str) {
     if n > 0 {
         let _ = sock.send_to(&buf[..n], SocketAddrV4::new(target_ip, DISCOVERY_UDP_PORT));
     }
-}
-
-pub fn disconnect_active_client() {
-    if let Some((ip, cport, _, _)) = client_connected() {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-            let pin = STATE.pin.load(Ordering::Relaxed);
-            let mut buf = [0u8; 32];
-            let n = build_packet(
-                PacketType::Bye,
-                0,
-                SAMPLE_RATE,
-                0,
-                0,
-                monotonic_us_u32(),
-                pin,
-                &[],
-                &mut buf,
-            );
-            if n > 0 {
-                let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, cport));
-                let _ = sock.send_to(&buf[..n], SocketAddrV4::new(ip, DISCOVERY_UDP_PORT));
-            }
-        }
-    }
-    JITTER_RING.reset_counters_and_stream();
-    STATE.client_last_seen_ms.store(0, Ordering::Relaxed);
-    STATE.client_mode.store(0, Ordering::Relaxed);
-    STATE.last_peak_permille.store(0, Ordering::Relaxed);
 }
 
 #[inline]
@@ -295,7 +457,7 @@ fn resample_into_48k(
     out_len
 }
 
-fn broadcast_idle_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u32, seq: u32) {
+fn broadcast_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u32, seq: u32) {
     let mut pkt = [0u8; 128];
     let n = build_packet(
         PacketType::PcBeacon,
@@ -311,21 +473,11 @@ fn broadcast_idle_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u
     if n == 0 {
         return;
     }
-    // 1. Global + per-adapter subnet broadcast (discovers Wi-Fi LAN & USB Tethering phones automatically)
-    let _ = sock.send_to(
-        &pkt[..n],
-        SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_UDP_PORT),
-    );
-    let bcasts = broadcast_registry()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_UDP_PORT));
+    let bcasts = broadcast_registry().lock().map(|g| g.clone()).unwrap_or_default();
     for bcast in bcasts {
         let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(bcast, DISCOVERY_UDP_PORT));
     }
-
-    // 2. Direct unicast beacons to saved/recent phone IPs (works across VPN / Tailscale / routed networks
-    //    without any VPN CLI dependency, and punches Windows Firewall statefully on port 48767!)
     let peers = list_discovered_phones();
     for p in peers {
         let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, DISCOVERY_UDP_PORT));
@@ -371,7 +523,7 @@ fn configure_win10_realtime_udp_socket(sock: &UdpSocket) {
             core::ptr::null_mut(),
             core::ptr::null(),
         );
-        let rcv_buf: i32 = 262_144;
+        let rcv_buf: i32 = 524_288; // 512 KB for up to 4 simultaneous high-bitrate PCM streams
         let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&rcv_buf as *const i32).cast(), 4);
         let dscp_ef: i32 = 0xB8;
         let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, (&dscp_ef as *const i32).cast(), 4);
@@ -385,7 +537,7 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
         UdpSocket::bind(bind_addr).map_err(|e| format!("Failed to bind UDP {bind_addr}: {e}"))?;
     configure_win10_realtime_udp_socket(&sock);
     let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
 
     let mut rx_buf = [0u8; MAX_UDP_PACKET_SIZE + 64];
     let mut tx_buf = [0u8; 128];
@@ -397,14 +549,14 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     let mut beacon_seq: u32 = 1;
 
     while STATE.running.load(Ordering::Relaxed) {
-        if client_connected().is_none() {
-            let now = monotonic_ms();
-            if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= 2500 {
-                last_beacon_ms = now.max(1);
-                let pin = STATE.pin.load(Ordering::Relaxed);
-                broadcast_idle_beacons(&sock, host_slice, port, pin, beacon_seq);
-                beacon_seq = beacon_seq.wrapping_add(1);
-            }
+        let now = monotonic_ms();
+        // Keep discovering additional phones/tablets even while 1..3 devices are already connected!
+        let interval = if list_connected_sources().is_empty() { 2500 } else { 4000 };
+        if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= interval {
+            last_beacon_ms = now.max(1);
+            let pin = STATE.pin.load(Ordering::Relaxed);
+            broadcast_beacons(&sock, host_slice, port, pin, beacon_seq);
+            beacon_seq = beacon_seq.wrapping_add(1);
         }
 
         let (len, src_addr) = match sock.recv_from(&mut rx_buf) {
@@ -413,9 +565,16 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                if client_connected().is_none() {
+                let mut any_live = false;
+                for s in &SOURCES {
+                    if s.is_active(now) {
+                        any_live = true;
+                    } else if s.ip.load(Ordering::Relaxed) != 0 {
+                        s.clear();
+                    }
+                }
+                if !any_live {
                     STATE.last_peak_permille.store(0, Ordering::Relaxed);
-                    STATE.client_mode.store(0, Ordering::Relaxed);
                 }
                 continue;
             }
@@ -432,10 +591,11 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
             SocketAddr::V4(v4) => v4,
             SocketAddr::V6(_) => continue,
         };
+        let ip = *src_v4.ip();
 
         match hdr.pkt_type {
             PacketType::DiscoverReq => {
-                note_phone_ready(*src_v4.ip(), payload);
+                note_phone_ready(ip, payload);
                 let n = build_packet(
                     PacketType::DiscoverResp,
                     0,
@@ -453,31 +613,29 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
                 continue;
             }
             PacketType::PhoneReady => {
-                note_phone_ready(*src_v4.ip(), payload);
+                note_phone_ready(ip, payload);
                 continue;
             }
             _ => {}
         }
 
-        STATE.client_ip.store(u32::from(*src_v4.ip()), Ordering::Relaxed);
-        STATE.client_port.store(src_v4.port(), Ordering::Relaxed);
-        STATE.client_last_seen_ms.store(monotonic_ms(), Ordering::Relaxed);
+        let slot_idx = acquire_slot_for(ip, now);
+        let slot = &SOURCES[slot_idx];
+        slot.port.store(src_v4.port(), Ordering::Relaxed);
+        slot.last_seen_ms.store(now, Ordering::Relaxed);
 
         match hdr.pkt_type {
             PacketType::Hello => {
                 if !payload.is_empty() {
                     let cname = String::from_utf8_lossy(payload).trim().to_string();
-                    note_phone_ready(*src_v4.ip(), payload);
-                    if let Ok(mut g) = CLIENT_NAME
-                        .get_or_init(|| Mutex::new(String::from("Phone")))
-                        .lock()
-                    {
-                        if !cname.is_empty() {
-                            *g = cname;
+                    note_phone_ready(ip, payload);
+                    if !cname.is_empty() {
+                        if let Ok(mut names) = source_names().lock() {
+                            names[slot_idx] = cname;
                         }
                     }
                 }
-                JITTER_RING.reset_counters_and_stream();
+                slot.ring.reset_counters_and_stream();
                 let n = build_packet(
                     PacketType::Welcome,
                     0,
@@ -495,13 +653,18 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
             }
             PacketType::Ping => {
                 if hdr.sample_count > 0 {
-                    STATE
-                        .client_rtt_us
-                        .store((hdr.sample_count as u32) * 100, Ordering::Relaxed);
+                    slot.rtt_us.store((hdr.sample_count as u32) * 100, Ordering::Relaxed);
                 }
+                let muted_flag = if STATE.master_muted.load(Ordering::Relaxed)
+                    || slot.muted.load(Ordering::Relaxed)
+                {
+                    FLAG_MUTED
+                } else {
+                    0
+                };
                 let n = build_packet(
                     PacketType::Pong,
-                    if JITTER_RING.is_muted() { FLAG_MUTED } else { 0 },
+                    muted_flag,
                     SAMPLE_RATE,
                     0,
                     hdr.seq,
@@ -516,23 +679,21 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
             }
             PacketType::Heartbeat => {
                 if (hdr.flags & FLAG_MUTED) != 0 {
-                    STATE.client_mode.store(4, Ordering::Relaxed);
+                    slot.mode.store(4, Ordering::Relaxed);
                 } else if (hdr.flags & FLAG_DTX_SILENCE) != 0 {
-                    STATE.client_mode.store(3, Ordering::Relaxed);
+                    slot.mode.store(3, Ordering::Relaxed);
                 }
-                JITTER_RING.mark_dtx_silence();
-                STATE.last_peak_permille.store(0, Ordering::Relaxed);
+                slot.ring.mark_dtx_silence();
+                slot.peak_permille.store(0, Ordering::Relaxed);
             }
             PacketType::Bye => {
-                JITTER_RING.reset_counters_and_stream();
-                STATE.client_last_seen_ms.store(0, Ordering::Relaxed);
-                STATE.client_mode.store(0, Ordering::Relaxed);
-                STATE.last_peak_permille.store(0, Ordering::Relaxed);
+                slot.clear();
             }
             PacketType::AudioPcm16 => {
                 if (hdr.flags & FLAG_MUTED) != 0 {
-                    STATE.client_mode.store(4, Ordering::Relaxed);
-                    JITTER_RING.mark_dtx_silence();
+                    slot.mode.store(4, Ordering::Relaxed);
+                    slot.ring.mark_dtx_silence();
+                    slot.peak_permille.store(0, Ordering::Relaxed);
                     continue;
                 }
                 let count = (hdr.sample_count as usize)
@@ -541,27 +702,33 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
                 for i in 0..count {
                     pcm_scratch[i] = i16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]);
                 }
-                let out_n =
-                    resample_into_48k(&pcm_scratch[..count], hdr.sample_rate, &mut resampled_scratch);
-                JITTER_RING.push_frame(&resampled_scratch[..out_n], hdr.seq);
-                STATE.client_mode.store(1, Ordering::Relaxed);
+                let sr = if hdr.sample_rate >= 8000 { hdr.sample_rate } else { SAMPLE_RATE };
+                let prev_sr = slot.sample_rate.swap(sr, Ordering::Relaxed);
+                if prev_sr != sr {
+                    slot.ring.reset_counters_and_stream();
+                }
+                let out_n = resample_into_48k(&pcm_scratch[..count], sr, &mut resampled_scratch);
+                slot.ring.push_frame(&resampled_scratch[..out_n], hdr.seq);
+                slot.mode.store(1, Ordering::Relaxed);
             }
             PacketType::AudioAdpcm4 => {
                 if (hdr.flags & FLAG_MUTED) != 0 {
-                    STATE.client_mode.store(4, Ordering::Relaxed);
-                    JITTER_RING.mark_dtx_silence();
+                    slot.mode.store(4, Ordering::Relaxed);
+                    slot.ring.mark_dtx_silence();
+                    slot.peak_permille.store(0, Ordering::Relaxed);
                     continue;
                 }
                 let count = (hdr.sample_count as usize).min(MAX_SAMPLES_PER_PACKET);
                 let dec = adpcm::decode_block(payload, count, &mut pcm_scratch);
                 if dec > 0 {
-                    let out_n = resample_into_48k(
-                        &pcm_scratch[..dec],
-                        hdr.sample_rate,
-                        &mut resampled_scratch,
-                    );
-                    JITTER_RING.push_frame(&resampled_scratch[..out_n], hdr.seq);
-                    STATE.client_mode.store(2, Ordering::Relaxed);
+                    let sr = if hdr.sample_rate >= 8000 { hdr.sample_rate } else { SAMPLE_RATE };
+                    let prev_sr = slot.sample_rate.swap(sr, Ordering::Relaxed);
+                    if prev_sr != sr {
+                        slot.ring.reset_counters_and_stream();
+                    }
+                    let out_n = resample_into_48k(&pcm_scratch[..dec], sr, &mut resampled_scratch);
+                    slot.ring.push_frame(&resampled_scratch[..out_n], hdr.seq);
+                    slot.mode.store(2, Ordering::Relaxed);
                 }
             }
             _ => {}

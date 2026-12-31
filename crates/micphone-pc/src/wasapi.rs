@@ -11,9 +11,9 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 
-use micphone_core::asm_dsp::pcm_i16_to_f32_stereo_asm;
+use micphone_core::denoise::{DenoiseLevel, SpeechEnhancer};
 
-use crate::net::{JITTER_RING, SAMPLE_RATE, STATE};
+use crate::net::{monotonic_ms, reset_all_source_rings, SAMPLE_RATE, SOURCES, STATE};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -664,6 +664,8 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
         let (mmcss, revert_mmcss) = enter_mmcss_pro_audio();
 
         let mut mono_scratch = [0i16; 4800];
+        let mut mix_f32 = [0.0f32; 4800];
+        let mut enhancer = SpeechEnhancer::new();
 
         while STATE.running.load(Ordering::Relaxed) {
             let observed_seq = STATE.device_switch_seq.load(Ordering::Acquire);
@@ -834,7 +836,8 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             }
             let render_client = render_void as *mut IAudioRenderClient;
 
-            JITTER_RING.reset_counters_and_stream();
+            reset_all_source_rings();
+            enhancer.reset();
             let _ = ((*(*audio_client).lpVtbl).Start)(audio_client);
 
             while STATE.running.load(Ordering::Relaxed)
@@ -848,6 +851,7 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
 
                 let mut padding: u32 = 0;
                 if ((*(*audio_client).lpVtbl).GetCurrentPadding)(audio_client, &mut padding) < 0 {
+                    // Device invalidated / sleep-resume recovery: break cleanly & reopen
                     break;
                 }
                 let avail = (buf_frames.saturating_sub(padding) as usize).min(mono_scratch.len());
@@ -862,37 +866,77 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                     break;
                 }
 
-                let popped = JITTER_RING.pop_into(&mut mono_scratch[..avail]);
-                let dst_f32 = core::slice::from_raw_parts_mut(p_data as *mut f32, avail * 2);
+                let master_muted = STATE.master_muted.load(Ordering::Relaxed);
+                let now = monotonic_ms();
+                let mut active_mixed = 0usize;
+                mix_f32[..avail].fill(0.0);
 
-                if popped == 0 {
-                    // Release silent buffer flag (AUDCLNT_BUFFERFLAGS_SILENT = 2) so Windows
-                    // audio mixer can skip mixing silence and save extra CPU cycles!
+                if !master_muted {
+                    const INV_I16: f32 = 1.0 / 32768.0;
+                    for slot in &SOURCES {
+                        if !slot.is_active(now) || slot.muted.load(Ordering::Relaxed) {
+                            slot.peak_permille.store(0, Ordering::Relaxed);
+                            continue;
+                        }
+                        let popped = slot.ring.pop_into(&mut mono_scratch[..avail]);
+                        if popped > 0 {
+                            let mut slot_peak = 0.0f32;
+                            for i in 0..avail {
+                                let v = (mono_scratch[i] as f32) * INV_I16;
+                                let av = v.abs();
+                                if av > slot_peak {
+                                    slot_peak = av;
+                                }
+                                mix_f32[i] += v;
+                            }
+                            slot.peak_permille
+                                .store(((slot_peak * 1000.0) as u32).min(1000), Ordering::Relaxed);
+                            active_mixed += 1;
+                        } else {
+                            let prev = slot.peak_permille.load(Ordering::Relaxed);
+                            slot.peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                if active_mixed == 0 {
                     let _ = ((*(*render_client).lpVtbl).ReleaseBuffer)(render_client, avail as u32, 2);
                     let prev = STATE.last_peak_permille.load(Ordering::Relaxed);
                     STATE.last_peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
                 } else {
-                    let gain = (STATE.gain_pct.load(Ordering::Relaxed) as f32) * 0.01;
-                    // Handwritten x86_64 SSE2 assembly converts i16 mono -> stereo f32 directly into WASAPI buffer!
-                    let mut peak = pcm_i16_to_f32_stereo_asm(&mono_scratch[..avail], dst_f32, gain);
+                    // Apply real-time RNNoise-style perceptual ambient denoiser & keyboard click suppressor
+                    let dn_lvl = DenoiseLevel::from_u8(STATE.denoise_level.load(Ordering::Relaxed));
+                    let kb_sup = STATE.keyboard_suppress.load(Ordering::Relaxed);
+                    if dn_lvl != DenoiseLevel::Off || kb_sup {
+                        enhancer.process_in_place(&mut mix_f32[..avail], dn_lvl, kb_sup);
+                    }
 
-                    // Optional PC-side receiver noise gate
+                    let gain = (STATE.gain_pct.load(Ordering::Relaxed) as f32) * 0.01;
+                    let soft_lim = STATE.soft_limiter.load(Ordering::Relaxed);
+                    let dst_f32 = core::slice::from_raw_parts_mut(p_data as *mut f32, avail * 2);
+
+                    let mut peak = 0.0f32;
+                    for i in 0..avail {
+                        let mut v = mix_f32[i] * gain;
+                        if soft_lim && v.abs() > 0.90 {
+                            v = v.tanh();
+                        } else {
+                            v = v.clamp(-1.0, 1.0);
+                        }
+                        let av = v.abs();
+                        if av > peak {
+                            peak = av;
+                        }
+                        dst_f32[i * 2] = v;
+                        dst_f32[i * 2 + 1] = v;
+                    }
+
                     let gate_pm = STATE.noise_gate_permille.load(Ordering::Relaxed);
                     if gate_pm > 0 && ((peak * 1000.0) as u32) < gate_pm {
                         let _ = ((*(*render_client).lpVtbl).ReleaseBuffer)(render_client, avail as u32, 2);
                         let prev = STATE.last_peak_permille.load(Ordering::Relaxed);
                         STATE.last_peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
                         continue;
-                    }
-
-                    // Optional soft limiter to prevent harsh digital clipping above 0.94
-                    if peak > 0.94 && STATE.soft_limiter.load(Ordering::Relaxed) {
-                        for s in dst_f32.iter_mut() {
-                            if s.abs() > 0.90 {
-                                *s = s.tanh();
-                            }
-                        }
-                        peak = peak.tanh();
                     }
 
                     let _ = ((*(*render_client).lpVtbl).ReleaseBuffer)(render_client, avail as u32, 0);

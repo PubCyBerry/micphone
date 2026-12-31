@@ -19,8 +19,8 @@ use config::AppConfig;
 use micphone_core::asm_dsp::has_x86_64_avx2;
 use micphone_core::protocol::DEFAULT_UDP_PORT;
 use net::{
-    client_connected, run_udp_receiver, seed_saved_peers, send_connect_invite,
-    set_interface_broadcasts, set_target_buffer_ms, JITTER_RING, SAMPLE_RATE, STATE,
+    list_connected_sources, run_udp_receiver, seed_saved_peers, send_connect_invite,
+    set_interface_broadcasts, set_target_buffer_ms, total_dropped_packets, STATE,
 };
 use net_if::query_local_network;
 use wasapi::{enumerate_output_devices, probe_virtual_loopback, run_wasapi_render_loop};
@@ -317,6 +317,12 @@ fn main() {
         .noise_gate_permille
         .store(cfg.noise_gate_permille, Ordering::Relaxed);
     STATE
+        .denoise_level
+        .store(cfg.denoise_level, Ordering::Relaxed);
+    STATE
+        .keyboard_suppress
+        .store(cfg.keyboard_suppress, Ordering::Relaxed);
+    STATE
         .soft_limiter
         .store(cfg.soft_limiter, Ordering::Relaxed);
     STATE
@@ -379,21 +385,15 @@ fn main() {
 
         while STATE.running.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_secs(2));
-            if let Some((ip, cport, cname, transport)) = client_connected() {
-                let buf_ms = (JITTER_RING.buffered_samples() * 1000) / (SAMPLE_RATE as usize);
-                let rx = JITTER_RING.packets_received.load(Ordering::Relaxed);
-                let lost = JITTER_RING.packets_lost.load(Ordering::Relaxed);
-                let under = JITTER_RING.underruns.load(Ordering::Relaxed);
-                let mode = match STATE.client_mode.load(Ordering::Relaxed) {
-                    1 => "PCM16",
-                    2 => "ADPCM4-Eco",
-                    3 => "DTX-Silence",
-                    4 => "Muted",
-                    _ => "Idle",
-                };
-                println!(
-                    "[LIVE] {cname} ({ip}:{cport}, {transport}) | {mode} | buf={buf_ms}ms | pkts={rx} lost={lost} underrun={under}"
-                );
+            let active = list_connected_sources();
+            if !active.is_empty() {
+                let dropped = total_dropped_packets();
+                for s in &active {
+                    println!(
+                        "[LIVE] {} ({}:{}, {}) | {} Hz | rtt={:.1}ms | dropped={dropped}",
+                        s.name, s.ip, s.port, s.transport, s.sample_rate, s.rtt_ms
+                    );
+                }
             }
         }
     } else {

@@ -42,7 +42,7 @@ $workDir = "$repoRoot\android\build"
 if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
 New-Item -ItemType Directory -Force -Path "$workDir\compiled_res", "$workDir\apk_stage\lib\arm64-v8a" | Out-Null
 
-# The one class Android needs to run a foreground service. All its methods are native.
+# The classes Android starts by name. All their methods are native.
 cargo run --release --quiet -p soundlink-dex -- "$workDir\apk_stage\classes.dex"
 if ($LASTEXITCODE -ne 0) { throw "soundlink-dex failed with exit code $LASTEXITCODE" }
 
@@ -63,7 +63,7 @@ $flatFiles = (Get-ChildItem "$workDir\compiled_res\*.flat").FullName
     -I $androidJar `
     --manifest "$repoRoot\android\AndroidManifest.xml" `
     --min-sdk-version 33 `
-    --target-sdk-version 34 `
+    --target-sdk-version 35 `
     --version-code $verCode `
     --version-name $verName `
     $flatFiles

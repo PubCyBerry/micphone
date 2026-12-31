@@ -25,6 +25,7 @@ use soundlink_core::motion::{
 };
 use soundlink_core::crypto::Key;
 use soundlink_core::protocol::{is_device_name_char, DEFAULT_UDP_PORT, MAX_DEVICE_NAME_BYTES};
+use soundlink_core::update::Status;
 
 #[cfg(test)]
 use soundlink_uicheck as seen;
@@ -131,6 +132,8 @@ impl TextEdit {
     }
 }
 
+const SETTINGS_FILE: &str = "soundlink_cfg.txt";
+
 /// Whether the system bars need dark icons.
 static LIGHT_BARS: AtomicBool = AtomicBool::new(false);
 static TEXT_EDIT: Mutex<Option<TextEdit>> = Mutex::new(None);
@@ -199,6 +202,9 @@ enum TouchAction {
     /// Whether the PC that asks may connect.
     AnswerPairing(bool),
     ForgetPcs,
+    /// Checks for a new version or installs the one that was found.
+    Update,
+    ToggleAutoUpdate,
 }
 
 /// Cards that explain their options.
@@ -209,9 +215,10 @@ enum HelpCard {
     Input,
     General,
     Security,
+    Update,
 }
 
-const HELP_CARDS: usize = 5;
+const HELP_CARDS: usize = 6;
 
 struct MobileMotion {
     last_tick: Instant,
@@ -243,6 +250,10 @@ struct MobileMotion {
     sw_autoaccept: Spring,
     sw_wakelock: Spring,
     sw_battery: Spring,
+    sw_update: Spring,
+    /// Everything on the update button follows this one value.
+    update: Exchange<Status>,
+    update_fill: Spring,
     help: [Spring; HELP_CARDS],
     /// The card with a connection request.
     pairing: Spring,
@@ -326,6 +337,10 @@ struct AppUiModel {
     did_auto_start: bool,
     notifications_asked: bool,
     notifications_allowed: bool,
+    update: Status,
+    auto_update: bool,
+    /// Latest version the user has been told about.
+    told_version: String,
     /// The user closed the notification. Opening the app or starting the microphone brings it back.
     service_closed: bool,
     service_retry: Instant,
@@ -616,7 +631,7 @@ impl AppUiModel {
     }
 
     fn load(data_dir: PathBuf, os: SystemInfo) -> Self {
-        let config_file = data_dir.join("soundlink_cfg.txt");
+        let config_file = data_dir.join(SETTINGS_FILE);
         let mut lang_pref = LangPref::Auto;
         let mut theme = ThemeMode::Auto;
         let mut device_name = String::new();
@@ -634,6 +649,8 @@ impl AppUiModel {
         let mut auto_accept_pc = true;
         let mut use_wakelock = true;
         let mut notifications_asked = false;
+        let mut auto_update = false;
+        let mut told_version = String::new();
 
         if let Ok(txt) = std::fs::read_to_string(&config_file) {
             for line in txt.lines() {
@@ -689,6 +706,8 @@ impl AppUiModel {
                         "auto" => auto_accept_pc = v == "1",
                         "wakelock" => use_wakelock = v == "1",
                         "notify_asked" => notifications_asked = v == "1",
+                        "auto_update" => auto_update = v == "1",
+                        "told_version" => told_version = v.to_string(),
                         _ => {}
                     }
                 }
@@ -738,6 +757,9 @@ impl AppUiModel {
             sw_autoaccept: switch(auto_accept_pc),
             sw_wakelock: switch(use_wakelock),
             sw_battery: switch(false),
+            sw_update: switch(auto_update),
+            update: Exchange::new(Status::Unknown),
+            update_fill: Spring::control(0.0),
             help: [Spring::nav(0.0); HELP_CARDS],
             pairing: Spring::nav(0.0),
         };
@@ -791,6 +813,9 @@ impl AppUiModel {
             did_auto_start: false,
             notifications_asked,
             notifications_allowed: false,
+            update: Status::Unknown,
+            auto_update,
+            told_version,
             service_closed: false,
             service_retry: Instant::now(),
             connected_since_ms: 0,
@@ -808,7 +833,7 @@ impl AppUiModel {
         let saved = |s: &SavedPc| format!("{}:{}|{}|{}", s.ip, s.port, s.name, hex(s.key));
         let saved_str: Vec<String> = self.saved_pcs.iter().map(saved).collect();
         let data = format!(
-            "device_name={}\nlang={}\ntheme={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\nnotify_asked={}\n",
+            "device_name={}\nlang={}\ntheme={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\nnotify_asked={}\nauto_update={}\ntold_version={}\n",
             self.device_name,
             self.lang_pref.as_str(),
             self.theme.as_str(),
@@ -827,7 +852,9 @@ impl AppUiModel {
             if self.auto_start_on_launch { 1 } else { 0 },
             if self.auto_accept_pc { 1 } else { 0 },
             if self.use_wakelock { 1 } else { 0 },
-            self.notifications_asked as u8
+            self.notifications_asked as u8,
+            self.auto_update as u8,
+            self.told_version
         );
         let _ = std::fs::write(&self.config_file, data);
     }
@@ -878,11 +905,19 @@ impl AppUiModel {
             &mut a.sw_wakelock,
             &mut a.sw_battery,
             &mut a.pairing,
+            &mut a.sw_update,
+            &mut a.update_fill,
         ] {
             moving |= spring.step(dt);
         }
         for help in &mut a.help {
             moving |= help.step(dt);
+        }
+        moving |= a.update.step(self.update.phase(), dt);
+        if self.update.is_filling() {
+            a.update_fill.set_target(self.update.progress());
+        } else if a.update.amount(Status::is_filling) == 0.0 {
+            a.update_fill.snap(0.0);
         }
 
         // Smooth inertial scroll momentum decay
@@ -1102,16 +1137,48 @@ impl Painter<'_, '_> {
         #[cfg(test)]
         seen::button(rc);
         let inner = rc.inset(self.dp(3));
-        self.group(inner, look.fill, opacity, |p| {
-            let text_w = if label.is_empty() { 0 } else { p.text_width(label, size, true) };
-            let icon_w = p.dp(icon_size::BUTTON);
-            let gap = if text_w > 0 { p.dp(6) } else { 0 };
-            let x = (rc.x0 + rc.x1 - icon_w - gap - text_w) / 2;
-            p.icon(UiRect::new(x, rc.y0, x + icon_w, rc.y1), icon_size::BUTTON, icon, look.ink);
-            if text_w > 0 {
-                let x = x + icon_w + gap;
-                p.text(UiRect::new(x, rc.y0, x + text_w, rc.y1), label, size, true, look.ink, Align::Left);
+        self.group(inner, look.fill, opacity, |p| p.icon_label(rc, icon, label, size, look.ink));
+        self.zone(rc, act);
+    }
+
+    fn icon_label(&mut self, rc: UiRect, icon: Icon, label: &str, size: i32, color: Rgb) {
+        let text_w = if label.is_empty() { 0 } else { self.text_width(label, size, true) };
+        let icon_w = self.dp(icon_size::BUTTON);
+        let gap = if text_w > 0 { self.dp(6) } else { 0 };
+        let x = (rc.x0 + rc.x1 - icon_w - gap - text_w) / 2;
+        self.icon(UiRect::new(x, rc.y0, x + icon_w, rc.y1), icon_size::BUTTON, icon, color);
+        if text_w > 0 {
+            let x = x + icon_w + gap;
+            self.text(UiRect::new(x, rc.y0, x + text_w, rc.y1), label, size, true, color, Align::Left);
+        }
+    }
+
+    /// Button that also shows its result. A download fills it from the left.
+    fn update_button(&mut self, rc: UiRect) {
+        let (th, act, stage) = (self.th, TouchAction::Update, self.ui.anim.update);
+        let (from, to, t) = stage.parts();
+        let look = self.mix(from.tone(), to.tone(), t, act);
+        self.fill(rc, look.fill, look.border, radius::SM);
+        #[cfg(test)]
+        seen::button(rc);
+        let inner = rc.inset(self.dp(3));
+        let filling = stage.amount(Status::is_filling);
+        let mut backdrop = look.fill;
+        if filling > 0.0 {
+            let fill = self.ui.anim.update_fill.value.clamp(0.0, 1.0);
+            let w = ((inner.x1 - inner.x0) as f32 * fill).round().max(self.dp(8) as f32) as i32;
+            let (color, border) = (look.fill.lerp(th.accent_soft, filling), look.fill.lerp(th.accent_border, filling));
+            // Not recorded for the layout tests, because it passes below the label as it grows.
+            let rad = self.dp(radius::XS) as f32;
+            self.cv.fill_round_card_alpha(UiRect { x1: inner.x0 + w, ..inner }, color, border, rad, 1.0);
+            if fill > 0.5 {
+                backdrop = color;
             }
+        }
+        let (phase, opacity) = stage.content(|s| s);
+        let shown = if phase == self.ui.update.phase() { self.ui.update } else { phase };
+        self.group(inner.inset(self.dp(1)), backdrop, opacity, |p| {
+            p.icon_label(rc, shown.icon(), &shown.label(p.tr).to_string(), FS_SUB, look.ink);
         });
         self.zone(rc, act);
     }
@@ -1360,6 +1427,12 @@ impl Painter<'_, '_> {
             let color = th.text_secondary.lerp(th.text_primary, near.max(self.ui.anim.press.get(act)));
             let mid = rc.y0 + self.dp(29);
             self.icon(UiRect::new(rc.x0, rc.y0 + self.dp(4), rc.x1, mid), icon_size::ENTRY, icon, color);
+            // A new version waits in the settings.
+            let waiting = self.ui.anim.update.amount(|s| s.ready().is_some());
+            if tab == MobileTab::Settings && waiting > 0.0 {
+                let (x, y) = ((rc.x0 + rc.x1) / 2 + self.dp(13), rc.y0 + self.dp(9));
+                self.cv.fill_circle_alpha(x as f32, y as f32, 3.0 * self.unit(), th.accent, waiting);
+            }
             let label_rc = UiRect::new(rc.x0 + self.dp(4), mid, rc.x1 - self.dp(4), rc.y1 - self.dp(4));
             self.group(label_rc, th.chrome.lerp(th.accent_soft, near), relabel, |p| {
                 p.text(label_rc, label, FS_SUB, true, color, Align::Center);
@@ -1756,7 +1829,20 @@ impl Painter<'_, '_> {
         self.button(rc, look, 0.4 + 0.6 * on, Icon::Close, &label, FS_SUB, act);
         self.about(y + 188, &topics[2], help);
 
-        let y = y + 196;
+        let y = y + 196 + space::CARD_GAP;
+        let topics = [
+            topic(Icon::Download, tr.update_new, tr.about_update),
+            topic(Icon::Refresh, tr.update_auto, tr.about_auto_phone),
+        ];
+        let help = self.help_card(y, y + 148, tr.update_title, HelpCard::Update, &topics);
+        self.row(y + 44, true, topics[0], 1.0, SEG_W, None);
+        let rc = self.rc(COL_R - SEG_W, y + 51, COL_R, y + 85);
+        self.update_button(rc);
+        self.about(y + 92, &topics[0], help);
+        let auto = [(self.ui.anim.sw_update.value, TouchAction::ToggleAutoUpdate)];
+        self.toggle_rows(y + 92, &topics[1..], &auto, help);
+
+        let y = y + 148;
         let rc = self.rc(COL_L, y + 10, COL_R, y + 32);
         self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), FS_SUB, false, th.text_tertiary, Align::Center);
         y + 32

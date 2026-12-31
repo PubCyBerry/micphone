@@ -1,7 +1,7 @@
 //! Raw C FFI bindings to Android 13+ (API 33+) NDK `libaaudio.so`.
 //!
 //! Captures hardware `i16` mono audio directly into a native C callback without
-//! any Java, Kotlin, or `classes.dex` anywhere in the process.
+//! any Java or Kotlin anywhere in the process.
 
 #![cfg(target_os = "android")]
 #![allow(non_camel_case_types, dead_code)]

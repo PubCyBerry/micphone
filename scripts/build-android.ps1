@@ -6,7 +6,7 @@ if (Test-Path "$env:USERPROFILE\.cargo\bin") {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }
 
-# Locate JAVA_HOME (used strictly for jar/keytool/apksigner APK packaging & v2/v3 signing, zero javac/d8/DEX!)
+# Locate JAVA_HOME (used strictly for jar/keytool/apksigner APK packaging & v2/v3 signing, zero javac/d8!)
 if (-not $env:JAVA_HOME -or -not (Test-Path "$env:JAVA_HOME\bin\jar.exe")) {
     $miseExe = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\jdx.mise_Microsoft.Winget.Source_8wekyb3d8bbwe\mise\bin\mise.exe"
     if (Test-Path $miseExe) {
@@ -42,7 +42,11 @@ $workDir = "$repoRoot\android\build"
 if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
 New-Item -ItemType Directory -Force -Path "$workDir\compiled_res", "$workDir\apk_stage\lib\arm64-v8a" | Out-Null
 
-Write-Host "[2/4] Linking Android 13+ codeless NativeActivity manifest & vector icon with aapt2..."
+# The one class Android needs to run a foreground service. All its methods are native.
+cargo run --release --quiet -p soundlink-dex -- "$workDir\apk_stage\classes.dex"
+if ($LASTEXITCODE -ne 0) { throw "soundlink-dex failed with exit code $LASTEXITCODE" }
+
+Write-Host "[2/4] Linking Android 13+ NativeActivity manifest & vector icon with aapt2..."
 $manifestXml = Get-Content "$repoRoot\android\AndroidManifest.xml" -Raw
 $verName = if ($manifestXml -match 'android:versionName="([0-9]+)\.([0-9]+)\.([0-9]+)"') {
     $verCode = ([int]$Matches[1] * 10000) + ([int]$Matches[2] * 100) + [int]$Matches[3]
@@ -65,12 +69,12 @@ $flatFiles = (Get-ChildItem "$workDir\compiled_res\*.flat").FullName
     $flatFiles
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
-Write-Host "[3/4] Embedding arm64-v8a/libsoundlink_mobile.so (Zero DEX, ZIP STORE Method=0)..."
+Write-Host "[3/4] Embedding arm64-v8a/libsoundlink_mobile.so and classes.dex (ZIP STORE Method=0)..."
 $jarExe = Join-Path $env:JAVA_HOME "bin\jar.exe"
 Copy-Item -Force "$repoRoot\target\aarch64-linux-android\release\libsoundlink_mobile.so" "$workDir\apk_stage\lib\arm64-v8a\libsoundlink_mobile.so"
 
-& $jarExe u0f "$workDir\unaligned.apk" -C "$workDir\apk_stage" "lib/arm64-v8a/libsoundlink_mobile.so"
-if ($LASTEXITCODE -ne 0) { throw "jar u0f libsoundlink_mobile.so failed" }
+& $jarExe u0f "$workDir\unaligned.apk" -C "$workDir\apk_stage" "lib/arm64-v8a/libsoundlink_mobile.so" -C "$workDir\apk_stage" "classes.dex"
+if ($LASTEXITCODE -ne 0) { throw "jar u0f failed" }
 
 New-Item -ItemType Directory -Force -Path "$repoRoot\dist" | Out-Null
 & $zipalign -f -p 4 "$workDir\unaligned.apk" "$workDir\aligned.apk"
@@ -96,4 +100,4 @@ Remove-Item -Force "$repoRoot\dist\soundlink-mobile.apk.idsig" -ErrorAction Sile
 
 $apkKb = [Math]::Round((Get-Item "$repoRoot\dist\soundlink-mobile.apk").Length / 1KB, 1)
 $soKb = [Math]::Round((Get-Item "$repoRoot\target\aarch64-linux-android\release\libsoundlink_mobile.so").Length / 1KB, 1)
-Write-Host "Built pure-native dist\soundlink-mobile.apk ($apkKb KB total, 0 DEX, libsoundlink_mobile.so = $soKb KB)"
+Write-Host "Built pure-native dist\soundlink-mobile.apk ($apkKb KB total, libsoundlink_mobile.so = $soKb KB)"

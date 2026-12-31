@@ -23,7 +23,8 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Audio Quality, Uncompressed & Low-Latency Control**: Independently pick your sample rate (`16 kHz` / `24 kHz` / `48 kHz`), switch live between **Uncompressed lossless PCM** and bandwidth-saving compressed audio, and tune frame & jitter buffers (`5 ms` / `10 ms` / `20 ms` on Android, `5-150 ms` on Windows).
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
-- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, screen-off background support, and built-in loopback test.
+- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, and built-in loopback test.
+- **Runs in the Background**: The microphone keeps streaming while the phone is locked or another app is open. A notification, also on the lock screen, shows the state and connection time and has buttons to mute, stop, and start.
 - **Explained Options**: A `(?)` button on each card says in one or two sentences what its options do.
 - **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address.
 - **Fluid, Calm Interface (EN / 한국어)**: One white and cobalt design on both platforms with **light and dark modes** that follow the system, hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery), and automatic **English & 한국어** localization.
@@ -57,11 +58,12 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 <details>
 <summary><strong>Technical Architecture & Building from Source</strong></summary>
 
-Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2/SSE2 and `aarch64` NEON) with **zero third-party Cargo crates**, **zero Java/Kotlin**, and **zero `classes.dex`**.
+Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2/SSE2 and `aarch64` NEON) with **zero third-party Cargo crates** and **zero Java/Kotlin**.
 
 - **Core (`crates/soundlink-core`)**: `#![no_std]` SIMD DSP/VAD kernels, 512-pt FFT 22-band Bark MCRA spectral voice denoiser + 2.5 ms keyboard transient suppressor, 4:1 IMA ADPCM codec, 20-byte zero-copy UDP protocol with keyed PIN MAC, lock-free SPSC jitter ring, shared design tokens, UI components + spring motion engine, and static KO/EN localization.
 - **Windows (`crates/soundlink-pc`)**: Persistent DIB backbuffer + corner-only SDF renderer with adaptive 1 ms active timer, Per-Monitor DPI V2, lock-free 4-channel real-time WASAPI `IAudioClient3` mixer + MMCSS `"Pro Audio"`, `GetAdaptersAddresses` IPv4 enumeration, `HKCU\...\Run` startup integration, and pure-Rust COFF `.rsrc` icon embedding.
-- **Android (`crates/soundlink-mobile`)**: Codeless `ANativeActivity` (`android:hasCode="false"`), `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
+- **Android (`crates/soundlink-mobile`)**: `ANativeActivity`, microphone foreground service with native methods only, `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
+- **Android service class (`crates/soundlink-dex`)**: Android starts a service by its class name, so the APK needs one class. This build tool writes it as a `classes.dex` of less than 1 KB. The class has no logic, and all its methods are implemented in `soundlink-mobile`.
 
 ```powershell
 # Run workspace tests (SIMD bit-exactness, spectral denoiser, keyboard suppressor, ADPCM, multi-PC simulcast)
@@ -70,7 +72,7 @@ cargo test --workspace
 # Build Windows native binary (dist/soundlink-pc.exe)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-pc.ps1
 
-# Build signed zero-DEX Android 13+ APK (dist/soundlink-mobile.apk)
+# Build signed Android 13+ APK (dist/soundlink-mobile.apk)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1
 ```
 

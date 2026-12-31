@@ -1,6 +1,7 @@
 //! 100% Pure Rust + AArch64 NEON Android 13+ (`arm64-v8a`, API 33+) native app (`libsoundlink_mobile.so`).
 //!
-//! Zero Java, zero Kotlin, zero C/C++, zero `classes.dex` (`android:hasCode="false"`).
+//! Zero Java, zero Kotlin, zero C/C++. The one class Android needs for the foreground service comes from
+//! `soundlink-dex` and has only native methods.
 //!
 //! Native Android 13+ & ARMv8-A platform features utilized:
 //! 1. `ANativeActivity` + `ANativeWindow` + `ALooper` + `AChoreographer` hardware Vsync (`libandroid.so`)
@@ -93,6 +94,8 @@ pub struct DiscoveredPc {
 pub(crate) struct MobileShared {
     pub running: AtomicBool,
     pub discovery_running: AtomicBool,
+    /// The discovery thread exists. It ends some time after `discovery_running` is cleared.
+    pub discovery_alive: AtomicBool,
     pub discovery_pin: AtomicU32,
     pub muted: AtomicBool,
     pub dtx_enabled: AtomicBool,
@@ -118,6 +121,7 @@ pub(crate) struct MobileShared {
 pub(crate) static SHARED: MobileShared = MobileShared {
     running: AtomicBool::new(false),
     discovery_running: AtomicBool::new(false),
+    discovery_alive: AtomicBool::new(false),
     discovery_pin: AtomicU32::new(0),
     muted: AtomicBool::new(false),
     dtx_enabled: AtomicBool::new(true),
@@ -593,7 +597,14 @@ unsafe extern "C" fn aaudio_error_callback(
     // Request a clean automatic stream restart on audio route change (headset/Bluetooth plug/unplug)
     if SHARED.running.load(Ordering::Relaxed) {
         SHARED.stream_restart_req.store(true, Ordering::Release);
+        wake_ui();
     }
+}
+
+/// The UI thread handles what the network and audio threads leave in `SHARED`.
+fn wake_ui() {
+    #[cfg(target_os = "android")]
+    native_app::wake_ui();
 }
 
 fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
@@ -661,7 +672,9 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
 
             let last_pong = SHARED.last_pong_ms.load(Ordering::Relaxed);
             if last_pong == 0 || now_ms().saturating_sub(last_pong) > 6000 {
-                SHARED.server_alive.store(false, Ordering::Relaxed);
+                if SHARED.server_alive.swap(false, Ordering::Relaxed) {
+                    wake_ui();
+                }
             }
         }
     });
@@ -678,7 +691,7 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
             match hdr.pkt_type {
                 PacketType::Welcome | PacketType::Pong => {
                     SHARED.last_pong_ms.store(now_ms(), Ordering::Relaxed);
-                    SHARED.server_alive.store(true, Ordering::Relaxed);
+                    let answered = SHARED.server_alive.swap(true, Ordering::Relaxed);
                     if hdr.pkt_type == PacketType::Welcome {
                         if let SocketAddr::V4(v4) = src {
                             let name = clean_device_name(&String::from_utf8_lossy(payload));
@@ -690,12 +703,18 @@ fn spawn_keepalive_and_ping_loop(sock: UdpSocket, pin: u32) {
                             SHARED.rtt_tenths_ms.store(rtt_us / 100, Ordering::Relaxed);
                         }
                     }
+                    if !answered {
+                        wake_ui();
+                    }
                 }
                 PacketType::Bye => {
                     if let SocketAddr::V4(v4) = src {
                         let remaining = remove_active_target_ip(*v4.ip());
                         if remaining == 0 {
                             SHARED.remote_stop_req.store(true, Ordering::Release);
+                        }
+                        wake_ui();
+                        if remaining == 0 {
                             break;
                         }
                     }
@@ -744,6 +763,8 @@ pub fn start_engine_multi(
     if targets.is_empty() {
         return Err(-1);
     }
+    // A restart, for example after a headset is unplugged, must not turn a muted microphone back on.
+    let muted = SHARED.running.load(Ordering::Relaxed) && SHARED.muted.load(Ordering::Relaxed);
     stop_engine();
 
     let cfg = cfg.sanitized();
@@ -763,7 +784,7 @@ pub fn start_engine_multi(
     SHARED.dtx_active.store(false, Ordering::Relaxed);
     SHARED.remote_stop_req.store(false, Ordering::Relaxed);
     SHARED.stream_restart_req.store(false, Ordering::Relaxed);
-    SHARED.muted.store(false, Ordering::Relaxed);
+    SHARED.muted.store(muted, Ordering::Relaxed);
     SHARED.uncompressed_live.store(cfg.uncompressed, Ordering::Relaxed);
     SHARED.running.store(true, Ordering::Release);
 
@@ -914,22 +935,34 @@ pub(crate) fn read_telemetry_internal() -> (bool, bool, bool, bool, u32, u32, u3
 #[allow(dead_code)]
 pub(crate) fn start_discovery_internal(pin: u32) {
     SHARED.discovery_pin.store(pin, Ordering::Relaxed);
-    if SHARED.discovery_running.swap(true, Ordering::AcqRel) {
+    SHARED.discovery_running.store(true, Ordering::SeqCst);
+    if SHARED.discovery_alive.swap(true, Ordering::SeqCst) {
         return;
     }
     thread::spawn(move || {
         let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_UDP_PORT);
         let Ok(sock) = UdpSocket::bind(bind_addr) else {
-            SHARED.discovery_running.store(false, Ordering::Release);
+            SHARED.discovery_alive.store(false, Ordering::SeqCst);
             return;
         };
         let _ = sock.set_broadcast(true);
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+        // Only bounds how long the thread outlives `discovery_running`, so it can be long to save power.
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
         let mut rx = [0u8; 256];
         let mut tx = [0u8; 96];
 
-        while SHARED.discovery_running.load(Ordering::Relaxed) {
-            let Ok((len, src)) = sock.recv_from(&mut rx) else {
+        loop {
+            let received = sock.recv_from(&mut rx);
+            if !SHARED.discovery_running.load(Ordering::SeqCst) {
+                SHARED.discovery_alive.store(false, Ordering::SeqCst);
+                // Discovery may have been started again since the check above.
+                if !SHARED.discovery_running.load(Ordering::SeqCst)
+                    || SHARED.discovery_alive.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+            }
+            let Ok((len, src)) = received else {
                 continue;
             };
             let SocketAddr::V4(src_v4) = src else {
@@ -970,6 +1003,7 @@ pub(crate) fn start_discovery_internal(pin: u32) {
                     *invite_pc_name_lock().lock().unwrap_or_else(|e| e.into_inner()) = pc_name;
                     SHARED.invite_pc_ip.store(u32::from(pc_ip), Ordering::Relaxed);
                     SHARED.invite_pc_port.store(pc_port as u32, Ordering::Release);
+                    wake_ui();
                 }
                 PacketType::Bye => {
                     if SHARED.running.load(Ordering::Relaxed) {
@@ -977,6 +1011,7 @@ pub(crate) fn start_discovery_internal(pin: u32) {
                         if remaining == 0 {
                             SHARED.remote_stop_req.store(true, Ordering::Release);
                         }
+                        wake_ui();
                     }
                 }
                 _ => {}

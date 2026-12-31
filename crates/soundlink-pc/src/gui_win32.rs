@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use soundlink_core::components::{self, Canvas, LinkState, Look, Rect, Tone};
+use soundlink_core::components::{self, Canvas, LinkState, Look, Rect, Tone, Topic};
 use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
 use soundlink_core::icons::{
     brand_badge_sdf, brand_mark_sdf, icon_sdf, transport_icon, Icon, BRAND_BG, BRAND_BOX, BRAND_FG,
@@ -170,6 +170,9 @@ const COL_R: i32 = CARD_R - space::CARD_PAD;
 const COL_2: i32 = COL_L + 40;
 const ROW_H: i32 = 40;
 const SEG_W: i32 = 228;
+/// Column of the descriptions that take the place of the controls.
+const HELP_W: i32 = 336;
+const HELP_LINE: i32 = 16;
 const SLIDER_KNOB_R: i32 = 8;
 const HEADER_H: i32 = 60;
 /// Rows of the device list. The first one takes an address, the others are devices.
@@ -864,7 +867,28 @@ enum HitAction {
     CopyAdapterIp(Ipv4Addr),
     MinimizeWindow,
     CloseWindow,
+    ToggleHelp(HelpCard),
     QuitApp,
+}
+
+/// Cards that explain their options.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HelpCard {
+    Output,
+    Buffer,
+    Processing,
+    Test,
+    General,
+    Network,
+}
+
+const HELP_CARDS: usize = 6;
+
+/// What a card with a help button shows right now: its controls or their descriptions.
+#[derive(Clone, Copy)]
+struct Side {
+    help: bool,
+    opacity: f32,
 }
 
 struct HitZone {
@@ -903,6 +927,7 @@ struct MotionState {
     sw_min: Spring,
     sw_tray_close: Spring,
     sw_reconnect: Spring,
+    help: [Spring; HELP_CARDS],
     vol_anim: Spring,
     buf_anim: Spring,
     gate_anim: Spring,
@@ -956,6 +981,7 @@ impl MotionState {
             sw_min: switch(cfg.start_minimized),
             sw_tray_close: switch(cfg.minimize_to_tray_on_close),
             sw_reconnect: switch(cfg.auto_reconnect),
+            help: [Spring::control(0.0); HELP_CARDS],
             vol_anim: Spring::control(cfg.gain_pct as f32 / 300.0),
             buf_anim: Spring::control(cfg.target_buffer_ms.saturating_sub(5) as f32 / 145.0),
             gate_anim: Spring::control(cfg.noise_gate_permille as f32 / 150.0),
@@ -1160,6 +1186,9 @@ impl UiState {
         let (shown, moving) = approach(a.preset_shown, preset.is_some() as u8 as f32, FADE_RATE, dt);
         a.preset_shown = shown;
         active |= moving;
+        for help in &mut a.help {
+            active |= help.step(dt);
+        }
         for spring in [
             &mut a.tab_pill,
             &mut a.mode_pill,
@@ -1534,18 +1563,56 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// Card with a help button after its title. The button swaps the controls for their descriptions.
+    unsafe fn help_card(&mut self, y0: i32, y1: i32, title: &str, card: HelpCard) -> Side {
+        self.card(y0, y1, title);
+        let act = HitAction::ToggleHelp(card);
+        let t = self.ui.anim.help[card as usize].value.clamp(0.0, 1.0);
+        let touch = self.ui.anim.hover.get(act).max(self.ui.anim.press.get(act));
+        let x = self.text_width(title, Font::H2) + self.s(2);
+        let rc = self.rc(COL_L, y0 + 12, COL_L + 28, y0 + 40).offset(x, 0);
+        let color = self.th.text_tertiary.lerp(self.th.text_primary, touch).lerp(self.th.accent, t);
+        self.icon(rc, icon_size::BUTTON, Icon::Help, color);
+        self.zone(rc, act);
+        let (help, opacity) = swap(t);
+        Side { help, opacity }
+    }
+
+    /// Draws `control`, or `about` in its place. An option without a description keeps its control.
+    unsafe fn side(&mut self, side: Side, rc: Rect, about: &str, control: impl FnOnce(&mut Self)) {
+        if about.is_empty() {
+            return control(self);
+        }
+        self.group(rc, self.th.surface, side.opacity, |p| if side.help { p.about(rc, about) } else { control(p) });
+    }
+
+    /// Description of an option, vertically centered in `rc`.
+    unsafe fn about(&mut self, rc: Rect, about: &str) {
+        let pitch = self.s(HELP_LINE);
+        let mut y = (rc.y0 + rc.y1 - pitch * about.lines().count() as i32) / 2;
+        for line in about.lines() {
+            self.text(Rect::new(rc.x0, y, rc.x1, y + pitch), line, Font::Sub, self.th.text_secondary, DT_LEFT);
+            y += pitch;
+        }
+    }
+
     /// Segmented control filling the control column of the row at `y`.
-    unsafe fn segmented_row(&mut self, y: i32, first: bool, icon: Icon, on: f32, label: &str, pill: f32, items: [(&str, HitAction); 3]) {
-        self.row(y, first, icon, on, label, SEG_W, None);
-        let rc = self.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
-        self.segmented(rc, Font::Sub, pill, 1.0, &items.map(|(label, act)| (None, label, act)));
+    unsafe fn segmented_row(&mut self, y: i32, first: bool, topic: Topic, on: f32, side: Side, pill: f32, items: [(&str, HitAction); 3]) {
+        self.row(y, first, topic, on, SEG_W, None, side);
+        let rc = self.rc(COL_R - HELP_W, y + 4, COL_R, y + ROW_H - 4);
+        self.side(side, rc, topic.about, |p| {
+            let rc = p.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
+            p.segmented(rc, Font::Sub, pill, 1.0, &items.map(|(label, act)| (None, label, act)));
+        });
     }
 
     /// Row of a settings list: divider, icon in the first column, label in the second. The whole row is
     /// one target when it has an action. `on` runs from 0 to 1 together with the control, whose width in
     /// logical pixels is `control_w`.
-    unsafe fn row(&mut self, y: i32, first: bool, icon: Icon, on: f32, label: &str, control_w: i32, act: Option<HitAction>) {
+    unsafe fn row(&mut self, y: i32, first: bool, topic: Topic, on: f32, control_w: i32, act: Option<HitAction>, side: Side) {
         let th = self.th;
+        let help = side.help && !topic.about.is_empty();
+        let (control_w, act) = if help { (HELP_W, None) } else { (control_w, act) };
         let touch = act.map_or(0.0, |a| self.ui.anim.press.get(a).max(self.ui.anim.hover.get(a) * 0.45));
         if touch > 0.01 {
             let rc = self.rc(CARD_L + 6, y + 2, CARD_R - 6, y + ROW_H - 2);
@@ -1557,19 +1624,36 @@ impl Painter<'_, '_> {
             self.cv.fill_rect_solid(Rect { y1: line.y0 + 1, ..line }, th.divider);
         }
         let rc = self.rc(COL_L, y, COL_L + icon_size::ROW, y + ROW_H);
-        self.icon(rc, icon_size::ROW, icon, th.text_secondary.lerp(th.accent, on));
+        self.icon(rc, icon_size::ROW, topic.icon, th.text_secondary.lerp(th.accent, on));
         let rc = self.rc(COL_L + 32, y, COL_R - control_w - 8, y + ROW_H);
-        self.text(rc, label, Font::Bold, th.text_primary, DT_LEFT);
+        self.text(rc, topic.label, Font::Bold, th.text_primary, DT_LEFT);
         if let Some(act) = act {
             let rc = self.rc(CARD_L, y, CARD_R, y + ROW_H);
             self.zone(rc, act);
         }
     }
 
-    unsafe fn toggle_row(&mut self, y: i32, first: bool, icon: Icon, label: &str, pos: f32, act: HitAction) {
-        self.row(y, first, icon, pos, label, 48, Some(act));
-        let rc = self.rc(COL_R - 48, y + 7, COL_R, y + ROW_H - 7);
-        components::toggle(self.cv, rc, pos, self.ui.anim.hover.get(act), &self.th);
+    unsafe fn toggle_row(&mut self, y: i32, first: bool, topic: Topic, pos: f32, act: HitAction, side: Side) {
+        self.row(y, first, topic, pos, 48, Some(act), side);
+        let rc = self.rc(COL_R - HELP_W, y + 4, COL_R, y + ROW_H - 4);
+        self.side(side, rc, topic.about, |p| {
+            let rc = p.rc(COL_R - 48, y + 7, COL_R, y + ROW_H - 7);
+            components::toggle(p.cv, rc, pos, p.ui.anim.hover.get(act), &p.th);
+        });
+    }
+
+    /// Descriptions of controls that have no row of their own, 28 px each from `y`. Icons are centered in
+    /// `icon_w` and labels start at `label_x`, the columns of the cards around them.
+    unsafe fn topics(&mut self, y: i32, icon_w: i32, label_x: i32, topics: [Topic; 2]) {
+        for (i, topic) in topics.into_iter().enumerate() {
+            let y = y + i as i32 * 28;
+            let rc = self.rc(COL_L, y, COL_L + icon_w, y + 28);
+            self.icon(rc, icon_size::BUTTON, topic.icon, self.th.text_secondary);
+            let rc = self.rc(label_x, y, COL_R - HELP_W - 8, y + 28);
+            self.text(rc, topic.label, Font::Bold, self.th.text_primary, DT_LEFT);
+            let rc = self.rc(COL_R - HELP_W, y, COL_R, y + 28);
+            self.about(rc, topic.about);
+        }
     }
 
     fn slider(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, frac: f32, which: DragSlider) -> Rect {
@@ -1697,8 +1781,8 @@ impl Painter<'_, '_> {
     unsafe fn player_tab(&mut self) {
         let (tr, th) = (self.tr, self.th);
 
-        // Output device: name, status and color follow the chosen device together
-        self.card(74, 188, tr.pc_audio_output);
+        // Output
+        let side = self.help_card(74, 188, tr.pc_audio_output, HelpCard::Output);
         let rc = self.rc(COL_R - 256, 86, COL_R - 40, 114);
         let pill = self.ui.anim.output_pill.value;
         self.segmented(rc, Font::Sub, pill, 1.0, &[
@@ -1708,31 +1792,14 @@ impl Painter<'_, '_> {
         let rc = self.rc(COL_R - 32, 86, COL_R, 114);
         self.icon_button(rc, Tone::Neutral, Icon::Sliders, HitAction::OpenSoundCpl);
 
-        for (x, delta, icon) in [(COL_L, -1, Icon::Previous), (COL_R - 32, 1, Icon::Next)] {
-            let rc = self.rc(x, 124, x + 32, 156);
-            let act = HitAction::CycleDevice(delta);
-            self.icon_button(rc, Tone::Neutral, icon, act);
-        }
-        let device = self.ui.anim.device;
-        let devices = self.ui.devices.clone();
-        let (index, opacity) = device.content(|i| i);
-        let shown = devices.get(index);
-        let rc = self.rc(COL_2, 124, COL_R - 40, 156);
-        self.fill(rc, th.well, th.border, radius::SM);
-        let rc = Rect::new(rc.x0 + self.s(12), rc.y0 + self.s(4), rc.x1 - self.s(12), rc.y1 - self.s(4));
-        let name = shown.map_or(tr.pc_no_device, |d| d.name.as_str());
-        self.group(rc, th.well, opacity, |p| p.text(rc, name, Font::Body, th.text_primary, DT_LEFT));
-
-        let status = match shown.and_then(|d| d.paired_mic_name.as_ref()) {
-            Some(mic) => format!("{} {mic}", tr.pc_active_mic_prefix),
-            None => tr.pc_monitor_hint.to_string(),
-        };
-        let ready = device.amount(|i| devices.get(i).is_some_and(|d| d.is_virtual));
-        let rc = self.rc(COL_L, 162, COL_L + 32, 180);
-        self.dot(rc, 3.0, th.warn.lerp(th.accent, ready));
-        let rc = self.rc(COL_2, 162, COL_R, 180);
-        self.group(rc, th.surface, opacity, |p| {
-            p.text(rc, &status, Font::Sub, th.warn.lerp(th.accent_text, ready), DT_LEFT);
+        let rc = self.rc(COL_L, 120, COL_R, 184);
+        self.group(rc, th.surface, side.opacity, |p| if side.help {
+            p.topics(122, 32, COL_2, [
+                Topic { icon: Icon::Mic, label: tr.pc_virtual_mic, about: tr.about_virtual_mic },
+                Topic { icon: Icon::Speaker, label: tr.pc_speakers, about: tr.about_speakers },
+            ]);
+        } else {
+            p.output_device();
         });
 
         self.mixer_card();
@@ -1773,6 +1840,37 @@ impl Painter<'_, '_> {
             p.text(rc, tr.pc_listening_lan, Font::Body, th.text_secondary, DT_CENTER);
             let rc = p.rc(COL_L, 532, COL_R, 554);
             p.text(rc, tr.pc_add_device_hint, Font::Sub, th.text_tertiary, DT_CENTER);
+        });
+    }
+
+    /// Name, status and color follow the chosen device together.
+    unsafe fn output_device(&mut self) {
+        let (tr, th) = (self.tr, self.th);
+        for (x, delta, icon) in [(COL_L, -1, Icon::Previous), (COL_R - 32, 1, Icon::Next)] {
+            let rc = self.rc(x, 124, x + 32, 156);
+            let act = HitAction::CycleDevice(delta);
+            self.icon_button(rc, Tone::Neutral, icon, act);
+        }
+        let device = self.ui.anim.device;
+        let devices = self.ui.devices.clone();
+        let (index, opacity) = device.content(|i| i);
+        let shown = devices.get(index);
+        let rc = self.rc(COL_2, 124, COL_R - 40, 156);
+        self.fill(rc, th.well, th.border, radius::SM);
+        let rc = Rect::new(rc.x0 + self.s(12), rc.y0 + self.s(4), rc.x1 - self.s(12), rc.y1 - self.s(4));
+        let name = shown.map_or(tr.pc_no_device, |d| d.name.as_str());
+        self.group(rc, th.well, opacity, |p| p.text(rc, name, Font::Body, th.text_primary, DT_LEFT));
+
+        let status = match shown.and_then(|d| d.paired_mic_name.as_ref()) {
+            Some(mic) => format!("{} {mic}", tr.pc_active_mic_prefix),
+            None => tr.pc_monitor_hint.to_string(),
+        };
+        let ready = device.amount(|i| devices.get(i).is_some_and(|d| d.is_virtual));
+        let rc = self.rc(COL_L, 162, COL_L + 32, 180);
+        self.dot(rc, 3.0, th.warn.lerp(th.accent, ready));
+        let rc = self.rc(COL_2, 162, COL_R, 180);
+        self.group(rc, th.surface, opacity, |p| {
+            p.text(rc, &status, Font::Sub, th.warn.lerp(th.accent_text, ready), DT_LEFT);
         });
     }
 
@@ -1875,7 +1973,7 @@ impl Painter<'_, '_> {
         let (tr, th) = (self.tr, self.th);
 
         // Buffer
-        self.card(74, 218, tr.pc_latency_title);
+        let side = self.help_card(74, 218, tr.pc_latency_title, HelpCard::Buffer);
         let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
         let rc = self.rc(COL_L, 86, COL_R, 114);
         self.text(rc, &format!("{target_ms} ms"), Font::Bold, th.accent_text, DT_RIGHT);
@@ -1883,7 +1981,12 @@ impl Painter<'_, '_> {
         let labels = [tr.pc_preset_low, tr.pc_preset_balanced, tr.pc_preset_safe];
         let presets: [_; 3] = core::array::from_fn(|i| (None, labels[i], HitAction::SetBufferPreset(BUFFER_PRESETS[i])));
         let (pill, shown) = (self.ui.anim.preset_pill.value, self.ui.anim.preset_shown);
-        self.segmented(rc, Font::Sub, pill, shown, &presets);
+        let area = if side.help { self.rc(COL_L, 120, COL_R, 156) } else { rc };
+        self.group(area, th.surface, side.opacity, |p| if side.help {
+            p.about(area, tr.about_buffer);
+        } else {
+            p.segmented(rc, Font::Sub, pill, shown, &presets);
+        });
         let frac = self.ui.anim.buf_anim.value;
         self.ui.buf_rect = self.slider(COL_L, 162, COL_R, 186, frac, DragSlider::BufferMs);
         let rc = self.rc(COL_L, 186, COL_R, 204);
@@ -1891,32 +1994,52 @@ impl Painter<'_, '_> {
         self.text(rc, "150 ms", Font::Sub, th.text_tertiary, DT_RIGHT);
 
         // Processing
-        self.card(230, 510, tr.pc_audio_proc);
+        let side = self.help_card(230, 510, tr.pc_audio_proc, HelpCard::Processing);
+        let topic = |icon, label, about| Topic { icon, label, about };
         let pill = self.ui.anim.denoise_pill.value;
-        self.segmented_row(274, true, Icon::WaveFilter, pill.clamp(0.0, 1.0), tr.pc_env_denoise, pill, [
+        let denoise = topic(Icon::WaveFilter, tr.pc_env_denoise, tr.about_denoise);
+        self.segmented_row(274, true, denoise, pill.clamp(0.0, 1.0), side, pill, [
             (tr.label_off, HitAction::SetDenoiseLevel(0)),
             (tr.pc_denoise_bal, HitAction::SetDenoiseLevel(1)),
             (tr.pc_denoise_strong, HitAction::SetDenoiseLevel(2)),
         ]);
         let pos = self.ui.anim.sw_kb_suppress.value;
-        self.toggle_row(314, false, Icon::Keyboard, tr.pc_kb_suppress, pos, HitAction::ToggleKeyboardSuppress);
+        let keyboard = topic(Icon::Keyboard, tr.pc_kb_suppress, tr.about_keyboard);
+        self.toggle_row(314, false, keyboard, pos, HitAction::ToggleKeyboardSuppress, side);
 
         let gate = STATE.noise_gate_permille.load(Ordering::Relaxed);
         let frac = self.ui.anim.gate_anim.value;
         let on = (frac * 20.0).clamp(0.0, 1.0);
-        self.row(354, false, Icon::Gate, on, tr.pc_noise_gate, 60, None);
+        self.row(354, false, topic(Icon::Gate, tr.pc_noise_gate, tr.about_gate), on, 60, None, side);
         let value = if gate == 0 { tr.label_off.to_string() } else { format!("{:.1}%", gate as f32 * 0.1) };
-        let rc = self.rc(COL_R - 60, 354, COL_R, 394);
-        self.text(rc, &value, Font::Bold, th.text_tertiary.lerp(th.accent_text, on), DT_RIGHT);
+        let rc = self.rc(COL_R - HELP_W, 356, COL_R, 392);
+        self.side(side, rc, tr.about_gate, |p| {
+            p.text(rc, &value, Font::Bold, th.text_tertiary.lerp(th.accent_text, on), DT_RIGHT);
+        });
         self.ui.gate_rect = self.slider(COL_L, 388, COL_R, 412, frac, DragSlider::NoiseGate);
 
         let pos = self.ui.anim.sw_limiter.value;
-        self.toggle_row(422, false, Icon::Limiter, tr.pc_peak_protect, pos, HitAction::ToggleSoftLimiter);
+        let peak = topic(Icon::Limiter, tr.pc_peak_protect, tr.about_peak);
+        self.toggle_row(422, false, peak, pos, HitAction::ToggleSoftLimiter, side);
         let pos = self.ui.anim.sw_ac3.value;
-        self.toggle_row(462, false, Icon::Bolt, tr.pc_low_lat_mode, pos, HitAction::ToggleIAudioClient3);
+        let low_latency = topic(Icon::Bolt, tr.pc_low_lat_mode, tr.about_low_latency);
+        self.toggle_row(462, false, low_latency, pos, HitAction::ToggleIAudioClient3, side);
 
         // Loopback test
-        self.card(522, 628, tr.pc_mic_test);
+        let side = self.help_card(522, 628, tr.pc_mic_test, HelpCard::Test);
+        let rc = self.rc(COL_L, 564, COL_R, 624);
+        self.group(rc, th.surface, side.opacity, |p| if side.help {
+            p.topics(565, icon_size::ROW, COL_L + 32, [
+                topic(Icon::Play, tr.pc_run_test, tr.about_test),
+                topic(Icon::Sliders, tr.pc_sound_settings, tr.about_sound_settings),
+            ]);
+        } else {
+            p.loopback_test();
+        });
+    }
+
+    unsafe fn loopback_test(&mut self) {
+        let (tr, th) = (self.tr, self.th);
         let rc = self.rc(COL_L, 580, COL_L + 148, 612);
         let act = HitAction::RunLoopbackProbe;
         self.button(rc, self.look(Tone::Primary, act), 1.0, Some(Icon::Play), tr.pc_run_test, act);
@@ -1935,53 +2058,59 @@ impl Painter<'_, '_> {
         let (tr, th) = (self.tr, self.th);
 
         // General
-        self.card(74, 406, tr.pc_general);
+        let side = self.help_card(74, 406, tr.pc_general, HelpCard::General);
+        let topic = |icon, label, about| Topic { icon, label, about };
         let rc = self.rc(COL_R - 32, 86, COL_R, 114);
         self.icon_button(rc, Tone::Danger, Icon::Power, HitAction::QuitApp);
 
         let name_field = HitAction::FocusField(TextField::DeviceName);
-        self.row(118, true, Icon::Monitor, 1.0, tr.pc_device_name, SEG_W, Some(name_field));
+        self.row(118, true, topic(Icon::Monitor, tr.pc_device_name, tr.about_name), 1.0, SEG_W, Some(name_field), side);
         let (name, host) = (self.ui.name_input.clone(), self.ui.net_info.hostname.clone());
-        let rc = self.rc(COL_R - SEG_W, 122, COL_R, 154);
-        self.field(rc, TextField::DeviceName, &name, &host);
+        let rc = self.rc(COL_R - HELP_W, 122, COL_R, 154);
+        self.side(side, rc, tr.about_name, |p| {
+            let rc = p.rc(COL_R - SEG_W, 122, COL_R, 154);
+            p.field(rc, TextField::DeviceName, &name, &host);
+        });
 
         let a = &self.ui.anim;
         let toggles = [
-            (Icon::AutoStart, tr.pc_startup, a.sw_boot.value, HitAction::ToggleStartOnBoot),
-            (Icon::TrayDock, tr.pc_start_min, a.sw_min.value, HitAction::ToggleStartMinimized),
-            (Icon::WindowClose, tr.pc_tray_close, a.sw_tray_close.value, HitAction::ToggleTrayOnClose),
-            (Icon::Reconnect, tr.pc_auto_reconn, a.sw_reconnect.value, HitAction::ToggleAutoReconnect),
+            (topic(Icon::AutoStart, tr.pc_startup, tr.about_startup), a.sw_boot.value, HitAction::ToggleStartOnBoot),
+            (topic(Icon::TrayDock, tr.pc_start_min, tr.about_start_min), a.sw_min.value, HitAction::ToggleStartMinimized),
+            (topic(Icon::WindowClose, tr.pc_tray_close, tr.about_tray_close), a.sw_tray_close.value, HitAction::ToggleTrayOnClose),
+            (topic(Icon::Reconnect, tr.pc_auto_reconn, tr.about_reconnect), a.sw_reconnect.value, HitAction::ToggleAutoReconnect),
         ];
-        for (i, (icon, label, pos, act)) in toggles.into_iter().enumerate() {
-            self.toggle_row(158 + i as i32 * ROW_H, false, icon, label, pos, act);
+        for (i, (topic, pos, act)) in toggles.into_iter().enumerate() {
+            self.toggle_row(158 + i as i32 * ROW_H, false, topic, pos, act, side);
         }
         let pill = self.ui.anim.mode_pill.value;
-        self.segmented_row(318, false, Icon::Theme, 1.0, tr.theme_section, pill, [
+        self.segmented_row(318, false, topic(Icon::Theme, tr.theme_section, ""), 1.0, side, pill, [
             (tr.lang_auto, HitAction::SetTheme(ThemeMode::Auto)),
             (tr.theme_light, HitAction::SetTheme(ThemeMode::Light)),
             (tr.theme_dark, HitAction::SetTheme(ThemeMode::Dark)),
         ]);
         let pill = self.ui.anim.lang_pill.value;
-        self.segmented_row(358, false, Icon::Globe, 1.0, tr.lang_section, pill, [
+        self.segmented_row(358, false, topic(Icon::Globe, tr.lang_section, ""), 1.0, side, pill, [
             (tr.lang_auto, HitAction::SetLangPref(LangPref::Auto)),
             (tr.lang_ko, HitAction::SetLangPref(LangPref::Ko)),
             (tr.lang_en, HitAction::SetLangPref(LangPref::En)),
         ]);
 
         // Network: two equal columns shared by the fields and the adapter rows
-        self.card(418, 628, tr.pc_net_sec);
+        let side = self.help_card(418, 628, tr.pc_net_sec, HelpCard::Network);
         const HALF: i32 = (COL_R - COL_L - space::CONTROL_GAP) / 2;
         const RIGHT: i32 = COL_R - HALF;
         let (port, pin) = (self.ui.port_input.clone(), self.ui.pin_input.clone());
-        for (x, label, field, value, placeholder) in [
-            (COL_L, tr.pc_port, TextField::UdpPort, port, "48765"),
-            (RIGHT, tr.pc_pin_opt, TextField::SecurityPin, pin, tr.label_off),
+        for (x, label, field, value, placeholder, about) in [
+            (COL_L, tr.pc_port, TextField::UdpPort, port, "48765", tr.about_port),
+            (RIGHT, tr.pc_pin_opt, TextField::SecurityPin, pin, tr.label_off, tr.about_pin),
         ] {
             let rc = self.rc(x, 460, x + HALF, 478);
             self.text(rc, label, Font::Sub, th.text_secondary, DT_LEFT);
-            self.zone(rc, HitAction::FocusField(field));
+            if !side.help {
+                self.zone(rc, HitAction::FocusField(field));
+            }
             let rc = self.rc(x, 480, x + HALF, 512);
-            self.field(rc, field, &value, placeholder);
+            self.side(side, rc, about, |p| p.field(rc, field, &value, placeholder));
         }
 
         let port = STATE.port.load(Ordering::Relaxed);
@@ -2187,7 +2316,12 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                 ui.anim.page.enter(moved);
                 ui.tab = t;
                 ui.anim.tab_pill.set_target(t.index());
+                ui.anim.help = [Spring::control(0.0); HELP_CARDS];
             }
+        }
+        HitAction::ToggleHelp(card) => {
+            let help = &mut ui.anim.help[card as usize];
+            help.set_target(1.0 - help.target);
         }
         HitAction::SelectVirtualMicMode => {
             if let Some((idx, id)) = ui.devices.iter().enumerate().find(|(_, d)| d.is_virtual).map(|(i, d)| (i, d.id.clone())) {

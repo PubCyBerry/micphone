@@ -769,7 +769,7 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn draw_beacon_mic(&mut self, rc: RECT, fg: Rgb) {
+    fn draw_brand_logo(&mut self, rc: RECT, fg: Rgb) {
         let x0 = rc.left.clamp(0, self.w);
         let x1 = rc.right.clamp(0, self.w);
         let y0 = rc.top.clamp(0, self.h);
@@ -784,7 +784,7 @@ impl<'a> DibCanvas<'a> {
             let row = (y * self.w) as usize;
             for x in x0..x1 {
                 let ux = ((x - rc.left) as f32 + 0.5) * inv_w;
-                let d = pc_sdf_beacon_mic(ux, uy);
+                let d = pc_sdf_mobius_flow(ux, uy);
                 if d < px_u {
                     let cov = (0.5 - d / px_u).clamp(0.0, 1.0);
                     let idx = row + (x as usize);
@@ -990,18 +990,23 @@ fn sdf_pc_icon(icon: PcIcon, x: f32, y: f32) -> f32 {
     }
 }
 
-fn pc_sdf_beacon_mic(x: f32, y: f32) -> f32 {
-    let cx = 46.0f32;
-    let cy = 54.5f32;
-    let mut d = pc_sdf_rbox(x, y, cx, cy - 6.5, 10.0, 16.5, 10.0);
-    d = d.min(pc_sdf_arc(x, y, cx, cy, 18.5, 10.0, 170.0, 3.2));
-    d = d.min(pc_sdf_seg(x, y, cx, cy + 18.5, cx, cy + 27.5) - 3.2);
-    d = d.min(pc_sdf_seg(x, y, cx - 10.5, cy + 28.5, cx + 10.5, cy + 28.5) - 3.2);
-    let ox = 57.5f32;
-    let oy = 42.5f32;
-    d = d.min(pc_sdf_arc(x, y, ox, oy, 15.5, -82.0, -8.0, 2.9));
-    d = d.min(pc_sdf_arc(x, y, ox, oy, 26.8, -84.0, -6.0, 2.9));
+fn pc_sdf_mobius_half(u: f32, v: f32) -> f32 {
+    let hw = 4.6f32;
+    let hw_o = 2.6f32;
+    let mut d = pc_sdf_seg(u, v, -11.5, -4.5, -6.5, -13.0) - hw;
+    d = d.min(pc_sdf_seg(u, v, -6.5, -13.0, 14.0, -13.0) - hw);
+    d = d.min(pc_sdf_arc(u, v, 14.0, 0.0, 13.0, -90.0, 45.0, hw));
+    d = d.min(pc_sdf_arc(u, v, 14.0, 0.0, 23.8, -112.0, -18.0, hw_o));
     d
+}
+
+fn pc_sdf_mobius_flow(x: f32, y: f32) -> f32 {
+    let dx = x - 54.0;
+    let dy = y - 54.0;
+    let s = 0.70710678f32 * 0.86;
+    let u = (dx - dy) * s;
+    let v = (dx + dy) * s;
+    pc_sdf_mobius_half(u, v).min(pc_sdf_mobius_half(-u, -v))
 }
 
 // ============================================================================
@@ -1519,8 +1524,8 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     cv.fill_rect_solid(RECT::new(0, nav_h - 1, w, nav_h), th.border);
 
     let logo_rc = RECT::new(s(20), s(13), s(54), s(47));
-    cv.round_rect(logo_rc, th.accent, th.accent, s(radius::MD) as f32);
-    cv.draw_beacon_mic(logo_rc.inset(s(2)), th.accent_on);
+    cv.round_rect(logo_rc, th.canvas, th.border_hover, s(radius::MD) as f32);
+    cv.draw_brand_logo(logo_rc.inset(s(1)), th.accent);
     draw_str(hdc, FONT_TITLE, th.text_primary, RECT::new(s(64), s(13), s(210), s(47)), "Soundlink", DT_SINGLELINE | DT_LEFT | DT_VCENTER);
 
     let tabs = [

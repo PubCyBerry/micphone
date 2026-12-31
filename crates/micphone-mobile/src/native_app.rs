@@ -1503,8 +1503,8 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     cv.fill_rect(UiRect::new(0, content_y0 - 2, w, content_y0), th.border);
 
     let logo = UiRect::new(pad, top_inset + dp(10), pad + dp(36), top_inset + dp(46));
-    cv.fill_round_card(logo, th.accent, th.accent, dp(radius::MD) as f32);
-    cv.draw_beacon_mic(logo.inset(dp(3)), th.accent_on, 1.0);
+    cv.fill_round_card(logo, th.canvas, th.border_hover, dp(radius::MD) as f32);
+    cv.draw_brand_logo(logo.inset(dp(1)), th.accent, 1.0);
     let title_rc = UiRect::new(pad + dp(46), top_inset + dp(10), w - pad - dp(104), top_inset + dp(46));
     cv.draw_text_vcenter_left_ttf_alpha(&mut ui.font, title_rc, 0, 0, "Soundlink", fs_title, true, th.text_primary, 1.0);
 

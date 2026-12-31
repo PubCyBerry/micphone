@@ -1604,7 +1604,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     ui.connected_cache = list_connected_sources();
     for src in &ui.connected_cache {
         let ip_u32 = u32::from(src.ip);
-        if !ui.last_recorded_clients.contains(&ip_u32) {
+        if !ui.last_recorded_clients.contains(&ip_u32) && !ui.net_info.is_own(src.ip) {
             ui.last_recorded_clients.push(ip_u32);
             ui.cfg.remember_peer(src.ip, &src.name);
             seed_saved_peers(&ui.cfg.saved_peers);
@@ -2040,7 +2040,8 @@ fn commit_text_field(ui: &mut UiState) {
 
 fn connect_manual_ip(ui: &mut UiState) {
     let tr = ui.tr();
-    let Ok(ip) = ui.ip_input.split(':').next().unwrap_or("").parse::<Ipv4Addr>() else {
+    let ip = ui.ip_input.split(':').next().unwrap_or("").parse::<Ipv4Addr>();
+    let Some(ip) = ip.ok().filter(|ip| !ui.net_info.is_own(*ip)) else {
         ui.show_toast(tr.toast_invalid_ip);
         return;
     };

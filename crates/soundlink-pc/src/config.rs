@@ -228,6 +228,14 @@ impl AppConfig {
         self.save();
     }
 
+    /// Drops saved devices whose address turned out to be this computer.
+    pub fn forget_peers(&mut self, is_own: impl Fn(Ipv4Addr) -> bool) {
+        self.saved_peers.retain(|p| !is_own(p.ip));
+        if self.last_phone_ip.parse().is_ok_and(is_own) {
+            self.last_phone_ip.clear();
+        }
+    }
+
     /// Updates the stored name of a saved device after it was renamed. Returns whether it changed.
     pub fn rename_peer(&mut self, ip: Ipv4Addr, name: &str) -> bool {
         match self.saved_peers.iter_mut().find(|p| p.ip == ip && p.name != name) {
@@ -402,6 +410,18 @@ mod tests {
         assert_eq!(parse_saved_peer("192.168.0.47"), Some(SavedPeer { ip, name: String::new() }));
         assert_eq!(parse_saved_peer(" 192.168.0.47|거실 폰"), Some(SavedPeer { ip, name: "거실 폰".into() }));
         assert_eq!(parse_saved_peer(""), None);
+    }
+
+    #[test]
+    fn the_computer_itself_is_not_a_saved_device() {
+        let phone = Ipv4Addr::new(192, 168, 0, 47);
+        let own = [Ipv4Addr::new(192, 168, 0, 26), Ipv4Addr::LOCALHOST];
+        let saved = |ip| SavedPeer { ip, name: String::new() };
+        let mut cfg = AppConfig { saved_peers: vec![saved(own[0]), saved(phone), saved(own[1])], ..AppConfig::default() };
+        cfg.last_phone_ip = own[0].to_string();
+        cfg.forget_peers(|ip| own.contains(&ip));
+        assert_eq!(cfg.saved_peers, [saved(phone)]);
+        assert!(cfg.last_phone_ip.is_empty());
     }
 
     #[test]

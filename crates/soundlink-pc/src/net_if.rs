@@ -125,6 +125,13 @@ fn classify_interface(name: &str, desc: &str, if_type: u32, ip: Ipv4Addr) -> &'s
     }
 }
 
+impl HostNetworkInfo {
+    /// Whether `ip` is this computer itself, which is never a device to connect to.
+    pub fn is_own(&self, ip: Ipv4Addr) -> bool {
+        ip.is_loopback() || self.interfaces.iter().any(|i| i.ip == ip)
+    }
+}
+
 pub fn query_local_network() -> HostNetworkInfo {
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))

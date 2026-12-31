@@ -379,6 +379,7 @@ fn main() {
 
     let net_info = query_local_network();
     set_interface_broadcasts(&net_info.interfaces);
+    cfg.forget_peers(|ip| net_info.is_own(ip));
     seed_saved_peers(&cfg.saved_peers);
     set_local_name(cfg.effective_name(&net_info.hostname));
 

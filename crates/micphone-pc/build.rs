@@ -1,7 +1,7 @@
 //! Zero-dependency pure-Rust compile-time Windows `.ico` COFF `.rsrc` generator.
 //!
-//! Generates the official 2-color MicPhone "Beacon Mic" icon (#4C6EF5 Electric Indigo +
-//! #F8FAFC Crisp White) using 4x4 supersampled SDF anti-aliasing at 256, 48, 32, and 16 px,
+//! Generates the official 2-color Soundlink "Mobius Flow" icon (#11100F Warm Carbon +
+//! #F08C3A Studio Amber) using 4x4 supersampled SDF anti-aliasing at 256, 48, 32, and 16 px,
 //! and links it directly into the Windows PE `.rsrc` section (Explorer, Start Menu, Taskbar,
 //! Titlebar, and System Tray) without requiring `windres`, `rc.exe`, or any external crate.
 
@@ -9,13 +9,13 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const BG_R: f32 = 76.0;
-const BG_G: f32 = 110.0;
-const BG_B: f32 = 245.0;
+const BG_R: f32 = 17.0;
+const BG_G: f32 = 16.0;
+const BG_B: f32 = 15.0;
 
-const FG_R: f32 = 248.0;
-const FG_G: f32 = 250.0;
-const FG_B: f32 = 252.0;
+const FG_R: f32 = 240.0;
+const FG_G: f32 = 140.0;
+const FG_B: f32 = 58.0;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -90,30 +90,26 @@ fn sdf_arc(px: f32, py: f32, cx: f32, cy: f32, rad: f32, a0_deg: f32, a1_deg: f3
     d_centerline - half_w
 }
 
-/// Concept C ("Beacon Mic") foreground SDF in [0..108] normalized icon space.
-fn beacon_mic_fg_sdf(x: f32, y: f32, compact: bool) -> f32 {
-    let cx = 46.0f32;
-    let cy = 54.5f32;
-    let stroke_mic = if compact { 3.7 } else { 3.1 };
-    let stroke_arc = if compact { 3.3 } else { 2.8 };
-
-    // 1. Studio mic capsule (rounded pill)
-    let mut d = sdf_round_box(x, y, cx, cy - 6.5, 10.0, 16.5, 10.0);
-
-    // 2. U-cradle arc (10 deg .. 170 deg)
-    d = d.min(sdf_arc(x, y, cx, cy, 18.5, 10.0, 170.0, stroke_mic));
-
-    // 3. Stem & horizontal stand foot
-    d = d.min(sdf_segment(x, y, cx, cy + 18.5, cx, cy + 27.5) - stroke_mic);
-    d = d.min(sdf_segment(x, y, cx - 10.5, cy + 28.5, cx + 10.5, cy + 28.5) - stroke_mic);
-
-    // 4. Two wireless IP broadcast arcs radiating upper-right
-    let ox = 57.5f32;
-    let oy = 42.5f32;
-    d = d.min(sdf_arc(x, y, ox, oy, 15.5, -82.0, -8.0, stroke_arc));
-    d = d.min(sdf_arc(x, y, ox, oy, 26.8, -84.0, -6.0, stroke_arc));
-
+/// Half of the 180-degree symmetric Soundlink "Mobius Flow" ribbon in rotated `(u, v)` space.
+fn mobius_half_sdf(u: f32, v: f32, hw: f32, hw_outer: f32) -> f32 {
+    let mut d = sdf_segment(u, v, -11.5, -4.5, -6.5, -13.0) - hw;
+    d = d.min(sdf_segment(u, v, -6.5, -13.0, 14.0, -13.0) - hw);
+    d = d.min(sdf_arc(u, v, 14.0, 0.0, 13.0, -90.0, 45.0, hw));
+    d = d.min(sdf_arc(u, v, 14.0, 0.0, 23.8, -112.0, -18.0, hw_outer));
     d
+}
+
+/// Soundlink "Mobius Flow" foreground SDF in [0..108] normalized icon space.
+fn mobius_flow_fg_sdf(x: f32, y: f32, compact: bool) -> f32 {
+    let dx = x - 54.0;
+    let dy = y - 54.0;
+    let s = 0.70710678f32;
+    let scale = if compact { 0.88 } else { 0.96 };
+    let u = (dx - dy) * s * scale;
+    let v = (dx + dy) * s * scale;
+    let hw = if compact { 5.0 } else { 4.5 };
+    let hw_outer = if compact { 2.9 } else { 2.5 };
+    mobius_half_sdf(u, v, hw, hw_outer).min(mobius_half_sdf(-u, -v, hw, hw_outer))
 }
 
 /// Rasterize Concept C into a Win32 DIB (`BITMAPINFOHEADER` + bottom-up BGRA + bottom-up 1bpp AND mask).
@@ -167,7 +163,7 @@ fn build_icon_dib(size: u32, compact: bool) -> Vec<u8> {
                     let ux = ((x as f32) + ((sx as f32) + 0.5) / (SS as f32)) * scale;
                     let d_bg = sdf_round_box(ux, uy, 54.0, 54.0, badge_h, badge_h, badge_r);
                     if d_bg <= 0.0 {
-                        let d_fg = beacon_mic_fg_sdf(ux, uy, compact);
+                        let d_fg = mobius_flow_fg_sdf(ux, uy, compact);
                         sum_a += 1.0;
                         if d_fg <= 0.0 {
                             sum_r += FG_R;

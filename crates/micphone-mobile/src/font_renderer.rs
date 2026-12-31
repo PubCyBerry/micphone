@@ -436,7 +436,7 @@ impl<'a> FrameCanvas<'a> {
         }
     }
 
-    pub fn draw_beacon_mic(&mut self, rc: UiRect, fg: Rgb, opacity: f32) {
+    pub fn draw_brand_logo(&mut self, rc: UiRect, fg: Rgb, opacity: f32) {
         if opacity <= 0.01 {
             return;
         }
@@ -456,7 +456,7 @@ impl<'a> FrameCanvas<'a> {
             let row = (y as usize) * (self.stride as usize);
             for x in x0..x1 {
                 let ux = ((x - rc.x0) as f32 + 0.5) * inv_w;
-                let d = sdf_beacon_mic(ux, uy);
+                let d = sdf_mobius_flow(ux, uy);
                 if d < px_unit {
                     let cov = (0.5 - d / px_unit).clamp(0.0, 1.0) * opacity;
                     let idx = row + (x as usize);
@@ -865,16 +865,21 @@ fn sdf_mob_icon(icon: MobIcon, x: f32, y: f32) -> f32 {
     }
 }
 
-fn sdf_beacon_mic(x: f32, y: f32) -> f32 {
-    let cx = 46.0f32;
-    let cy = 54.5f32;
-    let mut d = sdf_rbox(x, y, cx, cy - 6.5, 10.0, 16.5, 10.0);
-    d = d.min(sdf_arc(x, y, cx, cy, 18.5, 10.0, 170.0, 3.2));
-    d = d.min(sdf_seg(x, y, cx, cy + 18.5, cx, cy + 27.5) - 3.2);
-    d = d.min(sdf_seg(x, y, cx - 10.5, cy + 28.5, cx + 10.5, cy + 28.5) - 3.2);
-    let ox = 57.5f32;
-    let oy = 42.5f32;
-    d = d.min(sdf_arc(x, y, ox, oy, 15.5, -82.0, -8.0, 2.9));
-    d = d.min(sdf_arc(x, y, ox, oy, 26.8, -84.0, -6.0, 2.9));
+fn sdf_mobius_half(u: f32, v: f32) -> f32 {
+    let hw = 4.6f32;
+    let hw_o = 2.6f32;
+    let mut d = sdf_seg(u, v, -11.5, -4.5, -6.5, -13.0) - hw;
+    d = d.min(sdf_seg(u, v, -6.5, -13.0, 14.0, -13.0) - hw);
+    d = d.min(sdf_arc(u, v, 14.0, 0.0, 13.0, -90.0, 45.0, hw));
+    d = d.min(sdf_arc(u, v, 14.0, 0.0, 23.8, -112.0, -18.0, hw_o));
     d
+}
+
+fn sdf_mobius_flow(x: f32, y: f32) -> f32 {
+    let dx = x - 54.0;
+    let dy = y - 54.0;
+    let s = 0.70710678f32 * 0.86;
+    let u = (dx - dy) * s;
+    let v = (dx + dy) * s;
+    sdf_mobius_half(u, v).min(sdf_mobius_half(-u, -v))
 }

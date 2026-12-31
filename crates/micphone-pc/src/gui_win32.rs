@@ -56,11 +56,20 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_SETICON: u32 = 0x0080;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_SHOW_EXISTING: u32 = WM_APP + 2;
+
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const IMAGE_ICON: u32 = 1;
+const LR_SHARED: u32 = 0x8000;
+const TME_LEAVE: u32 = 0x0002;
+const APP_ICON_RES_ID: *const u16 = 1 as *const u16;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
@@ -182,6 +191,14 @@ struct NOTIFYICONDATAW {
 }
 
 #[repr(C)]
+struct TRACKMOUSEEVENT {
+    cbSize: u32,
+    dwFlags: u32,
+    hwndTrack: HWND,
+    dwHoverTime: u32,
+}
+
+#[repr(C)]
 struct BITMAPINFOHEADER {
     biSize: u32,
     biWidth: i32,
@@ -218,6 +235,16 @@ extern "system" {
     fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> u16;
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
     fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> i32;
+    fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> i32;
+    fn LoadImageW(
+        hInst: *mut c_void,
+        name: *const u16,
+        imgType: u32,
+        cx: i32,
+        cy: i32,
+        fuLoad: u32,
+    ) -> *mut c_void;
     fn CreateWindowExW(
         dwExStyle: u32,
         lpClassName: *const u16,
@@ -345,24 +372,28 @@ const fn gdi_rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const P_BG: u32 = bgra(18, 20, 26);          // #12141A
-const P_NAV: u32 = bgra(24, 27, 35);         // #181B23
-const P_CARD: u32 = bgra(30, 34, 45);        // #1E222D
-const P_SURFACE: u32 = bgra(38, 43, 56);     // #262B38
-const P_BORDER: u32 = bgra(51, 57, 74);      // #33394A
-const P_INDIGO: u32 = bgra(76, 110, 245);    // #4C6EF5 (AudioRelay signature indigo)
-const P_INDIGO_DIM: u32 = bgra(39, 53, 108); // #27356C
-const P_MINT: u32 = bgra(32, 201, 151);      // #20C997 (live audio)
-const P_MINT_DIM: u32 = bgra(21, 61, 54);    // #153D36
-const P_AMBER: u32 = bgra(250, 176, 5);      // #FAB005
-const P_AMBER_DIM: u32 = bgra(86, 61, 16);
-const P_CORAL: u32 = bgra(250, 82, 82);      // #FA5252
-const P_CORAL_DIM: u32 = bgra(96, 33, 38);
-const P_KNOB: u32 = bgra(241, 243, 245);
+const P_BG: u32 = bgra(16, 18, 24);           // #101218
+const P_NAV: u32 = bgra(22, 25, 34);          // #161922
+const P_CARD: u32 = bgra(28, 32, 43);         // #1C202B
+const P_SURFACE: u32 = bgra(37, 42, 56);      // #252A38
+const P_SURFACE_HOV: u32 = bgra(47, 54, 72);  // #2F3648
+const P_BORDER: u32 = bgra(46, 52, 70);       // #2E3446
+const P_BORDER_HOV: u32 = bgra(76, 86, 114);  // #4C5672
+const P_DIVIDER: u32 = bgra(38, 44, 59);      // #262C3B
+const P_INDIGO: u32 = bgra(76, 110, 245);     // #4C6EF5
+const P_INDIGO_HOV: u32 = bgra(96, 128, 250); // #6080FA
+const P_INDIGO_DIM: u32 = bgra(34, 47, 98);   // #222F62
+const P_MINT: u32 = bgra(32, 201, 151);       // #20C997
+const P_MINT_DIM: u32 = bgra(20, 58, 50);     // #143A32
+const P_AMBER: u32 = bgra(250, 176, 5);       // #FAB005
+const P_AMBER_DIM: u32 = bgra(82, 58, 16);
+const P_CORAL: u32 = bgra(250, 82, 82);       // #FA5252
+const P_CORAL_DIM: u32 = bgra(92, 31, 36);
+const P_KNOB: u32 = bgra(248, 250, 252);
 
-const T_WHITE: u32 = gdi_rgb(241, 243, 245);
-const T_MUTED: u32 = gdi_rgb(144, 152, 169);
-const T_INDIGO: u32 = gdi_rgb(116, 143, 252);
+const T_WHITE: u32 = gdi_rgb(248, 250, 252);
+const T_MUTED: u32 = gdi_rgb(148, 157, 176);
+const T_INDIGO: u32 = gdi_rgb(122, 149, 255);
 const T_MINT: u32 = gdi_rgb(56, 217, 169);
 const T_AMBER: u32 = gdi_rgb(255, 212, 59);
 
@@ -508,6 +539,122 @@ impl<'a> DibCanvas<'a> {
         self.circle(fill_x as f32, cy as f32, 7.5, P_KNOB);
         self.circle(fill_x as f32, cy as f32, 4.0, accent);
     }
+
+    fn divider(&mut self, x0: i32, x1: i32, y: i32) {
+        self.fill_rect_solid(RECT::new(x0, y, x1, y + 1), P_DIVIDER);
+    }
+
+    /// Crisp SDF vector chevron (left or right) for device switcher buttons.
+    fn draw_chevron(&mut self, rc: RECT, right: bool, color: u32) {
+        let cx = (rc.left + rc.right) as f32 * 0.5;
+        let cy = (rc.top + rc.bottom) as f32 * 0.5;
+        let h = ((rc.bottom - rc.top) as f32 * 0.22).max(4.0);
+        let w = h * 0.55;
+        let stroke = (h * 0.26).max(1.25);
+        let (ax, bx) = if right { (cx - w * 0.5, cx + w * 0.6) } else { (cx + w * 0.5, cx - w * 0.6) };
+        let x0 = (rc.left).clamp(0, self.w);
+        let x1 = (rc.right).clamp(0, self.w);
+        let y0 = (rc.top).clamp(0, self.h);
+        let y1 = (rc.bottom).clamp(0, self.h);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let d1 = pc_sdf_seg(px, py, ax, cy - h, bx, cy) - stroke;
+                let d2 = pc_sdf_seg(px, py, bx, cy, ax, cy + h) - stroke;
+                let d = d1.min(d2);
+                if d < 0.7 {
+                    let idx = row + (x as usize);
+                    self.px[idx] = blend_bgra(self.px[idx], color, 0.5 - d);
+                }
+            }
+        }
+    }
+
+    /// Official 2-color Concept C "Beacon Mic" SDF logo inside the top-left header emblem.
+    fn draw_beacon_mic(&mut self, rc: RECT, fg: u32) {
+        let x0 = rc.left.clamp(0, self.w);
+        let x1 = rc.right.clamp(0, self.w);
+        let y0 = rc.top.clamp(0, self.h);
+        let y1 = rc.bottom.clamp(0, self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let inv_w = 108.0 / ((rc.right - rc.left).max(1) as f32);
+        let inv_h = 108.0 / ((rc.bottom - rc.top).max(1) as f32);
+        let px_u = inv_w.max(inv_h);
+        for y in y0..y1 {
+            let uy = ((y - rc.top) as f32 + 0.5) * inv_h;
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                let ux = ((x - rc.left) as f32 + 0.5) * inv_w;
+                let d = pc_sdf_beacon_mic(ux, uy);
+                if d < px_u {
+                    let cov = (0.5 - d / px_u).clamp(0.0, 1.0);
+                    let idx = row + (x as usize);
+                    self.px[idx] = blend_bgra(self.px[idx], fg, cov);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn pc_sdf_rbox(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn pc_sdf_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn pc_sdf_arc(px: f32, py: f32, cx: f32, cy: f32, rad: f32, a0_deg: f32, a1_deg: f32, half_w: f32) -> f32 {
+    let dx = px - cx;
+    let dy = py - cy;
+    let mut ang = dy.atan2(dx).to_degrees();
+    let mid = 0.5 * (a0_deg + a1_deg);
+    let half_span = 0.5 * (a1_deg - a0_deg);
+    while ang - mid > 180.0 {
+        ang -= 360.0;
+    }
+    while ang - mid < -180.0 {
+        ang += 360.0;
+    }
+    let d_center = if (ang - mid).abs() <= half_span {
+        ((dx * dx + dy * dy).sqrt() - rad).abs()
+    } else {
+        let r0 = a0_deg.to_radians();
+        let r1 = a1_deg.to_radians();
+        let d0 = ((px - (cx + rad * r0.cos())).powi(2) + (py - (cy + rad * r0.sin())).powi(2)).sqrt();
+        let d1 = ((px - (cx + rad * r1.cos())).powi(2) + (py - (cy + rad * r1.sin())).powi(2)).sqrt();
+        d0.min(d1)
+    };
+    d_center - half_w
+}
+
+fn pc_sdf_beacon_mic(x: f32, y: f32) -> f32 {
+    let cx = 46.0f32;
+    let cy = 54.5f32;
+    let mut d = pc_sdf_rbox(x, y, cx, cy - 6.5, 10.0, 16.5, 10.0);
+    d = d.min(pc_sdf_arc(x, y, cx, cy, 18.5, 10.0, 170.0, 3.2));
+    d = d.min(pc_sdf_seg(x, y, cx, cy + 18.5, cx, cy + 27.5) - 3.2);
+    d = d.min(pc_sdf_seg(x, y, cx - 10.5, cy + 28.5, cx + 10.5, cy + 28.5) - 3.2);
+    let ox = 57.5f32;
+    let oy = 42.5f32;
+    d = d.min(pc_sdf_arc(x, y, ox, oy, 15.5, -82.0, -8.0, 2.9));
+    d = d.min(pc_sdf_arc(x, y, ox, oy, 26.8, -84.0, -6.0, 2.9));
+    d
 }
 
 // ============================================================================
@@ -559,6 +706,7 @@ enum HitAction {
     ToggleStartMinimized,
     ToggleTrayOnClose,
     ToggleAutoReconnect,
+    ApplyNetworkSettings,
     CopyAdapterIp(Ipv4Addr),
     HideToTray,
     QuitApp,
@@ -574,6 +722,8 @@ struct UiState {
     tab: Tab,
     focus: TextField,
     dragging: DragSlider,
+    hover_pt: Option<(i32, i32)>,
+    tracking_leave: bool,
     cfg: AppConfig,
     net_info: HostNetworkInfo,
     devices: Vec<WasapiEndpoint>,
@@ -734,6 +884,20 @@ unsafe fn apply_win10_dark_frame_and_corners(hwnd: HWND) {
     }
 }
 
+unsafe fn load_app_icon(hinst: *mut c_void, size_px: i32) -> HICON {
+    let icon = LoadImageW(hinst, APP_ICON_RES_ID, IMAGE_ICON, size_px, size_px, LR_SHARED);
+    if !icon.is_null() {
+        icon
+    } else {
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    }
+}
+
+#[inline]
+fn rect_hovered(hover: Option<(i32, i32)>, rc: RECT) -> bool {
+    hover.map(|(x, y)| rc.contains(x, y)).unwrap_or(false)
+}
+
 unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     let mut ui = match UI.get().unwrap().lock() {
         Ok(g) => g,
@@ -755,6 +919,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     let w = cv.w;
     let h = cv.h;
     let dpi = ui.dpi;
+    let hover = ui.hover_pt;
     let s = move |v: i32| scale_dpi(v, dpi);
     cv.clear(P_BG);
     SetBkMode(hdc, TRANSPARENT);
@@ -764,10 +929,11 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     cv.fill_rect_solid(RECT::new(0, 0, w, nav_h), P_NAV);
     cv.fill_rect_solid(RECT::new(0, nav_h - 1, w, nav_h), P_BORDER);
 
-    // Indigo brand emblem
+    // Official 2-color Concept C Beacon Mic brand emblem (#4C6EF5 + #F8FAFC)
     let logo_rc = RECT::new(s(20), s(14), s(56), s(50));
     cv.round_rect(logo_rc, P_INDIGO, P_INDIGO, s(10) as f32);
-    draw_str(hdc, FONT_TITLE, T_WHITE, logo_rc, "M", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    let logo_in = RECT::new(logo_rc.left + s(2), logo_rc.top + s(2), logo_rc.right - s(2), logo_rc.bottom - s(2));
+    cv.draw_beacon_mic(logo_in, P_KNOB);
     draw_str(
         hdc,
         FONT_TITLE,
@@ -799,16 +965,17 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
         let tx = start_x + (idx as i32) * (tab_w + gap);
         let trc = RECT::new(tx, s(16), tx + tab_w, s(48));
         let active = ui.tab == *t;
+        let hov = rect_hovered(hover, trc);
         cv.round_rect(
             trc,
-            if active { P_INDIGO_DIM } else { P_SURFACE },
-            if active { P_INDIGO } else { P_BORDER },
+            if active { P_INDIGO_DIM } else if hov { P_SURFACE_HOV } else { P_SURFACE },
+            if active { P_INDIGO } else if hov { P_BORDER_HOV } else { P_BORDER },
             s(9) as f32,
         );
         draw_str(
             hdc,
             FONT_BOLD,
-            if active { T_WHITE } else { T_MUTED },
+            if active || hov { T_WHITE } else { T_MUTED },
             trc,
             lbl,
             DT_SINGLELINE | DT_CENTER | DT_VCENTER,
@@ -820,8 +987,21 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
     }
 
     let tray_rc = RECT::new(w - s(20) - tray_w, s(16), w - s(20), s(48));
-    cv.round_rect(tray_rc, P_SURFACE, P_BORDER, s(9) as f32);
-    draw_str(hdc, FONT_SUB, T_MUTED, tray_rc, "Tray", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    let tray_hov = rect_hovered(hover, tray_rc);
+    cv.round_rect(
+        tray_rc,
+        if tray_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if tray_hov { P_BORDER_HOV } else { P_BORDER },
+        s(9) as f32,
+    );
+    draw_str(
+        hdc,
+        FONT_SUB,
+        if tray_hov { T_WHITE } else { T_MUTED },
+        tray_rc,
+        "Tray",
+        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+    );
     ui.hit_zones.push(HitZone {
         rect: tray_rc,
         action: HitAction::HideToTray,
@@ -833,6 +1013,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
         Tab::Settings => render_settings_tab(hdc, cv, &mut ui, w),
     }
 
+    // Subtle product footer (overlaid by toast when active)
     if ui.toast_ticks > 0 && !ui.toast_msg.is_empty() {
         let tr = RECT::new(s(20), h - s(40), w - s(20), h - s(12));
         cv.round_rect(tr, P_INDIGO_DIM, P_INDIGO, s(8) as f32);
@@ -844,11 +1025,25 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
             &ui.toast_msg,
             DT_SINGLELINE | DT_CENTER | DT_VCENTER,
         );
+    } else {
+        draw_str(
+            hdc,
+            FONT_SUB,
+            T_MUTED,
+            RECT::new(s(22), h - s(34), w - s(22), h - s(14)),
+            concat!(
+                "MicPhone v",
+                env!("CARGO_PKG_VERSION"),
+                "   ·   Windows 10/11 Native   ·   Pure Rust + SIMD"
+            ),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+        );
     }
 }
 
 unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w: i32) {
     let dpi = ui.dpi;
+    let hover = ui.hover_pt;
     let s = move |v: i32| scale_dpi(v, dpi);
     let pad = s(20);
 
@@ -871,28 +1066,37 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
     let cur_dev = ui.devices.get(sel_idx).cloned();
     let is_vmic = cur_dev.as_ref().map(|d| d.is_virtual).unwrap_or(false);
 
-    let b_vmic = RECT::new(w - pad - s(272), s(88), w - pad - s(176), s(116));
-    let b_spk = RECT::new(w - pad - s(168), s(88), w - pad - s(82), s(116));
-    let b_cpl = RECT::new(w - pad - s(74), s(88), w - pad - s(16), s(116));
+    let b_vmic = RECT::new(w - pad - s(288), s(88), w - pad - s(192), s(116));
+    let b_spk = RECT::new(w - pad - s(184), s(88), w - pad - s(100), s(116));
+    let b_cpl = RECT::new(w - pad - s(92), s(88), w - pad - s(16), s(116));
+
+    let v_hov = rect_hovered(hover, b_vmic);
+    let s_hov = rect_hovered(hover, b_spk);
+    let c_hov = rect_hovered(hover, b_cpl);
 
     cv.round_rect(
         b_vmic,
-        if is_vmic { P_INDIGO_DIM } else { P_SURFACE },
-        if is_vmic { P_INDIGO } else { P_BORDER },
+        if is_vmic { P_INDIGO_DIM } else if v_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if is_vmic { P_INDIGO } else if v_hov { P_BORDER_HOV } else { P_BORDER },
         s(8) as f32,
     );
     draw_str(hdc, FONT_SUB, T_WHITE, b_vmic, "Virtual Mic", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
     cv.round_rect(
         b_spk,
-        if !is_vmic { P_MINT_DIM } else { P_SURFACE },
-        if !is_vmic { P_MINT } else { P_BORDER },
+        if !is_vmic { P_MINT_DIM } else if s_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if !is_vmic { P_MINT } else if s_hov { P_BORDER_HOV } else { P_BORDER },
         s(8) as f32,
     );
     draw_str(hdc, FONT_SUB, T_WHITE, b_spk, "Speakers", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
-    cv.round_rect(b_cpl, P_SURFACE, P_BORDER, s(8) as f32);
-    draw_str(hdc, FONT_SUB, T_MUTED, b_cpl, "Sound", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    cv.round_rect(
+        b_cpl,
+        if c_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if c_hov { P_BORDER_HOV } else { P_BORDER },
+        s(8) as f32,
+    );
+    draw_str(hdc, FONT_SUB, if c_hov { T_WHITE } else { T_MUTED }, b_cpl, "Win Sound", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
     ui.hit_zones.push(HitZone {
         rect: b_vmic,
@@ -910,8 +1114,15 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
     let prev_rc = RECT::new(pad + s(16), s(126), pad + s(48), s(156));
     let dev_box = RECT::new(pad + s(54), s(126), w - pad - s(54), s(156));
     let next_rc = RECT::new(w - pad - s(48), s(126), w - pad - s(16), s(156));
-    cv.round_rect(prev_rc, P_SURFACE, P_BORDER, s(8) as f32);
-    draw_str(hdc, FONT_BOLD, T_WHITE, prev_rc, "<", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    let p_hov = rect_hovered(hover, prev_rc);
+    let n_hov = rect_hovered(hover, next_rc);
+    cv.round_rect(
+        prev_rc,
+        if p_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if p_hov { P_BORDER_HOV } else { P_BORDER },
+        s(8) as f32,
+    );
+    cv.draw_chevron(prev_rc, false, P_KNOB);
     cv.round_rect(dev_box, P_NAV, P_BORDER, s(8) as f32);
     let dev_name = cur_dev
         .as_ref()
@@ -925,8 +1136,13 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         dev_name,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
-    cv.round_rect(next_rc, P_SURFACE, P_BORDER, s(8) as f32);
-    draw_str(hdc, FONT_BOLD, T_WHITE, next_rc, ">", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    cv.round_rect(
+        next_rc,
+        if n_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if n_hov { P_BORDER_HOV } else { P_BORDER },
+        s(8) as f32,
+    );
+    cv.draw_chevron(next_rc, true, P_KNOB);
 
     ui.hit_zones.push(HitZone {
         rect: prev_rc,
@@ -939,12 +1155,12 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
 
     let mic_sub = match cur_dev.and_then(|d| d.paired_mic_name) {
         Some(m) => format!("Windows Input Microphone:  {m}"),
-        None => String::from("Monitoring on Speakers — pick Virtual Mic for Discord / Zoom / OBS"),
+        None => String::from("Monitoring locally — select Virtual Mic for Discord / Zoom / OBS"),
     };
     draw_str(
         hdc,
         FONT_SUB,
-        if is_vmic { T_MINT } else { T_INDIGO },
+        if is_vmic { T_MINT } else { T_AMBER },
         RECT::new(pad + s(16), s(164), w - pad - s(16), s(186)),
         &mic_sub,
         DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
@@ -956,18 +1172,19 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
 
     let conn = client_connected();
     let muted = JITTER_RING.is_muted();
-    let dot_col = if conn.is_some() {
-        if muted { P_AMBER } else { P_MINT }
+    let (halo_col, dot_col) = if conn.is_some() {
+        if muted { (P_AMBER_DIM, P_AMBER) } else { (P_MINT_DIM, P_MINT) }
     } else {
-        P_INDIGO
+        (P_INDIGO_DIM, P_INDIGO)
     };
+    cv.circle((pad + s(24)) as f32, s(232) as f32, s(9) as f32, halo_col);
     cv.circle((pad + s(24)) as f32, s(232) as f32, s(5) as f32, dot_col);
 
     if let Some((ip, _, cname, transport)) = &conn {
         let mode_lbl = match STATE.client_mode.load(Ordering::Relaxed) {
-            1 => "48kHz PCM16",
-            2 => "24kHz ADPCM Eco",
-            3 => "DTX Power-Save",
+            1 => "48 kHz PCM",
+            2 => "24 kHz ADPCM Eco",
+            3 => "DTX Sleep",
             4 => "Phone Muted",
             _ => "Connected",
         };
@@ -981,7 +1198,7 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
             hdc,
             FONT_BOLD,
             T_WHITE,
-            RECT::new(pad + s(38), s(220), w - pad - s(92), s(244)),
+            RECT::new(pad + s(40), s(220), w - pad - s(92), s(244)),
             &line,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
@@ -1004,13 +1221,13 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
             hdc,
             FONT_BOLD,
             T_WHITE,
-            RECT::new(pad + s(38), s(220), w - pad - s(16), s(244)),
+            RECT::new(pad + s(40), s(220), w - pad - s(16), s(244)),
             &format!("Ready on port {port}  ·  {primary_ip}"),
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
     }
 
-    // Smooth Segmented VU Bar
+    // Smooth Segmented VU Bar with logarithmic perceptual scaling
     let vu_rc = RECT::new(pad + s(16), s(258), w - pad - s(16), s(284));
     cv.round_rect(vu_rc, P_NAV, P_BORDER, s(8) as f32);
     let permille = if muted {
@@ -1022,7 +1239,11 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
     let inner_w = vu_rc.right - vu_rc.left - s(12);
     let seg_gap = s(3).max(2);
     let seg_w = ((inner_w / segs) - seg_gap).max(3);
-    let lit = ((permille * (segs as u32)) / 1000) as i32;
+    let lit = if permille > 0 {
+        (((permille as f32) / 1000.0).powf(0.68) * (segs as f32)).round() as i32
+    } else {
+        0
+    };
     for i in 0..segs {
         let sx = vu_rc.left + s(6) + i * (seg_w + seg_gap);
         let sr = RECT::new(sx, vu_rc.top + s(5), sx + seg_w, vu_rc.bottom - s(5));
@@ -1040,10 +1261,11 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
 
     // Mute + Smooth Draggable Volume Slider
     let mute_rc = RECT::new(pad + s(16), s(296), pad + s(96), s(326));
+    let m_hov = rect_hovered(hover, mute_rc);
     cv.round_rect(
         mute_rc,
-        if muted { P_AMBER_DIM } else { P_SURFACE },
-        if muted { P_AMBER } else { P_BORDER },
+        if muted { P_AMBER_DIM } else if m_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if muted { P_AMBER } else if m_hov { P_BORDER_HOV } else { P_BORDER },
         s(8) as f32,
     );
     draw_str(
@@ -1099,52 +1321,61 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         FONT_SUB,
         T_MUTED,
         RECT::new(pad + s(16), s(334), w - pad - s(16), s(354)),
-        &format!("Buffer: {buf_ms}/{target_ms} ms   ·   {ac3_lbl}   ·   Pkts: {rx} (Lost {lost}, Underrun {under})"),
+        &format!("Buffer {buf_ms}/{target_ms} ms   ·   {ac3_lbl}   ·   Packets {rx} (Lost {lost}, Underrun {under})"),
         DT_SINGLELINE | DT_LEFT,
     );
 
     // Card 3: Connect by IP + Discovered / Saved Phones
-    let c3 = RECT::new(pad, s(374), w - pad, s(586));
+    let c3 = RECT::new(pad, s(374), w - pad, s(592));
     cv.round_rect(c3, P_CARD, P_BORDER, s(14) as f32);
     draw_str(
         hdc,
         FONT_H2,
         T_WHITE,
-        RECT::new(pad + s(16), s(386), s(320), s(410)),
-        "Connect Phone (IP / LAN / VPN / USB)",
+        RECT::new(pad + s(16), s(386), s(220), s(410)),
+        "Connect Phone",
+        DT_SINGLELINE | DT_LEFT,
+    );
+    draw_str(
+        hdc,
+        FONT_SUB,
+        T_MUTED,
+        RECT::new(pad + s(144), s(389), w - pad - s(98), s(408)),
+        "LAN · USB · VPN · Direct IP",
         DT_SINGLELINE | DT_LEFT,
     );
 
     let ref_rc = RECT::new(w - pad - s(88), s(384), w - pad - s(16), s(412));
-    cv.round_rect(ref_rc, P_SURFACE, P_BORDER, s(8) as f32);
+    let r_hov = rect_hovered(hover, ref_rc);
+    cv.round_rect(
+        ref_rc,
+        if r_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if r_hov { P_BORDER_HOV } else { P_BORDER },
+        s(8) as f32,
+    );
     draw_str(hdc, FONT_SUB, T_WHITE, ref_rc, "Refresh", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
     ui.hit_zones.push(HitZone {
         rect: ref_rc,
         action: HitAction::RefreshDevices,
     });
 
-    // Direct IP entry box + Connect button (AudioRelay "Connect by address")
+    // Direct IP entry box + Connect button
     let ip_focused = ui.focus == TextField::ConnectIp;
     let ip_rc = RECT::new(pad + s(16), s(422), w - pad - s(112), s(456));
     let conn_ip_rc = RECT::new(w - pad - s(104), s(422), w - pad - s(16), s(456));
+    let cip_hov = rect_hovered(hover, conn_ip_rc);
     cv.round_rect(
         ip_rc,
         P_NAV,
         if ip_focused { P_INDIGO } else { P_BORDER },
         s(9) as f32,
     );
-    let ip_txt = if ui.ip_input.is_empty() {
-        if ip_focused { "|" } else { "Enter phone IP (e.g. 192.168.0.47 or 100.x.y.z)..." }
+    let ip_disp = if ui.ip_input.is_empty() {
+        if ip_focused { String::from("|") } else { String::from("Enter phone IP (e.g. 192.168.0.47 or 100.x.y.z)...") }
     } else if ip_focused {
-        // show caret inline cleanly
-        ui.ip_input.as_str()
-    } else {
-        ui.ip_input.as_str()
-    };
-    let ip_disp = if ip_focused && !ui.ip_input.is_empty() {
         format!("{}|", ui.ip_input)
     } else {
-        ip_txt.to_string()
+        ui.ip_input.clone()
     };
     draw_str(
         hdc,
@@ -1154,7 +1385,12 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
         &ip_disp,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
-    cv.round_rect(conn_ip_rc, P_INDIGO, P_INDIGO, s(9) as f32);
+    cv.round_rect(
+        conn_ip_rc,
+        if cip_hov { P_INDIGO_HOV } else { P_INDIGO },
+        if cip_hov { P_INDIGO_HOV } else { P_INDIGO },
+        s(9) as f32,
+    );
     draw_str(hdc, FONT_BOLD, T_WHITE, conn_ip_rc, "Connect", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
     ui.hit_zones.push(HitZone {
         rect: ip_rc,
@@ -1172,8 +1408,16 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
             hdc,
             FONT_BODY,
             T_MUTED,
-            RECT::new(pad + s(16), s(476), w - pad - s(16), s(524)),
-            "Devices on the same Wi-Fi/USB appear here automatically. For VPN/Tailscale, enter the phone IP once above.",
+            RECT::new(pad + s(16), s(480), w - pad - s(16), s(506)),
+            "Listening for phones running MicPhone on Wi-Fi or USB...",
+            DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
+        );
+        draw_str(
+            hdc,
+            FONT_SUB,
+            T_MUTED,
+            RECT::new(pad + s(16), s(508), w - pad - s(16), s(532)),
+            "For VPN or different subnets, enter your phone's IP address once above.",
             DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
         );
     } else {
@@ -1208,10 +1452,11 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
 
             let is_cur = conn.as_ref().map(|c| c.0 == p.ip).unwrap_or(false);
             let cbtn = RECT::new(row.right - s(92), row.top + s(8), row.right - s(10), row.bottom - s(8));
+            let cb_hov = rect_hovered(hover, cbtn);
             cv.round_rect(
                 cbtn,
-                if is_cur { P_MINT_DIM } else { P_INDIGO },
-                if is_cur { P_MINT } else { P_INDIGO },
+                if is_cur { P_MINT_DIM } else if cb_hov { P_INDIGO_HOV } else { P_INDIGO },
+                if is_cur { P_MINT } else if cb_hov { P_INDIGO_HOV } else { P_INDIGO },
                 s(8) as f32,
             );
             draw_str(
@@ -1229,11 +1474,22 @@ unsafe fn render_player_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, 
                 });
             }
         }
+        if phones.len() == 1 {
+            draw_str(
+                hdc,
+                FONT_SUB,
+                T_MUTED,
+                RECT::new(pad + s(16), s(532), w - pad - s(16), s(556)),
+                "Tip: You can also connect across VPN or another subnet by entering any IPv4 address above.",
+                DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
+            );
+        }
     }
 }
 
 unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w: i32) {
     let dpi = ui.dpi;
+    let hover = ui.hover_pt;
     let s = move |v: i32| scale_dpi(v, dpi);
     let pad = s(20);
 
@@ -1250,16 +1506,17 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
         DT_SINGLELINE | DT_LEFT,
     );
 
-    let presets = [(10u32, "Low (10 ms)"), (25, "Balanced (25 ms)"), (60, "Safe (60 ms)")];
+    let presets = [(10u32, "Low · 10 ms"), (25, "Balanced · 25 ms"), (60, "Safe · 60 ms")];
     let pw = (w - pad * 2 - s(52)) / 3;
     for (i, (ms, lbl)) in presets.iter().enumerate() {
         let bx = pad + s(16) + (i as i32) * (pw + s(10));
         let rc = RECT::new(bx, s(124), bx + pw, s(158));
         let active = target_ms == *ms;
+        let hov = rect_hovered(hover, rc);
         cv.round_rect(
             rc,
-            if active { P_INDIGO_DIM } else { P_SURFACE },
-            if active { P_INDIGO } else { P_BORDER },
+            if active { P_INDIGO_DIM } else if hov { P_SURFACE_HOV } else { P_SURFACE },
+            if active { P_INDIGO } else if hov { P_BORDER_HOV } else { P_BORDER },
             s(9) as f32,
         );
         draw_str(hdc, FONT_BOLD, T_WHITE, rc, lbl, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
@@ -1269,24 +1526,19 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
         });
     }
 
-    let buf_rc = RECT::new(pad + s(16), s(172), w - pad - s(16), s(200));
+    let buf_rc = RECT::new(pad + s(16), s(170), w - pad - s(16), s(198));
     ui.buf_rect = buf_rc;
     cv.slider(buf_rc, ((target_ms.saturating_sub(10)) as f32) / 140.0, P_INDIGO);
     ui.hit_zones.push(HitZone {
         rect: buf_rc,
         action: HitAction::Drag(DragSlider::BufferMs),
     });
-    draw_str(
-        hdc,
-        FONT_SUB,
-        T_MUTED,
-        RECT::new(pad + s(16), s(204), w - pad - s(16), s(224)),
-        "Drag slider (10–150 ms). Lower reduces latency; higher absorbs wireless jitter.",
-        DT_SINGLELINE | DT_LEFT,
-    );
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(16), s(202), pad + s(80), s(222)), "10 ms", DT_SINGLELINE | DT_LEFT);
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(86), s(202), w - pad - s(86), s(222)), "Lower reduces delay · higher smooths Wi-Fi jitter", DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS);
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(w - pad - s(80), s(202), w - pad - s(16), s(222)), "150 ms", DT_SINGLELINE | DT_RIGHT);
 
     // Card 2: Receiver DSP (Noise Gate, Soft Limiter, IAudioClient3)
-    let c2 = RECT::new(pad, s(248), w - pad, s(458));
+    let c2 = RECT::new(pad, s(248), w - pad, s(464));
     cv.round_rect(c2, P_CARD, P_BORDER, s(14) as f32);
     draw_str(
         hdc,
@@ -1307,34 +1559,38 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
         hdc,
         FONT_BOLD,
         T_WHITE,
-        RECT::new(pad + s(16), s(292), w - pad - s(16), s(314)),
+        RECT::new(pad + s(16), s(290), w - pad - s(16), s(312)),
         &gate_lbl,
         DT_SINGLELINE | DT_LEFT,
     );
-    let gate_rc = RECT::new(pad + s(16), s(318), w - pad - s(16), s(344));
+    let gate_rc = RECT::new(pad + s(16), s(314), w - pad - s(16), s(340));
     ui.gate_rect = gate_rc;
     cv.slider(gate_rc, (gate_pm as f32) / 150.0, P_MINT);
     ui.hit_zones.push(HitZone {
         rect: gate_rc,
         action: HitAction::Drag(DragSlider::NoiseGate),
     });
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(16), s(340), pad + s(70), s(356)), "Off", DT_SINGLELINE | DT_LEFT);
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(w - pad - s(70), s(340), w - pad - s(16), s(356)), "15%", DT_SINGLELINE | DT_RIGHT);
+
+    cv.divider(pad + s(16), w - pad - s(16), s(361));
 
     // Toggle row 1: Soft Limiter
-    let r1_y = s(360);
+    let r1_y = s(368);
     draw_str(
         hdc,
         FONT_BOLD,
         T_WHITE,
         RECT::new(pad + s(16), r1_y, w - pad - s(80), r1_y + s(20)),
-        "Soft Limiter (Anti-Clipping Protection)",
+        "Soft Limiter",
         DT_SINGLELINE | DT_LEFT,
     );
     draw_str(
         hdc,
         FONT_SUB,
         T_MUTED,
-        RECT::new(pad + s(16), r1_y + s(20), w - pad - s(80), r1_y + s(38)),
-        "Smoothly compresses loud peaks instead of harsh digital clipping",
+        RECT::new(pad + s(16), r1_y + s(19), w - pad - s(80), r1_y + s(37)),
+        "Prevents harsh digital clipping on sudden loud peaks",
         DT_SINGLELINE | DT_LEFT,
     );
     let sw1 = RECT::new(w - pad - s(64), r1_y + s(6), w - pad - s(16), r1_y + s(32));
@@ -1344,22 +1600,24 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
         action: HitAction::ToggleSoftLimiter,
     });
 
+    cv.divider(pad + s(16), w - pad - s(16), s(412));
+
     // Toggle row 2: Win10+ IAudioClient3
-    let r2_y = s(408);
+    let r2_y = s(418);
     draw_str(
         hdc,
         FONT_BOLD,
         T_WHITE,
         RECT::new(pad + s(16), r2_y, w - pad - s(80), r2_y + s(20)),
-        "Windows 10+ IAudioClient3 Low-Latency Period",
+        "Ultra-Low Latency Engine (IAudioClient3)",
         DT_SINGLELINE | DT_LEFT,
     );
     draw_str(
         hdc,
         FONT_SUB,
         T_MUTED,
-        RECT::new(pad + s(16), r2_y + s(20), w - pad - s(80), r2_y + s(38)),
-        "Negotiates minimum hardware WASAPI engine period when supported",
+        RECT::new(pad + s(16), r2_y + s(19), w - pad - s(80), r2_y + s(37)),
+        "Requests minimum hardware WASAPI engine period on Windows 10+",
         DT_SINGLELINE | DT_LEFT,
     );
     let sw2 = RECT::new(w - pad - s(64), r2_y + s(6), w - pad - s(16), r2_y + s(32));
@@ -1370,22 +1628,34 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
     });
 
     // Card 3: Diagnostics
-    let c3 = RECT::new(pad, s(472), w - pad, s(586));
+    let c3 = RECT::new(pad, s(478), w - pad, s(592));
     cv.round_rect(c3, P_CARD, P_BORDER, s(14) as f32);
     draw_str(
         hdc,
         FONT_H2,
         T_WHITE,
-        RECT::new(pad + s(16), s(484), s(360), s(508)),
+        RECT::new(pad + s(16), s(490), s(360), s(514)),
         "Virtual Microphone Verification",
         DT_SINGLELINE | DT_LEFT,
     );
-    let probe_rc = RECT::new(pad + s(16), s(518), pad + s(212), s(552));
-    let cpl_rc = RECT::new(pad + s(224), s(518), pad + s(424), s(552));
-    cv.round_rect(probe_rc, P_INDIGO, P_INDIGO, s(9) as f32);
-    draw_str(hdc, FONT_BOLD, T_WHITE, probe_rc, "Test Loopback Routing", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    cv.round_rect(cpl_rc, P_SURFACE, P_BORDER, s(9) as f32);
-    draw_str(hdc, FONT_SUB, T_WHITE, cpl_rc, "Windows Sound Recording", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    let probe_rc = RECT::new(pad + s(16), s(522), pad + s(228), s(556));
+    let cpl_rc = RECT::new(pad + s(240), s(522), pad + s(440), s(556));
+    let pr_hov = rect_hovered(hover, probe_rc);
+    let cp_hov = rect_hovered(hover, cpl_rc);
+    cv.round_rect(
+        probe_rc,
+        if pr_hov { P_INDIGO_HOV } else { P_INDIGO },
+        if pr_hov { P_INDIGO_HOV } else { P_INDIGO },
+        s(9) as f32,
+    );
+    draw_str(hdc, FONT_BOLD, T_WHITE, probe_rc, "Test Virtual Mic Loopback", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    cv.round_rect(
+        cpl_rc,
+        if cp_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if cp_hov { P_BORDER_HOV } else { P_BORDER },
+        s(9) as f32,
+    );
+    draw_str(hdc, FONT_SUB, T_WHITE, cpl_rc, "Open Recording Devices", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
     ui.hit_zones.push(HitZone {
         rect: probe_rc,
         action: HitAction::RunLoopbackProbe,
@@ -1404,7 +1674,7 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
         hdc,
         FONT_SUB,
         if ui.probe_status.starts_with("Verified") { T_MINT } else { T_MUTED },
-        RECT::new(pad + s(16), s(558), w - pad - s(16), s(578)),
+        RECT::new(pad + s(16), s(564), w - pad - s(16), s(584)),
         pmsg,
         DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
     );
@@ -1412,11 +1682,12 @@ unsafe fn render_audio_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w
 
 unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState, w: i32) {
     let dpi = ui.dpi;
+    let hover = ui.hover_pt;
     let s = move |v: i32| scale_dpi(v, dpi);
     let pad = s(20);
 
     // Card 1: Personalization & Startup (including Launch on Windows Startup!)
-    let c1 = RECT::new(pad, s(78), w - pad, s(304));
+    let c1 = RECT::new(pad, s(78), w - pad, s(308));
     cv.round_rect(c1, P_CARD, P_BORDER, s(14) as f32);
     draw_str(
         hdc,
@@ -1455,7 +1726,10 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
     ];
 
     for (idx, (title, sub, val, act)) in toggles.iter().enumerate() {
-        let ry = s(122) + (idx as i32) * s(44);
+        let ry = s(122) + (idx as i32) * s(45);
+        if idx > 0 {
+            cv.divider(pad + s(16), w - pad - s(16), ry - s(4));
+        }
         draw_str(
             hdc,
             FONT_BOLD,
@@ -1480,19 +1754,19 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
         });
     }
 
-    // Card 2: Network Port, PIN & All Local Network Adapters (Pure IP — works with LAN / VPN / Tailscale / USB)
-    let c2 = RECT::new(pad, s(318), w - pad, s(586));
+    // Card 2: Network Port, PIN & All Local Network Adapters
+    let c2 = RECT::new(pad, s(322), w - pad, s(592));
     cv.round_rect(c2, P_CARD, P_BORDER, s(14) as f32);
     draw_str(
         hdc,
         FONT_H2,
         T_WHITE,
-        RECT::new(pad + s(16), s(330), s(360), s(354)),
-        "Network & Security (All IP Adapters)",
+        RECT::new(pad + s(16), s(334), s(360), s(358)),
+        "Network & Security",
         DT_SINGLELINE | DT_LEFT,
     );
 
-    let quit_rc = RECT::new(w - pad - s(94), s(328), w - pad - s(16), s(356));
+    let quit_rc = RECT::new(w - pad - s(94), s(332), w - pad - s(16), s(360));
     cv.round_rect(quit_rc, P_CORAL_DIM, P_CORAL, s(8) as f32);
     draw_str(hdc, FONT_BOLD, T_WHITE, quit_rc, "Quit App", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
     ui.hit_zones.push(HitZone {
@@ -1500,16 +1774,25 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
         action: HitAction::QuitApp,
     });
 
-    // Editable Port & PIN fields
+    // Editable Port & PIN fields + explicit Apply button
     let port_f = ui.focus == TextField::UdpPort;
     let pin_f = ui.focus == TextField::SecurityPin;
-    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(16), s(366), pad + s(120), s(386)), "UDP Port (Restart)", DT_SINGLELINE | DT_LEFT);
-    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(188), s(366), pad + s(340), s(386)), "Security PIN (0 = Off)", DT_SINGLELINE | DT_LEFT);
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(16), s(368), pad + s(160), s(386)), "UDP Listening Port", DT_SINGLELINE | DT_LEFT);
+    draw_str(hdc, FONT_SUB, T_MUTED, RECT::new(pad + s(188), s(368), pad + s(360), s(386)), "Security PIN (0 = Off)", DT_SINGLELINE | DT_LEFT);
 
-    let port_rc = RECT::new(pad + s(16), s(386), pad + s(172), s(418));
-    let pin_rc = RECT::new(pad + s(188), s(386), pad + s(370), s(418));
+    let port_rc = RECT::new(pad + s(16), s(388), pad + s(172), s(420));
+    let pin_rc = RECT::new(pad + s(188), s(388), w - pad - s(106), s(420));
+    let apply_rc = RECT::new(w - pad - s(96), s(388), w - pad - s(16), s(420));
+    let ap_hov = rect_hovered(hover, apply_rc);
     cv.round_rect(port_rc, P_NAV, if port_f { P_INDIGO } else { P_BORDER }, s(8) as f32);
     cv.round_rect(pin_rc, P_NAV, if pin_f { P_INDIGO } else { P_BORDER }, s(8) as f32);
+    cv.round_rect(
+        apply_rc,
+        if ap_hov { P_SURFACE_HOV } else { P_SURFACE },
+        if ap_hov { P_INDIGO } else { P_BORDER },
+        s(8) as f32,
+    );
+    draw_str(hdc, FONT_BOLD, T_WHITE, apply_rc, "Apply", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
     let p_disp = if port_f { format!("{}|", ui.port_input) } else { ui.port_input.clone() };
     let pin_disp = if pin_f {
@@ -1536,27 +1819,41 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
         rect: pin_rc,
         action: HitAction::FocusField(TextField::SecurityPin),
     });
+    ui.hit_zones.push(HitZone {
+        rect: apply_rc,
+        action: HitAction::ApplyNetworkSettings,
+    });
 
-    // Local IP Adapters list (up to 3 adapters cleanly displayed with 1-click Copy)
+    // Local IP Adapters list (up to 3 adapters with tinted network kind badge + 1-click Copy)
     draw_str(
         hdc,
         FONT_SUB,
         T_MUTED,
-        RECT::new(pad + s(16), s(428), w - pad - s(16), s(446)),
-        "Your PC IP Addresses (enter any of these on your phone):",
+        RECT::new(pad + s(16), s(430), w - pad - s(16), s(448)),
+        "This PC's IP Addresses (enter any on your phone):",
         DT_SINGLELINE | DT_LEFT,
     );
     let ifaces = ui.net_info.interfaces.clone();
     let port_cur = STATE.port.load(Ordering::Relaxed);
     for (idx, iface) in ifaces.iter().take(3).enumerate() {
-        let iy = s(450) + (idx as i32) * s(42);
+        let iy = s(452) + (idx as i32) * s(42);
         let row = RECT::new(pad + s(16), iy, w - pad - s(16), iy + s(36));
         cv.round_rect(row, P_NAV, P_BORDER, s(8) as f32);
+
+        let kind_rc = RECT::new(row.left + s(8), row.top + s(7), row.left + s(54), row.bottom - s(7));
+        let (k_bg, k_bd, k_fg) = match iface.kind {
+            "VPN" => (P_INDIGO_DIM, P_INDIGO, T_INDIGO),
+            "USB" => (P_AMBER_DIM, P_AMBER, T_AMBER),
+            _ => (P_MINT_DIM, P_MINT, T_MINT),
+        };
+        cv.round_rect(kind_rc, k_bg, k_bd, s(5) as f32);
+        draw_str(hdc, FONT_SUB, k_fg, kind_rc, iface.kind, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
         draw_str(
             hdc,
             FONT_BOLD,
-            T_MINT,
-            RECT::new(row.left + s(12), row.top, row.left + s(195), row.bottom),
+            T_WHITE,
+            RECT::new(row.left + s(64), row.top, row.left + s(248), row.bottom),
             &format!("{}:{}", iface.ip, port_cur),
             DT_SINGLELINE | DT_VCENTER,
         );
@@ -1564,12 +1861,18 @@ unsafe fn render_settings_tab(hdc: HDC, cv: &mut DibCanvas<'_>, ui: &mut UiState
             hdc,
             FONT_SUB,
             T_MUTED,
-            RECT::new(row.left + s(200), row.top, row.right - s(76), row.bottom),
-            &format!("{} · {}", iface.kind, iface.adapter_name),
+            RECT::new(row.left + s(254), row.top, row.right - s(78), row.bottom),
+            &iface.adapter_name,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
         let cp_rc = RECT::new(row.right - s(68), row.top + s(5), row.right - s(8), row.bottom - s(5));
-        cv.round_rect(cp_rc, P_SURFACE, P_BORDER, s(6) as f32);
+        let cp_hov = rect_hovered(hover, cp_rc);
+        cv.round_rect(
+            cp_rc,
+            if cp_hov { P_SURFACE_HOV } else { P_SURFACE },
+            if cp_hov { P_BORDER_HOV } else { P_BORDER },
+            s(6) as f32,
+        );
         draw_str(hdc, FONT_SUB, T_WHITE, cp_rc, "Copy", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         ui.hit_zones.push(HitZone {
             rect: cp_rc,
@@ -1818,6 +2121,22 @@ unsafe fn handle_click(hwnd: HWND, x: i32, y: i32) {
             ui.cfg.auto_reconnect = !ui.cfg.auto_reconnect;
             ui.cfg.save();
         }
+        HitAction::ApplyNetworkSettings => {
+            let mut msg = String::from("Saved network settings");
+            if let Ok(p) = ui.port_input.trim().parse::<u16>() {
+                if p > 0 {
+                    ui.cfg.port = p;
+                    if p != STATE.port.load(Ordering::Relaxed) {
+                        msg = format!("Saved port {p} (restart to apply) & PIN");
+                    }
+                }
+            }
+            let pin_val = ui.pin_input.trim().parse::<u32>().unwrap_or(0);
+            ui.cfg.pin = pin_val;
+            STATE.pin.store(pin_val, Ordering::Relaxed);
+            ui.cfg.save();
+            ui.show_toast(msg);
+        }
         HitAction::CopyAdapterIp(ip) => {
             let port = STATE.port.load(Ordering::Relaxed);
             let txt = format!("{ip}:{port}");
@@ -1841,13 +2160,14 @@ unsafe fn handle_click(hwnd: HWND, x: i32, y: i32) {
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) {
+    let hinst = GetModuleHandleW(null());
     let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
     nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+    nid.hIcon = load_app_icon(hinst, 16);
     let tip = wide("MicPhone — Wireless IP Microphone");
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -1906,6 +2226,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Ok(mut g) = UI.get().unwrap().lock() {
                 g.dpi = dpi;
             }
+            let hinst = GetModuleHandleW(null());
+            let ico_big = load_app_icon(hinst, 32);
+            let ico_small = load_app_icon(hinst, 16);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, ico_big as LPARAM);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, ico_small as LPARAM);
             create_dpi_fonts(dpi);
             resize_client_to_dpi(hwnd, dpi);
             add_tray_icon(hwnd);
@@ -1995,18 +2320,51 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut over_zone = false;
             let mut redrawn = false;
+            let mut need_track = false;
             if let Ok(mut g) = UI.get().unwrap().lock() {
-                over_zone = g.hit_zones.iter().any(|z| z.rect.contains(x, y));
+                let prev_zone = g.hover_pt.and_then(|(hx, hy)| g.hit_zones.iter().position(|z| z.rect.contains(hx, hy)));
+                let next_zone = g.hit_zones.iter().position(|z| z.rect.contains(x, y));
+                over_zone = next_zone.is_some();
+                g.hover_pt = Some((x, y));
+                if !g.tracking_leave {
+                    g.tracking_leave = true;
+                    need_track = true;
+                }
+                if prev_zone != next_zone {
+                    redrawn = true;
+                }
                 if g.dragging != DragSlider::None && (wparam & 1) != 0 {
                     let which = g.dragging;
                     apply_slider_drag(&mut g, which, x);
                     redrawn = true;
                 }
             }
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+            }
             if redrawn {
                 InvalidateRect(hwnd, null(), 0);
             }
             SetCursor(LoadCursorW(null_mut(), if over_zone { IDC_HAND } else { IDC_ARROW }));
+            0
+        }
+        WM_MOUSELEAVE => {
+            let mut redrawn = false;
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                g.tracking_leave = false;
+                if g.hover_pt.take().is_some() {
+                    redrawn = true;
+                }
+            }
+            if redrawn {
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_LBUTTONUP => {
@@ -2195,6 +2553,8 @@ pub fn run_win32_gui(
         tab: Tab::Player,
         focus: TextField::None,
         dragging: DragSlider::None,
+        hover_pt: None,
+        tracking_leave: false,
         cfg,
         net_info,
         devices,
@@ -2224,7 +2584,7 @@ pub fn run_win32_gui(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: load_app_icon(hinst, 32),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),

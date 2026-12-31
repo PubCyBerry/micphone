@@ -158,6 +158,11 @@ impl TtfFont {
         ((self.ascent * (px_size as f32)) / self.units_per_em).ceil() as i32
     }
 
+    pub fn cap_height(&self, px_size: u16) -> i32 {
+        // Roboto optical cap height is ~0.72 * ascent
+        ((self.ascent * 0.72 * (px_size as f32)) / self.units_per_em).round() as i32
+    }
+
     pub fn line_height(&self, px_size: u16) -> i32 {
         (((self.ascent - self.descent) * (px_size as f32)) / self.units_per_em).ceil() as i32
     }
@@ -539,15 +544,15 @@ impl TtfFont {
             alpha[i] = (a * 255.0 + 0.5) as u8;
         }
 
-        // Synthetic medium/bold weight via gentle horizontal stem reinforcement
+        // Crisp synthetic SemiBold weight via subpixel horizontal stem thickening
         if bold && w > 2 {
             let mut bold_a = alpha.clone();
+            let weight: u16 = if px_size >= 40 { 242 } else { 228 };
             for r in 0..(h as usize) {
                 let off = r * (w as usize);
                 for c in 1..(w as usize) {
-                    let boosted = (alpha[off + c] as u16)
-                        .max(((alpha[off + c - 1] as u16) * 210) / 255)
-                        .min(255) as u8;
+                    let prev = ((alpha[off + c - 1] as u16) * weight) / 255;
+                    let boosted = (alpha[off + c] as u16).max(prev).min(255) as u8;
                     bold_a[off + c] = boosted;
                 }
             }

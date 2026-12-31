@@ -340,6 +340,41 @@ struct ActiveSession {
 }
 
 static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
+static DISCOVERED_PC_NAME: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+
+fn discovered_pc_name_lock() -> &'static Mutex<String> {
+    DISCOVERED_PC_NAME.get_or_init(|| Mutex::new(String::new()))
+}
+
+#[cfg(target_os = "android")]
+fn read_android_device_name() -> String {
+    extern "C" {
+        fn __system_property_get(name: *const u8, value: *mut u8) -> i32;
+    }
+    let keys: [&[u8]; 3] = [
+        b"ro.product.vendor.marketname\0",
+        b"ro.product.marketname\0",
+        b"ro.product.model\0",
+    ];
+    for key in keys {
+        let mut buf = [0u8; 96];
+        let n = unsafe { __system_property_get(key.as_ptr(), buf.as_mut_ptr()) };
+        if n > 0 {
+            let s = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())])
+                .trim()
+                .to_string();
+            if !s.is_empty() && s != "unknown" {
+                return s;
+            }
+        }
+    }
+    String::from("Android Phone")
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_android_device_name() -> String {
+    String::from("Android Phone")
+}
 
 #[cfg(target_os = "android")]
 unsafe extern "C" fn aaudio_data_callback(
@@ -679,6 +714,9 @@ pub(crate) fn start_discovery_internal(pin: u32) {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
         let mut rx = [0u8; 256];
         let mut tx = [0u8; 96];
+        let device_name = read_android_device_name();
+        let dev_bytes = device_name.as_bytes();
+        let dev_slice = &dev_bytes[..dev_bytes.len().min(48)];
 
         while SHARED.discovery_running.load(Ordering::Relaxed) {
             let Ok((len, src)) = sock.recv_from(&mut rx) else {
@@ -687,7 +725,7 @@ pub(crate) fn start_discovery_internal(pin: u32) {
             let std::net::SocketAddr::V4(src_v4) = src else {
                 continue;
             };
-            let Ok((hdr, _)) = parse_packet(&rx[..len], pin) else {
+            let Ok((hdr, payload)) = parse_packet(&rx[..len], pin) else {
                 continue;
             };
             let pc_ip_u32 = u32::from(*src_v4.ip());
@@ -696,6 +734,14 @@ pub(crate) fn start_discovery_internal(pin: u32) {
             } else {
                 48765
             };
+            if !payload.is_empty() {
+                let pc_name = String::from_utf8_lossy(payload).trim().to_string();
+                if !pc_name.is_empty() {
+                    *discovered_pc_name_lock()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = pc_name;
+                }
+            }
 
             match hdr.pkt_type {
                 PacketType::PcBeacon | PacketType::DiscoverResp => {
@@ -710,7 +756,7 @@ pub(crate) fn start_discovery_internal(pin: u32) {
                         1,
                         now_us_u32(),
                         pin,
-                        b"Android13-ARM64",
+                        dev_slice,
                         &mut tx,
                     );
                     if n > 0 {
@@ -743,12 +789,16 @@ pub(crate) fn stop_discovery_internal() {
 }
 
 #[allow(dead_code)]
-pub(crate) fn poll_discovery_internal() -> Option<(bool, u16, Ipv4Addr)> {
+pub(crate) fn poll_discovery_internal() -> Option<(bool, u16, Ipv4Addr, String)> {
+    let pc_name = discovered_pc_name_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let inv_port = SHARED.invite_pc_port.swap(0, Ordering::AcqRel);
     if inv_port > 0 {
         let inv_ip = SHARED.invite_pc_ip.swap(0, Ordering::Relaxed);
         if inv_ip != 0 {
-            return Some((true, inv_port as u16, Ipv4Addr::from(inv_ip)));
+            return Some((true, inv_port as u16, Ipv4Addr::from(inv_ip), pc_name));
         }
     }
     let ip = SHARED.discovered_pc_ip.load(Ordering::Relaxed);
@@ -756,7 +806,7 @@ pub(crate) fn poll_discovery_internal() -> Option<(bool, u16, Ipv4Addr)> {
     if ip == 0 {
         return None;
     }
-    Some((false, (port as u16).max(1), Ipv4Addr::from(ip)))
+    Some((false, (port as u16).max(1), Ipv4Addr::from(ip), pc_name))
 }
 
 #[cfg(test)]

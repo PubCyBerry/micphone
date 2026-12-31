@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.7.0](https://github.com/PubCyBerry/soundlink/compare/v0.6.0...v0.7.0) (2026-12-31)
+
+
+### Features
+
+* add light and dark modes, device names and one layout grid ([6e3eb8e](https://github.com/PubCyBerry/soundlink/commit/6e3eb8e7e59b6de8637545144c285e8ec76451a3))
+* **brand:** draw one cobalt and white logo for the exe, launcher and splash ([9434476](https://github.com/PubCyBerry/soundlink/commit/9434476bfa10453704c1012dae1592f5b5a0177c))
+* **design:** add shared components and motion ([e785209](https://github.com/PubCyBerry/soundlink/commit/e785209b98206dfd552c0a31f5ef8e2e17f02bc4))
+* **mobile:** change the package ID to com.soundlink.app ([669b78a](https://github.com/PubCyBerry/soundlink/commit/669b78a6b2859f4ab7a8e162a83151b3d7a1b0b1))
+* **mobile:** show when no computer answers yet ([ff03052](https://github.com/PubCyBerry/soundlink/commit/ff030522cb504688aa3a07e3a0488ee63198a8ce))
+* **mobile:** use the system keyboard for every field ([7eafb38](https://github.com/PubCyBerry/soundlink/commit/7eafb3832095a75d3eb23b97609acbef27883c48))
+* unify Soundlink branding, themes and motion on both apps ([2c949be](https://github.com/PubCyBerry/soundlink/commit/2c949bedac7eb6843ec0bb81e0ef5a57c32b85de))
+
+
+### Bug Fixes
+
+* **mobile:** follow the system night mode while running ([bf955ed](https://github.com/PubCyBerry/soundlink/commit/bf955ed6f8e32d8273207141d9f65941578616e8))
+* **pc:** keep the address field for new devices ([f3f2dcf](https://github.com/PubCyBerry/soundlink/commit/f3f2dcf146790aadb39426c7b1a040f804d8cd07))
+* **pc:** keep the computer itself out of the device list ([b0bdd79](https://github.com/PubCyBerry/soundlink/commit/b0bdd79d0849d9e7de39f03e04b109b2916e7362))
+
 ## [0.6.0](https://github.com/PubCyBerry/micphone/compare/v0.5.0...v0.6.0) (2026-12-31)
 
 

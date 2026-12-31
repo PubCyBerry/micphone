@@ -744,6 +744,8 @@ pub fn start_engine_multi(
     if targets.is_empty() {
         return Err(-1);
     }
+    // A restart, for example after a headset is unplugged, must not turn a muted microphone back on.
+    let muted = SHARED.running.load(Ordering::Relaxed) && SHARED.muted.load(Ordering::Relaxed);
     stop_engine();
 
     let cfg = cfg.sanitized();
@@ -763,7 +765,7 @@ pub fn start_engine_multi(
     SHARED.dtx_active.store(false, Ordering::Relaxed);
     SHARED.remote_stop_req.store(false, Ordering::Relaxed);
     SHARED.stream_restart_req.store(false, Ordering::Relaxed);
-    SHARED.muted.store(false, Ordering::Relaxed);
+    SHARED.muted.store(muted, Ordering::Relaxed);
     SHARED.uncompressed_live.store(cfg.uncompressed, Ordering::Relaxed);
     SHARED.running.store(true, Ordering::Release);
 

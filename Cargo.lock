@@ -3,19 +3,19 @@
 version = 4
 
 [[package]]
-name = "micphone-core"
-version = "0.5.0"
+name = "soundlink-core"
+version = "0.6.0"
 
 [[package]]
-name = "micphone-mobile"
-version = "0.5.0"
+name = "soundlink-mobile"
+version = "0.6.0"
 dependencies = [
- "micphone-core",
+ "soundlink-core",
 ]
 
 [[package]]
-name = "micphone-pc"
-version = "0.5.0"
+name = "soundlink-pc"
+version = "0.6.0"
 dependencies = [
- "micphone-core",
+ "soundlink-core",
 ]

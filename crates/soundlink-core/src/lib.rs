@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), no_std)]
 
-//! `micphone-core`: Zero-dependency `#![no_std]` core library for MicPhone.
+//! `soundlink-core`: Zero-dependency `#![no_std]` core library for Soundlink.
 //!
 //! Includes:
 //! - Handwritten `x86_64` (SSE2) and `aarch64` (NEON) assembly audio DSP & VAD kernels

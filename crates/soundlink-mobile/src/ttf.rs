@@ -618,6 +618,6 @@ mod tests {
         assert!(g.width > 8 && g.height > 12);
         assert!(g.advance > 10);
         assert!(g.alpha.iter().any(|&a| a > 200));
-        assert!(font.measure_width("MicPhone 192.168.0.1", 28, false) > 150);
+        assert!(font.measure_width("Soundlink 192.168.0.1", 28, false) > 150);
     }
 }

@@ -35,8 +35,8 @@ fn main() {
         .collect();
 
     let coff = build_rsrc_coff(&dibs);
-    let obj_path = out_dir.join("micphone_icon.obj");
-    fs::write(&obj_path, &coff).expect("failed to write micphone_icon.obj");
+    let obj_path = out_dir.join("soundlink_icon.obj");
+    fs::write(&obj_path, &coff).expect("failed to write soundlink_icon.obj");
 
     // Link the pure-COFF `.rsrc` object directly into the final PE binary (works on both MSVC link.exe & GNU ld)
     println!("cargo:rustc-link-arg={}", obj_path.display());

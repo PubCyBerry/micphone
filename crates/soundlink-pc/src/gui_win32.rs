@@ -16,8 +16,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use micphone_core::design::{approach, ease_out_cubic, radius, Rgb, Spring, ThemeColors, ThemeId};
-use micphone_core::i18n::{strings, Lang, LangPref, Strings};
+use soundlink_core::design::{approach, ease_out_cubic, radius, Rgb, Spring, ThemeColors, ThemeId};
+use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 
 use crate::config::{detect_windows_ui_lang, set_windows_startup, AppConfig};
 use crate::net::{
@@ -2916,7 +2916,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 pub fn focus_existing_instance() -> bool {
     unsafe {
-        let cls = wide("MicPhoneModernWin32Class");
+        let cls = wide("SoundlinkMainWindow");
         let existing = FindWindowW(cls.as_ptr(), null());
         if !existing.is_null() {
             PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
@@ -2969,7 +2969,7 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         let _ = FreeConsole();
         enable_win10_per_monitor_dpi_v2();
         let hinst = GetModuleHandleW(null());
-        let cls_name = wide("MicPhoneModernWin32Class");
+        let cls_name = wide("SoundlinkMainWindow");
 
         let wc = WNDCLASSW {
             style: 0,

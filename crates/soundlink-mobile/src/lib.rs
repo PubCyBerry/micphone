@@ -1,4 +1,4 @@
-//! 100% Pure Rust + AArch64 NEON Android 13+ (`arm64-v8a`, API 33+) native app (`libmicphone_mobile.so`).
+//! 100% Pure Rust + AArch64 NEON Android 13+ (`arm64-v8a`, API 33+) native app (`libsoundlink_mobile.so`).
 //!
 //! Zero Java, zero Kotlin, zero C/C++, zero `classes.dex` (`android:hasCode="false"`).
 //!
@@ -27,10 +27,10 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use micphone_core::adpcm::{self, AdpcmState};
-use micphone_core::asm_dsp::process_i16_capture_asm;
-use micphone_core::denoise::{DenoiseLevel, SpeechEnhancer};
-use micphone_core::protocol::{
+use soundlink_core::adpcm::{self, AdpcmState};
+use soundlink_core::asm_dsp::process_i16_capture_asm;
+use soundlink_core::denoise::{DenoiseLevel, SpeechEnhancer};
+use soundlink_core::protocol::{
     build_packet, build_pcm16_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT,
     DEFAULT_UDP_PORT, DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, HEADER_SIZE,
     MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,

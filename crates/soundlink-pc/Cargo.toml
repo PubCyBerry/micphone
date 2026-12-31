@@ -1,12 +1,12 @@
 [package]
-name = "micphone-pc"
-version = "0.6.0"
-edition = "2021"
+name = "soundlink-pc"
+version.workspace = true
+edition.workspace = true
 description = "Zero-dependency native Windows wireless microphone receiver (WASAPI + Win32 GUI/Tray + x86_64 SSE2 Assembly)"
 
 [[bin]]
-name = "micphone-pc"
+name = "soundlink-pc"
 path = "src/main.rs"
 
 [dependencies]
-micphone-core = { path = "../micphone-core" }
+soundlink-core = { path = "../soundlink-core" }

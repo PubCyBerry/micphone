@@ -20,9 +20,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use micphone_core::design::{approach, ease_out_cubic, radius, Spring, ThemeColors, ThemeId};
-use micphone_core::i18n::{strings, Lang, LangPref, Strings};
-use micphone_core::protocol::DEFAULT_UDP_PORT;
+use soundlink_core::design::{approach, ease_out_cubic, radius, Spring, ThemeColors, ThemeId};
+use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
+use soundlink_core::protocol::DEFAULT_UDP_PORT;
 
 use crate::font_renderer::{FrameCanvas, MobIcon, UiRect};
 use crate::ttf::{CachedGlyph, TtfFont};
@@ -677,7 +677,7 @@ unsafe fn os_set_wakelock(acquire: bool) {
                 let svc_arg = [jvalue { l: power_s }];
                 let pm_obj = jni_call_obj(env, act, get_svc, svc_arg.as_ptr());
                 if !pm_obj.is_null() {
-                    let tag_s = jni_new_str(env, b"MicPhone:AudioStream\0");
+                    let tag_s = jni_new_str(env, b"Soundlink:AudioStream\0");
                     let wl_args = [jvalue { i: 1 }, jvalue { l: tag_s }];
                     let wl_local = jni_call_obj(env, pm_obj, new_wl, wl_args.as_ptr());
                     if !wl_local.is_null() {
@@ -1148,7 +1148,7 @@ impl AppUiModel {
     }
 
     fn load(data_dir: PathBuf) -> Self {
-        let config_file = data_dir.join("micphone_cfg.txt");
+        let config_file = data_dir.join("soundlink_cfg.txt");
         let os_lang = detect_android_locale();
         let mut lang_pref = LangPref::Auto;
         let mut theme = ThemeId::CarbonAmber;
@@ -2963,7 +2963,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
             });
             let read_fd = fds[0];
             thread::Builder::new()
-                .name("micphone-ui".into())
+                .name("soundlink-ui".into())
                 .spawn(move || native_event_loop(read_fd))
                 .ok();
         }

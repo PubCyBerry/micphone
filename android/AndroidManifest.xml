@@ -28,7 +28,7 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode">
             <meta-data
                 android:name="android.app.lib_name"
-                android:value="micphone_mobile" />
+                android:value="soundlink_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

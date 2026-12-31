@@ -1,4 +1,4 @@
-//! Shared Korean (`한국어`) & English localization for MicPhone (Windows & Android).
+//! Shared Korean (`한국어`) & English localization for Soundlink (Windows & Android).
 //!
 //! Zero external dependencies (`#![no_std]`), compile-time static string tables,
 //! and natural consumer-focused copy free of engineering jargon.

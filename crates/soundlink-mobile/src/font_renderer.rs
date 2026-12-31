@@ -4,8 +4,8 @@
 //! - Fixed-point integer alpha blending across flat interior spans (zero `sqrt()` over >95% of pixels -> <4 ms/frame @ 1080p)
 //! - Vertical clip region (`clip_y0..clip_y1`) for smooth scrolled cards under fixed header & navigation chrome
 
-use micphone_core::asm_dsp::fill_rgba_u32_asm;
-use micphone_core::design::{Rgb, ThemeColors};
+use soundlink_core::asm_dsp::fill_rgba_u32_asm;
+use soundlink_core::design::{Rgb, ThemeColors};
 
 use crate::ttf::TtfFont;
 

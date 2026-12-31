@@ -1,5 +1,5 @@
-//! Zero-dependency persistent settings (`%APPDATA%\MicPhone\settings.ini`)
-//! and Windows 10+ native On-Startup Registry integration (`HKCU\...\Run\MicPhone`).
+//! Zero-dependency persistent settings (`%APPDATA%\Soundlink\settings.ini`)
+//! and Windows 10+ native On-Startup Registry integration (`HKCU\...\Run\Soundlink`).
 
 #![allow(non_snake_case)]
 
@@ -7,9 +7,9 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::path::PathBuf;
 
-use micphone_core::design::ThemeId;
-use micphone_core::i18n::{Lang, LangPref};
-use micphone_core::protocol::DEFAULT_UDP_PORT;
+use soundlink_core::design::ThemeId;
+use soundlink_core::i18n::{Lang, LangPref};
+use soundlink_core::protocol::DEFAULT_UDP_PORT;
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
@@ -62,7 +62,7 @@ fn config_path() -> PathBuf {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("LOCALAPPDATA"))
         .unwrap_or_else(|_| String::from("."));
-    PathBuf::from(base).join("MicPhone").join("settings.ini")
+    PathBuf::from(base).join("Soundlink").join("settings.ini")
 }
 
 impl AppConfig {
@@ -214,7 +214,7 @@ fn wide_null(s: &str) -> Vec<u16> {
 }
 
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE_NAME: &str = "MicPhone";
+const RUN_VALUE_NAME: &str = "Soundlink";
 
 pub fn is_windows_startup_enabled() -> bool {
     unsafe {
@@ -243,7 +243,7 @@ pub fn set_windows_startup(enabled: bool, start_minimized: bool) -> Result<(), S
         let result = if enabled {
             let exe_path = std::env::current_exe()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| String::from("micphone-pc.exe"));
+                .unwrap_or_else(|_| String::from("soundlink-pc.exe"));
             let cmd = if start_minimized {
                 format!("\"{exe_path}\" --tray")
             } else {

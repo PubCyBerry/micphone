@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, A
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use micphone_core::adpcm;
-use micphone_core::protocol::{
+use soundlink_core::adpcm;
+use soundlink_core::protocol::{
     build_packet, parse_packet, PacketType, AUDIO_SOURCE_UDP_PORT, DEFAULT_UDP_PORT,
     DISCOVERY_UDP_PORT, FLAG_DTX_SILENCE, FLAG_MUTED, MAX_SAMPLES_PER_PACKET, MAX_UDP_PACKET_SIZE,
 };
-use micphone_core::ringbuf::LockFreeJitterBuffer;
+use soundlink_core::ringbuf::LockFreeJitterBuffer;
 
 use crate::net_if::LocalInterface;
 

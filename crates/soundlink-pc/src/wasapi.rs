@@ -11,7 +11,7 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 
-use micphone_core::denoise::{DenoiseLevel, SpeechEnhancer};
+use soundlink_core::denoise::{DenoiseLevel, SpeechEnhancer};
 
 use crate::net::{monotonic_ms, reset_all_source_rings, SAMPLE_RATE, SOURCES, STATE};
 

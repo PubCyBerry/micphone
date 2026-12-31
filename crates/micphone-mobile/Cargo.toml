@@ -1,6 +1,6 @@
 [package]
 name = "micphone-mobile"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Zero-dependency Android native audio transmitter (AAudio C FFI + AArch64 NEON Assembly + DTX radio power-saver)"
 

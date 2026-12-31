@@ -38,9 +38,10 @@ use soundlink_uicheck as seen;
 use crate::config::{
     detect_windows_ui_lang, normalize_device_name, set_windows_startup, windows_prefers_dark, AppConfig,
 };
+use crate::link::{links, Notice, Pairing};
 use crate::net::{
     disconnect_all_sources, disconnect_source_by_ip, list_connected_sources,
-    list_discovered_phones, seed_saved_peers, send_connect_invite, set_interface_broadcasts,
+    list_discovered_phones, seed_saved_peers, send_connect_invite, set_interface_broadcasts, set_pin,
     set_local_name, set_target_buffer_ms, toggle_source_mute, total_dropped_packets, ConnectedSourceInfo,
     DiscoveredPhone, STATE,
 };
@@ -1079,6 +1080,8 @@ struct UiState {
     buf_rect: Rect,
     gate_rect: Rect,
     toast_msg: String,
+    /// Invite that has not led to a connection yet.
+    pairing: Option<(Ipv4Addr, Pairing)>,
     /// Latest description of the connected devices, kept while it fades out.
     link_line: String,
     probe_status: String,
@@ -1124,6 +1127,7 @@ impl UiState {
             buf_rect: Rect::new(0, 0, 0, 0),
             gate_rect: Rect::new(0, 0, 0, 0),
             toast_msg: String::new(),
+            pairing: None,
             link_line: String::new(),
             probe_status: String::new(),
             probe_ok: false,
@@ -1193,12 +1197,13 @@ impl UiState {
             ip: p.ip,
             name: p.name.clone(),
             transport: p.transport,
-            status: match (p.app_ready, p.saved) {
-                (true, _) => tr.pc_badge_ready,
-                (_, true) => tr.pc_badge_saved,
-                _ => tr.pc_badge_recent,
-            }
-            .to_string(),
+            status: match self.pairing {
+                Some((ip, Pairing::Waiting(code))) if ip == p.ip => format!("{} {}", tr.pair_code, code_text(code)),
+                _ if p.outdated => tr.pc_badge_outdated.into(),
+                _ if p.app_ready => tr.pc_badge_ready.into(),
+                _ if p.saved => tr.pc_badge_saved.into(),
+                _ => tr.pc_badge_recent.into(),
+            },
             connected: false,
             muted: false,
             ready: p.app_ready,
@@ -1221,6 +1226,28 @@ impl UiState {
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
         self.anim.toast.show();
+    }
+
+    /// Shows the progress of an invite. The code stays on the window, or on the screen while the window is
+    /// hidden, until the user has compared it. Returns whether anything changed.
+    unsafe fn follow_pairing(&mut self, pairing: Option<(Ipv4Addr, Pairing)>, notice: Option<Notice>) -> bool {
+        let tr = self.tr();
+        let before = core::mem::replace(&mut self.pairing, pairing);
+        match (pairing, before) {
+            (Some((_, Pairing::Waiting(code))), _) if self.anim.hidden_to_tray => osd::show(self, osd::Message::Code(code)),
+            (Some((_, Pairing::Waiting(code))), _) => {
+                self.show_toast(format!("{} {} | {}", tr.pair_code, code_text(code), tr.toast_pair_wait));
+            }
+            (None, Some((_, Pairing::Waiting(_)))) => self.anim.toast.hide(),
+            _ => {}
+        }
+        match notice {
+            Some(Notice::Denied) => self.show_toast(tr.toast_pair_denied),
+            Some(Notice::NoAnswer) => self.show_toast(tr.toast_no_answer),
+            Some(Notice::PinDiffers) => self.show_toast(tr.toast_pin_differs),
+            None => {}
+        }
+        before != pairing || notice.is_some()
     }
 
     fn step_animations(&mut self) -> bool {
@@ -2342,7 +2369,7 @@ fn commit_text_field(ui: &mut UiState) {
             let pin = ui.pin_input.parse::<u32>().unwrap_or(0);
             if pin != ui.cfg.pin {
                 ui.cfg.pin = pin;
-                STATE.pin.store(pin, Ordering::Relaxed);
+                set_pin(pin);
                 ui.cfg.save();
                 ui.show_toast(tr.toast_saved_net);
             }
@@ -2374,7 +2401,7 @@ fn connect_manual_ip(ui: &mut UiState) {
     seed_saved_peers(&ui.cfg.saved_peers);
     ui.phones_cache = list_discovered_phones();
     ui.ip_input.clear();
-    send_connect_invite(ip);
+    send_connect_invite(ip, false);
     ui.show_toast(format!("{} ({ip})", tr.toast_invited));
 }
 
@@ -2395,6 +2422,11 @@ unsafe fn leave_text_field(hwnd: HWND, ui: &mut UiState) {
     if ui.drop_ime_result {
         PostMessageW(hwnd, WM_FINISH_IME, 0, 0);
     }
+}
+
+/// Six digits in the groups that both screens show.
+fn code_text(code: u32) -> String {
+    format!("{:03} {:03}", code / 1000, code % 1000)
 }
 
 /// Asks Windows for the shortcut, which fails when another program already has it.
@@ -2591,7 +2623,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::ConnectPeer(ip) => {
             let name = ui.phones_cache.iter().find(|p| p.ip == ip).map(|p| p.name.clone()).unwrap_or_default();
             ui.cfg.remember_peer(ip, &name);
-            send_connect_invite(ip);
+            send_connect_invite(ip, false);
             ui.show_toast(format!("{} ({ip})", tr.toast_invited));
         }
         HitAction::RefreshDevices => {
@@ -2969,16 +3001,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         renamed |= g.cfg.rename_peer(p.ip, &p.name);
                     }
                     if renamed { g.cfg.save(); }
+                    let (pairing, notice) = { let mut l = links(); (l.pairing(), l.take_notice()) };
+                    let paired = g.follow_pairing(pairing, notice);
                     if !g.anim.hidden_to_tray {
                         let active = g.step_animations();
                         if fresh_phones.len() != g.phones_cache.len()
-                            || fresh_phones.iter().zip(g.phones_cache.iter()).any(|(a, b)| a.ip != b.ip || a.app_ready != b.app_ready || a.name != b.name)
+                            || fresh_phones.iter().zip(g.phones_cache.iter()).any(|(a, b)| {
+                                (a.ip, a.app_ready, a.outdated, &a.name) != (b.ip, b.app_ready, b.outdated, &b.name)
+                            })
                         {
                             g.phones_cache = fresh_phones;
                             need_paint = true;
                         }
                         sync_timer_rate(hwnd, &mut g, active);
-                        if active || conn_changed { need_paint = true; }
+                        if active || conn_changed || paired { need_paint = true; }
                     }
                 }
                 if need_paint { InvalidateRect(hwnd, null(), 0); }
@@ -3075,7 +3111,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Ok(mut g) = UI.get().unwrap().lock() {
                 toggle_mute(hwnd, &mut g);
                 if g.anim.hidden_to_tray || GetForegroundWindow() != hwnd {
-                    osd::show(&mut g);
+                    let muted = STATE.master_muted.load(Ordering::Relaxed);
+                    osd::show(&mut g, osd::Message::Muted(muted));
                 } else {
                     sync_timer_rate(hwnd, &mut g, true);
                 }

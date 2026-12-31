@@ -13,7 +13,7 @@ const LONG_NAME: &str = "Studio PC with a name that never ends 작업실 컴퓨�
 
 type Scene = (&'static str, fn(&mut AppUiModel));
 
-const SCENES: [Scene; 14] = [
+const SCENES: [Scene; 16] = [
     ("connect-empty", |ui| {
         ui.saved_pcs.clear();
         ui.phone_ips.clear();
@@ -52,7 +52,19 @@ const SCENES: [Scene; 14] = [
         ui.type_into(Field::Name, LONG_NAME);
     }),
     ("toast-pin", |ui| ui.show_toast(ui.tr().mob_toast_pin_off)),
-    ("toast-address", |ui| ui.show_toast(ui.tr().mob_toast_addr_saved)),
+    ("toast-other-pc", |ui| ui.show_toast(ui.tr().mob_toast_other_pc)),
+    ("connect-pairing", |ui| ui.ask_about("Studio PC")),
+    ("connect-pairing-long", |ui| {
+        ui.ask_about(LONG_NAME);
+        ui.asking = Some(ui.saved_pcs[0].ip);
+        ui.discovered_pcs = vec![DiscoveredPc {
+            ip: ui.saved_pcs[2].ip,
+            port: DEFAULT_UDP_PORT,
+            name: String::new(),
+            outdated: true,
+            last_seen_ms: 0,
+        }];
+    }),
 ];
 
 /// The typeface of the Windows app, 5% wider: phones use other fonts, some of which are wider.
@@ -81,6 +93,7 @@ impl AppUiModel {
         for (n, name) in [(10, "Studio PC"), (11, LONG_NAME), (12, ""), (13, "Laptop")] {
             ui.upsert_saved_pc(Ipv4Addr::new(192, 168, 0, n), DEFAULT_UDP_PORT, name);
         }
+        ui.saved_pcs[0].key = Some([1; 32]);
         ui
     }
 
@@ -92,6 +105,11 @@ impl AppUiModel {
         SHARED.running.store(true, Ordering::Relaxed);
         SHARED.rtt_tenths_ms.store(1234, Ordering::Relaxed);
         SHARED.peak_permille.store(1000, Ordering::Relaxed);
+    }
+
+    fn ask_about(&mut self, name: &str) {
+        self.prompt = Some(Prompt::for_test(Ipv4Addr::new(192, 168, 100, 100), name, 42_917));
+        self.anim.pairing = Spring::nav(1.0);
     }
 
     fn show_help(&mut self, cards: &[HelpCard]) {

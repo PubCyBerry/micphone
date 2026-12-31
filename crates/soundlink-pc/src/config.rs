@@ -86,6 +86,25 @@ fn config_path() -> PathBuf {
     settings_file("Soundlink")
 }
 
+/// Secret key that identifies this PC. Made by `random` on first use and kept apart from the settings,
+/// which people share.
+pub fn device_key(random: fn() -> [u8; 32]) -> [u8; 32] {
+    if cfg!(test) {
+        return random();
+    }
+    let path = config_path().with_file_name("device.key");
+    if let Some(key) = std::fs::read(&path).ok().and_then(|bytes| bytes.try_into().ok()) {
+        return key;
+    }
+    let key = random();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Without the file the key lasts until the app ends, and phones ask about this PC again.
+    let _ = std::fs::write(&path, key);
+    key
+}
+
 /// Product name used by v0.6.0 and earlier for the settings folder, install folder and startup entry.
 pub const LEGACY_PRODUCT: &str = "MicPhone";
 

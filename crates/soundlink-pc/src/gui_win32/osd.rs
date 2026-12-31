@@ -1,4 +1,4 @@
-//! Shows for a moment that the shortcut muted or unmuted, on top of whatever window is in use.
+//! Short messages on top of whatever window is in use: the shortcut has muted, or a phone waits to be paired.
 
 use super::*;
 
@@ -60,11 +60,20 @@ struct Osd {
 
 static mut OSD: Osd = Osd { hwnd: null_mut(), buffer: BackBuffer::EMPTY, motion: ToastMotion::hidden(), last_tick: None };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    Muted(bool),
+    Code(u32),
+}
+
 /// Draws the message into `buffer` and returns its size.
-unsafe fn draw(buffer: &mut BackBuffer, ui: &mut UiState) -> Option<(i32, i32)> {
-    let muted = STATE.master_muted.load(Ordering::Relaxed);
+unsafe fn draw(buffer: &mut BackBuffer, ui: &mut UiState, message: Message) -> Option<(i32, i32)> {
     let (tr, th, dpi) = (ui.tr(), ui.active_colors(), ui.dpi);
-    let label = if muted { tr.pc_osd_muted } else { tr.pc_osd_unmuted };
+    let (tone, icon, label) = match message {
+        Message::Muted(true) => (Tone::Warn, Icon::MicMuted, tr.pc_osd_muted.to_string()),
+        Message::Muted(false) => (Tone::Neutral, Icon::Mic, tr.pc_osd_unmuted.to_string()),
+        Message::Code(code) => (Tone::Neutral, Icon::Phone, format!("Soundlink {} {}", tr.pair_code, code_text(code))),
+    };
     if buffer.mem_dc.is_null() && !buffer.ensure(null_mut(), 1, 1) {
         return None;
     }
@@ -81,14 +90,14 @@ unsafe fn draw(buffer: &mut BackBuffer, ui: &mut UiState) -> Option<(i32, i32)> 
     let px = core::slice::from_raw_parts_mut(buffer.bits_ptr, (w * h) as usize);
     let mut cv = DibCanvas { px, w, h };
     cv.clear(th.surface);
-    let look = if muted { Tone::Warn } else { Tone::Neutral }.look(&th, 0.0, 0.0);
+    let look = tone.look(&th, 0.0, 0.0);
     let mut p = Painter { hdc: buffer.mem_dc, cv: &mut cv, ui, tr, th, dpi, dx: 0, dy: 0 };
     let all = Rect::new(0, 0, w, h);
     p.fill(all, look.fill, look.border, HEIGHT / 2);
     let icon_rc = Rect::new(s(PAD), 0, s(PAD + icon_size::ENTRY), h);
-    p.icon(icon_rc, icon_size::ENTRY, if muted { Icon::MicMuted } else { Icon::Mic }, look.ink);
+    p.icon(icon_rc, icon_size::ENTRY, icon, look.ink);
     let text_rc = Rect::new(icon_rc.x1 + s(space::CONTROL_GAP), 0, w - s(PAD), h);
-    p.text(text_rc, label, Font::Bold, look.ink, DT_LEFT);
+    p.text(text_rc, &label, Font::Bold, look.ink, DT_LEFT);
     GdiFlush();
     round_off(cv.px, w, h);
     Some((w, h))
@@ -122,8 +131,8 @@ unsafe fn place(osd: &mut Osd, w: i32, h: i32, dpi: i32) {
     UpdateLayeredWindow(osd.hwnd, null_mut(), &at, &SIZE { cx: w, cy: h }, osd.buffer.mem_dc, &POINT { x: 0, y: 0 }, 0, &blend, ULW_ALPHA);
 }
 
-/// Shows the current mute state. Only the thread of the main window calls this.
-pub unsafe fn show(ui: &mut UiState) {
+/// Shows `message` for a while. Only the thread of the main window calls this.
+pub unsafe fn show(ui: &mut UiState, message: Message) {
     let osd = &mut *core::ptr::addr_of_mut!(OSD);
     if osd.hwnd.is_null() {
         let class = wide("SoundlinkOsd");
@@ -146,7 +155,7 @@ pub unsafe fn show(ui: &mut UiState) {
             return;
         }
     }
-    let Some((w, h)) = draw(&mut osd.buffer, ui) else { return };
+    let Some((w, h)) = draw(&mut osd.buffer, ui, message) else { return };
     osd.last_tick = Some(Instant::now());
     osd.motion.show();
     place(osd, w, h, ui.dpi);
@@ -174,10 +183,10 @@ unsafe extern "system" fn osd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 /// Draws the message for the layout tests.
 #[cfg(test)]
-pub unsafe fn draw_for_test(ui: &mut UiState, see: impl FnOnce(&[u32], i32, i32)) -> seen::Recording {
+pub unsafe fn draw_for_test(ui: &mut UiState, message: Message, see: impl FnOnce(&[u32], i32, i32)) -> seen::Recording {
     let mut buffer = BackBuffer::EMPTY;
     let mut size = None;
-    let recording = seen::record(|| size = draw(&mut buffer, ui));
+    let recording = seen::record(|| size = draw(&mut buffer, ui, message));
     let (w, h) = size.expect("message drawn");
     see(core::slice::from_raw_parts(buffer.bits_ptr, (w * h) as usize), w, h);
     buffer.destroy();

@@ -15,7 +15,7 @@ const LONG_NAME: &str = "Living room phone with a name that never ends 거실 �
 /// Puts the window into one situation.
 type Scene = (&'static str, fn(&mut UiState));
 
-const SCENES: [Scene; 16] = [
+const SCENES: [Scene; 17] = [
     ("player-empty", |ui| {
         ui.devices.clear();
         ui.phones_cache.clear();
@@ -73,6 +73,11 @@ const SCENES: [Scene; 16] = [
         ui.tab = Tab::Network;
         ui.show_help(&[HelpCard::Network]);
     }),
+    ("player-pairing", |ui| {
+        ui.phones_cache[2].outdated = true;
+        let waiting = Pairing::Waiting(42_917);
+        unsafe { ui.follow_pairing(Some((ui.phones_cache[0].ip, waiting)), None) };
+    }),
     ("toast-long", |ui| {
         ui.tab = Tab::Settings;
         ui.show_toast(ui.tr().toast_no_sound_settings);
@@ -121,7 +126,7 @@ impl UiState {
         ui.phones_cache = [peer(30, "Galaxy Tab"), peer(31, ""), peer(32, LONG_NAME)]
             .into_iter()
             .enumerate()
-            .map(|(i, p)| DiscoveredPhone { name: p.name, ip: p.ip, transport: "LAN", app_ready: i == 0, saved: i == 1, last_seen_ms: 0 })
+            .map(|(i, p)| DiscoveredPhone { name: p.name, ip: p.ip, transport: "LAN", app_ready: i == 0, saved: i == 1, outdated: false, last_seen_ms: 0 })
             .collect();
         // Devices on the list are known already, so drawing does not save them again.
         ui.last_recorded_clients = SOURCES.iter().map(|s| s.ip.load(Ordering::Relaxed)).collect();
@@ -170,10 +175,16 @@ fn every_screen_is_tidy() {
                     Some(shared) => *shared.lock().unwrap_or_else(|e| e.into_inner()) = ui,
                     None => drop(UI.set(Mutex::new(ui))),
                 }
-                if scene == "player-live" || scene == "player-muted" {
+                let message = match scene {
+                    "player-live" => Some(osd::Message::Muted(false)),
+                    "player-muted" => Some(osd::Message::Muted(true)),
+                    "player-pairing" => Some(osd::Message::Code(42_917)),
+                    _ => None,
+                };
+                if let Some(message) = message {
                     let shared = &mut *UI.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
                     let mut size = (0, 0);
-                    let seen = unsafe { osd::draw_for_test(shared, |px, w, h| {
+                    let seen = unsafe { osd::draw_for_test(shared, message, |px, w, h| {
                         size = (w, h);
                         save(&format!("pc-message-{scene}-{code}-{dpi}"), px, w, h);
                     }) };

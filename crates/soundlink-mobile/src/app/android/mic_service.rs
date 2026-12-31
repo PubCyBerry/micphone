@@ -9,7 +9,9 @@ use super::*;
 const PACKAGE: &str = "com.soundlink.app";
 const SERVICE_CLASS: &str = "com.soundlink.app.MicService";
 const CHANNEL: &str = "microphone";
+const PAIR_CHANNEL: &str = "pairing";
 const NOTIFICATION_ID: i32 = 1;
+const PAIR_NOTIFICATION_ID: i32 = 2;
 
 /// What the notification shows.
 #[derive(Clone, PartialEq)]
@@ -121,11 +123,7 @@ pub unsafe fn show(status: Status) {
         return;
     }
     if s.instance != 0 {
-        with_activity(|env, context| {
-            let manager = system_service(env, context, "notification");
-            let args = [jvalue { i: NOTIFICATION_ID }, jvalue { l: notification(env, context, &status) }];
-            jni_run(env, manager, b"notify\0", b"(ILandroid/app/Notification;)V\0", &args);
-        });
+        with_activity(|env, context| post(env, context, NOTIFICATION_ID, notification(env, context, &status)));
     } else if !s.starting {
         let started = with_activity(|env, activity| {
             let sig = b"(Landroid/content/Intent;)Landroid/content/ComponentName;\0";
@@ -135,6 +133,29 @@ pub unsafe fn show(status: Status) {
         s.starting = started == Some(true);
     }
     s.status = Some(status);
+}
+
+unsafe fn post(env: *mut JNIEnv, context: jobject, id: i32, notification: jobject) {
+    let manager = system_service(env, context, "notification");
+    let args = [jvalue { i: id }, jvalue { l: notification }];
+    jni_run(env, manager, b"notify\0", b"(ILandroid/app/Notification;)V\0", &args);
+}
+
+/// Shows or removes the notification that asks whether a new PC may connect.
+pub unsafe fn ask(prompt: Option<&Prompt>, lang: Lang) {
+    static SHOWN: Mutex<Option<Prompt>> = Mutex::new(None);
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if shown.as_ref() == prompt {
+        return;
+    }
+    *shown = prompt.cloned();
+    with_activity(|env, context| match prompt {
+        Some(prompt) => post(env, context, PAIR_NOTIFICATION_ID, pair_notification(env, context, prompt, strings(lang))),
+        None => {
+            let manager = system_service(env, context, "notification");
+            jni_run(env, manager, b"cancel\0", b"(I)V\0", &[jvalue { i: PAIR_NOTIFICATION_ID }]);
+        }
+    });
 }
 
 /// Removes the notification and the service. A service that is still starting removes itself.
@@ -186,10 +207,10 @@ unsafe fn pending_intent(env: *mut JNIEnv, context: jobject, factory: &[u8], int
     jni_call_static_obj(env, cls, method, args.as_ptr())
 }
 
-/// A silent channel that still shows on the lock screen.
-unsafe fn create_channel(env: *mut JNIEnv, context: jobject, tr: &Strings) {
+/// A silent channel. It shows on the lock screen, and on top of other apps when it `pops_up`.
+unsafe fn create_channel(env: *mut JNIEnv, context: jobject, id: &str, name: &str, pops_up: bool) {
     const IMPORTANCE_DEFAULT: i32 = 3;
-    let args = [jstr(env, CHANNEL), jstr(env, tr.notify_channel), jvalue { i: IMPORTANCE_DEFAULT }];
+    let args = [jstr(env, id), jstr(env, name), jvalue { i: IMPORTANCE_DEFAULT + pops_up as i32 }];
     let sig = b"(Ljava/lang/String;Ljava/lang/CharSequence;I)V\0";
     let channel = new_object(env, b"android/app/NotificationChannel\0", sig, &args);
     let none = [jvalue { l: null_mut() }, jvalue { l: null_mut() }];
@@ -198,6 +219,96 @@ unsafe fn create_channel(env: *mut JNIEnv, context: jobject, tr: &Strings) {
     let manager = system_service(env, context, "notification");
     let sig = b"(Landroid/app/NotificationChannel;)V\0";
     jni_run(env, manager, b"createNotificationChannel\0", sig, &[jvalue { l: channel }]);
+}
+
+/// `Notification.Builder` with what all notifications of the app have in common.
+struct Builder {
+    env: *mut JNIEnv,
+    context: jobject,
+    builder: jobject,
+    icon: i32,
+}
+
+impl Builder {
+    /// A tap on the notification returns to the app.
+    unsafe fn new(env: *mut JNIEnv, context: jobject, channel: &str, color: Rgb) -> Self {
+        let resources = jni_get_obj(env, context, b"getResources\0", b"()Landroid/content/res/Resources;\0", &[]);
+        let icon_name = [jstr(env, "ic_stat"), jstr(env, "drawable"), jstr(env, PACKAGE)];
+        let icon_sig = b"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I\0";
+        let icon = jni_get_int(env, resources, b"getIdentifier\0", icon_sig, &icon_name);
+        let sig = b"(Landroid/content/Context;Ljava/lang/String;)V\0";
+        let args = [jvalue { l: context }, jstr(env, channel)];
+        let builder = new_object(env, b"android/app/Notification$Builder\0", sig, &args);
+        let new = Self { env, context, builder, icon };
+        new.number(b"setSmallIcon\0", icon);
+        new.number(b"setColor\0", color.bgra() as i32);
+
+        // The same intent as the launcher, so that a tap returns to the open app.
+        let open = intent(env, "android.app.NativeActivity", None);
+        let sig = b"(Ljava/lang/String;)Landroid/content/Intent;\0";
+        jni_get_obj(env, open, b"setAction\0", sig, &[jstr(env, "android.intent.action.MAIN")]);
+        jni_get_obj(env, open, b"addCategory\0", sig, &[jstr(env, "android.intent.category.LAUNCHER")]);
+        const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+        let flags = [jvalue { i: FLAG_ACTIVITY_NEW_TASK }];
+        jni_get_obj(env, open, b"setFlags\0", b"(I)Landroid/content/Intent;\0", &flags);
+        let open = pending_intent(env, context, b"getActivity\0", open);
+        let sig = b"(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;\0";
+        new.set(b"setContentIntent\0", sig, &[jvalue { l: open }]);
+        new
+    }
+
+    unsafe fn set(&self, name: &[u8], sig: &[u8], args: &[jvalue]) {
+        jni_get_obj(self.env, self.builder, name, sig, args);
+    }
+
+    unsafe fn flag(&self, name: &[u8], on: bool) {
+        self.set(name, b"(Z)Landroid/app/Notification$Builder;\0", &[jvalue { z: on as u8 }]);
+    }
+
+    unsafe fn number(&self, name: &[u8], n: i32) {
+        self.set(name, b"(I)Landroid/app/Notification$Builder;\0", &[jvalue { i: n }]);
+    }
+
+    unsafe fn long(&self, name: &[u8], n: i64) {
+        self.set(name, b"(J)Landroid/app/Notification$Builder;\0", &[jvalue { j: n }]);
+    }
+
+    unsafe fn text(&self, name: &[u8], s: &str) {
+        self.set(name, b"(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;\0", &[jstr(self.env, s)]);
+    }
+
+    /// Button that sends `command`. On a locked phone a `guarded` one unlocks it first.
+    unsafe fn action(&self, label: &str, command: AppCmd, guarded: bool) {
+        let env = self.env;
+        let target = pending_intent(env, self.context, b"getService\0", intent(env, SERVICE_CLASS, Some(command)));
+        let args = [jvalue { i: self.icon }, jstr(env, label), jvalue { l: target }];
+        let sig = b"(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)V\0";
+        let builder = new_object(env, b"android/app/Notification$Action$Builder\0", sig, &args);
+        let sig = b"(Z)Landroid/app/Notification$Action$Builder;\0";
+        jni_get_obj(env, builder, b"setAuthenticationRequired\0", sig, &[jvalue { z: guarded as u8 }]);
+        let action = jni_get_obj(env, builder, b"build\0", b"()Landroid/app/Notification$Action;\0", &[]);
+        let sig = b"(Landroid/app/Notification$Action;)Landroid/app/Notification$Builder;\0";
+        self.set(b"addAction\0", sig, &[jvalue { l: action }]);
+    }
+
+    unsafe fn build(self) -> jobject {
+        jni_get_obj(self.env, self.builder, b"build\0", b"()Landroid/app/Notification;\0", &[])
+    }
+}
+
+unsafe fn pair_notification(env: *mut JNIEnv, context: jobject, prompt: &Prompt, tr: &Strings) -> jobject {
+    /// The app withdraws the question after a minute. This covers an app that is gone by then.
+    const TIMEOUT_MS: i64 = 65_000;
+    create_channel(env, context, PAIR_CHANNEL, tr.notify_pair_channel, true);
+    let builder = Builder::new(env, context, PAIR_CHANNEL, ThemeMode::Light.colors(false).accent);
+    let ip = prompt.ip.to_string();
+    let name = if prompt.name.is_empty() { &ip } else { &prompt.name };
+    builder.text(b"setContentTitle\0", &format!("{} | {name}", tr.pair_title));
+    builder.text(b"setContentText\0", &format!("{} {}", tr.pair_code, code_text(prompt.code)));
+    builder.long(b"setTimeoutAfter\0", TIMEOUT_MS);
+    builder.action(tr.pair_allow, AppCmd::AllowPc, true);
+    builder.action(tr.pair_deny, AppCmd::DenyPc, false);
+    builder.build()
 }
 
 unsafe fn notification(env: *mut JNIEnv, context: jobject, status: &Status) -> jobject {
@@ -213,39 +324,22 @@ unsafe fn notification(env: *mut JNIEnv, context: jobject, status: &Status) -> j
         LinkState::Live | LinkState::Quiet => (tr.mob_live, colors.live),
         LinkState::Muted => (tr.mob_muted, colors.warn),
     };
-    create_channel(env, context, tr);
+    create_channel(env, context, CHANNEL, tr.notify_channel, false);
 
-    let resources = jni_get_obj(env, context, b"getResources\0", b"()Landroid/content/res/Resources;\0", &[]);
-    let icon_name = [jstr(env, "ic_stat"), jstr(env, "drawable"), jstr(env, PACKAGE)];
-    let icon_sig = b"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I\0";
-    let icon = jni_get_int(env, resources, b"getIdentifier\0", icon_sig, &icon_name);
-
-    let sig = b"(Landroid/content/Context;Ljava/lang/String;)V\0";
-    let args = [jvalue { l: context }, jstr(env, CHANNEL)];
-    let builder = new_object(env, b"android/app/Notification$Builder\0", sig, &args);
-    let set = |name: &[u8], sig: &[u8], args: &[jvalue]| {
-        jni_get_obj(env, builder, name, sig, args);
-    };
-    let flag = |name: &[u8], on: bool| set(name, b"(Z)Landroid/app/Notification$Builder;\0", &[jvalue { z: on as u8 }]);
-    let number = |name: &[u8], n: i32| set(name, b"(I)Landroid/app/Notification$Builder;\0", &[jvalue { i: n }]);
-    let text = |name: &[u8], s: &str| {
-        set(name, b"(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;\0", &[jstr(env, s)]);
-    };
-    text(b"setContentText\0", &status.detail);
-    number(b"setSmallIcon\0", icon);
-    number(b"setColor\0", color.bgra() as i32);
-    number(b"setVisibility\0", VISIBILITY_PUBLIC);
-    number(b"setForegroundServiceBehavior\0", FOREGROUND_SERVICE_IMMEDIATE);
-    flag(b"setOngoing\0", true);
-    flag(b"setOnlyAlertOnce\0", true);
+    let builder = Builder::new(env, context, CHANNEL, color);
+    builder.text(b"setContentText\0", &status.detail);
+    builder.number(b"setVisibility\0", VISIBILITY_PUBLIC);
+    builder.number(b"setForegroundServiceBehavior\0", FOREGROUND_SERVICE_IMMEDIATE);
+    builder.flag(b"setOngoing\0", true);
+    builder.flag(b"setOnlyAlertOnce\0", true);
     // Android draws the running time itself, so the app does not have to wake up for it.
     let connected = status.since_ms > 0;
     // One UI puts the running time right after the title without a gap, so the title brings its own.
-    text(b"setContentTitle\0", &if connected { format!("{title}\u{2002}") } else { title.to_string() });
-    flag(b"setShowWhen\0", connected);
-    flag(b"setUsesChronometer\0", connected);
+    builder.text(b"setContentTitle\0", &if connected { format!("{title}\u{2002}") } else { title.to_string() });
+    builder.flag(b"setShowWhen\0", connected);
+    builder.flag(b"setUsesChronometer\0", connected);
     if connected {
-        set(b"setWhen\0", b"(J)Landroid/app/Notification$Builder;\0", &[jvalue { j: status.since_ms }]);
+        builder.long(b"setWhen\0", status.since_ms);
     }
 
     if running {
@@ -254,10 +348,10 @@ unsafe fn notification(env: *mut JNIEnv, context: jobject, status: &Status) -> j
         let promote = [jstr(env, "android.requestPromotedOngoing"), jvalue { z: 1 }];
         jni_run(env, extras, b"putBoolean\0", b"(Ljava/lang/String;Z)V\0", &promote);
         let sig = b"(Landroid/os/Bundle;)Landroid/app/Notification$Builder;\0";
-        set(b"addExtras\0", sig, &[jvalue { l: extras }]);
+        builder.set(b"addExtras\0", sig, &[jvalue { l: extras }]);
         if muted {
             let sig = b"(Ljava/lang/String;)Landroid/app/Notification$Builder;\0";
-            set(b"setShortCriticalText\0", sig, &[jstr(env, tr.mob_muted)]);
+            builder.set(b"setShortCriticalText\0", sig, &[jstr(env, tr.mob_muted)]);
         }
     }
 
@@ -267,26 +361,9 @@ unsafe fn notification(env: *mut JNIEnv, context: jobject, status: &Status) -> j
         (false, _) => [(tr.mob_start_mic, AppCmd::ToggleStream), (tr.notify_close, AppCmd::Close)],
     };
     for (label, command) in actions {
-        let target = pending_intent(env, context, b"getService\0", intent(env, SERVICE_CLASS, Some(command)));
-        let args = [jvalue { i: icon }, jstr(env, label), jvalue { l: target }];
-        let sig = b"(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)V\0";
-        let action = new_object(env, b"android/app/Notification$Action\0", sig, &args);
-        let sig = b"(Landroid/app/Notification$Action;)Landroid/app/Notification$Builder;\0";
-        set(b"addAction\0", sig, &[jvalue { l: action }]);
+        builder.action(label, command, false);
     }
-
-    // The same intent as the launcher, so that a tap returns to the open app.
-    let open = intent(env, "android.app.NativeActivity", None);
-    let sig = b"(Ljava/lang/String;)Landroid/content/Intent;\0";
-    jni_get_obj(env, open, b"setAction\0", sig, &[jstr(env, "android.intent.action.MAIN")]);
-    jni_get_obj(env, open, b"addCategory\0", sig, &[jstr(env, "android.intent.category.LAUNCHER")]);
-    const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
-    jni_get_obj(env, open, b"setFlags\0", b"(I)Landroid/content/Intent;\0", &[jvalue { i: FLAG_ACTIVITY_NEW_TASK }]);
-    let open = pending_intent(env, context, b"getActivity\0", open);
-    let sig = b"(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;\0";
-    set(b"setContentIntent\0", sig, &[jvalue { l: open }]);
-
-    jni_get_obj(env, builder, b"build\0", b"()Landroid/app/Notification;\0", &[])
+    builder.build()
 }
 
 // Methods of `MicService`. Android calls them on the main thread.
@@ -301,6 +378,11 @@ unsafe extern "C" fn on_start_command(env: *mut JNIEnv, this: jobject, intent: j
     let action = jni_get_obj(env, intent, b"getAction\0", b"()Ljava/lang/String;\0", &[]);
     if let Some(command) = jni_read_string(env, action).parse().ok().and_then(AppCmd::from_notification) {
         post_cmd(command);
+        // A button can outlive the service, which Android then creates again just for the command.
+        let s = service();
+        if s.instance == 0 && !s.starting {
+            jni_run(env, this, b"stopSelf\0", b"()V\0", &[]);
+        }
         return START_NOT_STICKY;
     }
     if !jni_push_frame(env) {

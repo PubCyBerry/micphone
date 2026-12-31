@@ -5,10 +5,13 @@
 //! - Vertical clip region (`clip_y0..clip_y1`) for smooth scrolled cards under fixed header & navigation chrome
 
 use soundlink_core::asm_dsp::fill_rgba_u32_asm;
-use soundlink_core::design::{Rgb, ThemeColors};
+use soundlink_core::components::Canvas;
+use soundlink_core::design::Rgb;
 use soundlink_core::icons::{brand_badge_sdf, brand_mark_sdf, icon_sdf, Icon, BRAND_BG, BRAND_BOX, BRAND_FG};
 
 use crate::ttf::TtfFont;
+
+pub use soundlink_core::components::Rect as UiRect;
 
 #[inline]
 fn blend_rgba_u8(dst: u32, src: u32, a: u32) -> u32 {
@@ -56,42 +59,6 @@ fn fill_span_rgba_alpha(dst: &mut [u32], src: u32, a_u8: u32) {
         let g = (sg_a + ((d >> 8) & 0xFF) * inv + 128) >> 8;
         let b = (sb_a + ((d >> 16) & 0xFF) * inv + 128) >> 8;
         *p = 0xFF00_0000 | (b << 16) | (g << 8) | r;
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct UiRect {
-    pub x0: i32,
-    pub y0: i32,
-    pub x1: i32,
-    pub y1: i32,
-}
-
-impl UiRect {
-    #[inline]
-    pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
-        Self { x0, y0, x1, y1 }
-    }
-    #[inline]
-    pub const fn w(&self) -> i32 {
-        self.x1 - self.x0
-    }
-    #[inline]
-    pub const fn h(&self) -> i32 {
-        self.y1 - self.y0
-    }
-    #[inline]
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
-    }
-    #[inline]
-    pub const fn offset(self, dx: i32, dy: i32) -> Self {
-        Self {
-            x0: self.x0 + dx,
-            y0: self.y0 + dy,
-            x1: self.x1 + dx,
-            y1: self.y1 + dy,
-        }
     }
 }
 
@@ -318,56 +285,19 @@ impl<'a> FrameCanvas<'a> {
         }
     }
 
-    pub fn draw_divider(&mut self, x0: i32, x1: i32, y: i32, color: Rgb) {
-        self.fill_rect(UiRect::new(x0, y, x1, y + 2), color);
-    }
-
-    pub fn toggle_switch(&mut self, rc: UiRect, pos: f32, th: &ThemeColors, opacity: f32) {
-        let p = pos.clamp(0.0, 1.0);
-        let h = rc.h() as f32;
-        let bg = th.subtle.lerp(th.accent, p);
-        let bd = th.border.lerp(th.accent, p);
-        self.fill_round_card_alpha(rc, bg, bd, h * 0.5, opacity);
-        let cy = (rc.y0 + rc.y1) as f32 * 0.5;
-        let cx_off = rc.x0 as f32 + h * 0.5;
-        let cx_on = rc.x1 as f32 - h * 0.5;
-        let cx = cx_off + (cx_on - cx_off) * p;
-        self.fill_circle_alpha(cx, cy, h * 0.36, th.knob, opacity);
-    }
-
-    /// `travel` is the horizontal range of the knob center. The track extends past it by the knob radius,
-    /// so the knob never leaves the content column.
-    pub fn slider(&mut self, travel: UiRect, frac: f32, accent: Rgb, halo_t: f32, knob_r: f32, th: &ThemeColors, opacity: f32) {
-        let cy = (travel.y0 + travel.y1) / 2;
-        let half = (knob_r * 0.36).round() as i32;
-        let ext = knob_r.round() as i32;
-        let track = UiRect::new(travel.x0 - ext, cy - half, travel.x1 + ext, cy + half);
-        self.fill_round_card_alpha(track, th.well, th.border, half as f32, opacity);
-        let x = travel.x0 + (travel.w() as f32 * frac.clamp(0.0, 1.0)).round() as i32;
-        self.fill_round_card_alpha(UiRect::new(track.x0, track.y0, x, track.y1), accent, accent, half as f32, opacity);
-        let (cx, cy) = (x as f32, cy as f32);
-        if halo_t > 0.02 {
-            self.fill_circle_alpha(cx, cy, knob_r * (1.0 + halo_t * 0.75), accent, 0.22 * halo_t * opacity);
-        }
-        self.fill_circle_alpha(cx, cy, knob_r, th.knob, opacity);
-        self.circle_ring(cx, cy, knob_r - knob_r * 0.07, knob_r * 0.14, th.border_hover, opacity);
-        self.fill_circle_alpha(cx, cy, knob_r * 0.48, accent, opacity);
-    }
-
-    pub fn draw_icon(&mut self, rc: UiRect, icon: Icon, color: Rgb, opacity: f32) {
-        if opacity <= 0.01 || rc.w() <= 0 {
-            return;
-        }
-        let unit = 24.0 / rc.w() as f32;
+    /// Icon whose `size` px box is centered on `(cx, cy)`.
+    pub fn draw_icon(&mut self, cx: f32, cy: f32, size: f32, icon: Icon, color: Rgb) {
+        let unit = 24.0 / size.max(1.0);
+        let (left, top) = (cx - size * 0.5, cy - size * 0.5);
         let c = color.rgba();
-        for y in rc.y0.max(self.clip_y0)..rc.y1.min(self.clip_y1) {
-            let uy = ((y - rc.y0) as f32 + 0.5) * unit;
+        for y in (top.floor() as i32).max(self.clip_y0)..((top + size).ceil() as i32).min(self.clip_y1) {
+            let uy = (y as f32 + 0.5 - top) * unit;
             let row = (y as usize) * (self.stride as usize);
-            for x in rc.x0.max(0)..rc.x1.min(self.width) {
-                let d = icon_sdf(icon, ((x - rc.x0) as f32 + 0.5) * unit, uy) / unit;
+            for x in (left.floor() as i32).max(0)..((left + size).ceil() as i32).min(self.width) {
+                let d = icon_sdf(icon, (x as f32 + 0.5 - left) * unit, uy) / unit;
                 if d < 0.5 {
                     let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, (0.5 - d).min(1.0) * opacity);
+                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, (0.5 - d).min(1.0));
                 }
             }
         }
@@ -401,11 +331,7 @@ impl<'a> FrameCanvas<'a> {
         px_size: u16,
         bold: bool,
         color: Rgb,
-        opacity: f32,
     ) {
-        if opacity <= 0.01 {
-            return;
-        }
         let Some(f) = font.as_mut() else {
             return;
         };
@@ -415,7 +341,6 @@ impl<'a> FrameCanvas<'a> {
         }
         let clip_x = max_x.min(self.width);
         let c = color.rgba();
-        let op_u8 = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let mut pen_x = x;
         for ch in text.chars() {
             let g = f.get_glyph(ch, px_size, bold);
@@ -439,9 +364,8 @@ impl<'a> FrameCanvas<'a> {
                         }
                         let a_u8 = g.alpha[src_row + (col as usize)] as u32;
                         if a_u8 > 3 {
-                            let eff_a = (a_u8 * op_u8 + 127) / 255;
                             let idx = dst_row + (px as usize);
-                            self.pixels[idx] = blend_rgba_u8(self.pixels[idx], c, eff_a);
+                            self.pixels[idx] = blend_rgba_u8(self.pixels[idx], c, a_u8);
                         }
                     }
                 }
@@ -451,7 +375,6 @@ impl<'a> FrameCanvas<'a> {
     }
 
     /// Left-aligned single-line text optically centered vertically inside `rc`.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_vcenter_left(
         &mut self,
         font: &mut Option<TtfFont>,
@@ -460,9 +383,8 @@ impl<'a> FrameCanvas<'a> {
         px_size: u16,
         bold: bool,
         color: Rgb,
-        opacity: f32,
     ) {
-        if opacity <= 0.01 || rc.y1 <= self.clip_y0 || rc.y0 >= self.clip_y1 {
+        if rc.y1 <= self.clip_y0 || rc.y0 >= self.clip_y1 {
             return;
         }
         let Some(f) = font.as_mut() else {
@@ -470,6 +392,20 @@ impl<'a> FrameCanvas<'a> {
         };
         let baseline = rc.y0 + (rc.h() + f.cap_height(px_size)) / 2;
         let top_y = baseline - f.line_ascent(px_size);
-        self.draw_text(font, rc.x0, top_y, rc.x1, text, px_size, bold, color, opacity);
+        self.draw_text(font, rc.x0, top_y, rc.x1, text, px_size, bold, color);
+    }
+}
+
+impl Canvas for FrameCanvas<'_> {
+    fn round_rect(&mut self, rc: UiRect, fill: Rgb, border: Rgb, radius: f32, opacity: f32) {
+        self.fill_round_card_alpha(rc, fill, border, radius, opacity);
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, opacity: f32) {
+        self.fill_circle_alpha(cx, cy, r, color, opacity);
+    }
+
+    fn ring(&mut self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgb, opacity: f32) {
+        self.circle_ring(cx, cy, r, stroke, color, opacity);
     }
 }

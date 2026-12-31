@@ -1,11 +1,10 @@
-//! 100% Pure Rust + AArch64 NEON `ANativeActivity` implementation for Android 13+ (`arm64-v8a`).
+//! 100% Pure Rust + AArch64 NEON Modern AudioRelay-Style `ANativeActivity` for Android 13+ (`arm64-v8a`).
 //!
-//! - Zero `.java`, zero `.kt`, zero `classes.dex` (`android:hasCode="false"`)
-//! - Kernel `epoll`-backed `ALooper_pollOnce(-1)` event loop: 0.00% CPU when screen is off or idle
-//! - Direct `ANativeWindow` RGBA8888 software surface blitter
-//! - Linux POSIX `getifaddrs()` network interface inspection for Tailscale (`100.64.0.0/10`) & LAN IPs
-//! - Raw C JNI vtable calls ONLY to built-in Android 13+ OS services (`RECORD_AUDIO` permission,
-//!   `PowerManager.PARTIAL_WAKE_LOCK`, and `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`)
+//! - Zero Java, zero Kotlin, zero C/C++, zero `classes.dex` (`android:hasCode="false"`)
+//! - Real anti-aliased Android Roboto typography via our zero-dep TrueType rasterizer (`ttf.rs`)
+//! - Smooth SDF anti-aliased cards, pill toggle switches, touch-draggable sliders, and 3-tab bottom bar
+//! - Pure IP-based universal networking (Wi-Fi LAN, USB Tethering, VPN/Tailscale, or any IPv4)
+//! - Kernel `epoll`-backed `ALooper_pollOnce(-1)` when screen is OFF -> 0.00% UI CPU
 
 #![cfg(target_os = "android")]
 #![allow(non_camel_case_types, non_snake_case)]
@@ -19,10 +18,11 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
 use crate::font_renderer::{rgba, FrameCanvas, UiRect};
+use crate::ttf::TtfFont;
 use crate::{
-    poll_discovery_internal, read_telemetry_internal, set_gain_and_gate_internal,
-    set_muted_internal, start_discovery_internal, start_engine, stop_discovery_internal,
-    stop_engine, PowerMode, SHARED,
+    poll_discovery_internal, read_telemetry_internal, set_dtx_enabled_internal,
+    set_gain_and_gate_internal, set_muted_internal, start_discovery_internal, start_engine,
+    stop_discovery_internal, stop_engine, PowerMode, SHARED,
 };
 
 // ============================================================================
@@ -113,6 +113,8 @@ const ALOOPER_PREPARE_ALLOW_NON_CALLBACKS: i32 = 1;
 const AINPUT_EVENT_TYPE_MOTION: i32 = 2;
 const AMOTION_EVENT_ACTION_MASK: i32 = 0xFF;
 const AMOTION_EVENT_ACTION_DOWN: i32 = 0;
+const AMOTION_EVENT_ACTION_UP: i32 = 1;
+const AMOTION_EVENT_ACTION_MOVE: i32 = 2;
 
 const IDENT_PIPE: i32 = 1;
 const IDENT_INPUT: i32 = 2;
@@ -201,7 +203,7 @@ extern "C" {
 }
 
 // ============================================================================
-// Minimal Raw C JNI Helpers (calls Android 13+ OS services with 0 Java files!)
+// Minimal Raw C JNI OS Service Bridge (Zero Java Files!)
 // ============================================================================
 
 struct OsBridge {
@@ -212,30 +214,11 @@ struct OsBridge {
 
 static OS_BRIDGE: OnceLock<OsBridge> = OnceLock::new();
 
-unsafe fn jni_del_global(env: *mut JNIEnv, obj: jobject) {
-    if !obj.is_null() {
-        let fns = *env;
-        let f: unsafe extern "C" fn(*mut JNIEnv, jobject) = core::mem::transmute(*fns.add(22));
-        f(env, obj);
-    }
-}
-
-fn current_activity_global() -> Option<(usize, jobject)> {
-    let br = OS_BRIDGE.get()?;
-    let act = *br.activity_global.lock().unwrap_or_else(|e| e.into_inner()) as jobject;
-    if act.is_null() {
-        None
-    } else {
-        Some((br.vm, act))
-    }
-}
-
 unsafe fn attach_jni(vm_ptr: *mut JavaVM) -> Option<*mut JNIEnv> {
     if vm_ptr.is_null() {
         return None;
     }
     let fns = *vm_ptr;
-    // JNIInvokeInterface slot 4 = AttachCurrentThread
     let attach: unsafe extern "C" fn(*mut JavaVM, *mut *mut JNIEnv, *mut c_void) -> i32 =
         core::mem::transmute(*fns.add(4));
     let mut env: *mut JNIEnv = null_mut();
@@ -263,11 +246,7 @@ unsafe fn jni_find_class(env: *mut JNIEnv, name: &[u8]) -> jclass {
     let f: unsafe extern "C" fn(*mut JNIEnv, *const u8) -> jclass =
         core::mem::transmute(*fns.add(6));
     let cls = f(env, name.as_ptr());
-    if jni_clear_exc(env) {
-        null_mut()
-    } else {
-        cls
-    }
+    if jni_clear_exc(env) { null_mut() } else { cls }
 }
 
 unsafe fn jni_get_method(env: *mut JNIEnv, cls: jclass, name: &[u8], sig: &[u8]) -> jmethodID {
@@ -275,28 +254,15 @@ unsafe fn jni_get_method(env: *mut JNIEnv, cls: jclass, name: &[u8], sig: &[u8])
     let f: unsafe extern "C" fn(*mut JNIEnv, jclass, *const u8, *const u8) -> jmethodID =
         core::mem::transmute(*fns.add(33));
     let m = f(env, cls, name.as_ptr(), sig.as_ptr());
-    if jni_clear_exc(env) {
-        null_mut()
-    } else {
-        m
-    }
+    if jni_clear_exc(env) { null_mut() } else { m }
 }
 
-unsafe fn jni_get_static_method(
-    env: *mut JNIEnv,
-    cls: jclass,
-    name: &[u8],
-    sig: &[u8],
-) -> jmethodID {
+unsafe fn jni_get_static_method(env: *mut JNIEnv, cls: jclass, name: &[u8], sig: &[u8]) -> jmethodID {
     let fns = *env;
     let f: unsafe extern "C" fn(*mut JNIEnv, jclass, *const u8, *const u8) -> jmethodID =
         core::mem::transmute(*fns.add(113));
     let m = f(env, cls, name.as_ptr(), sig.as_ptr());
-    if jni_clear_exc(env) {
-        null_mut()
-    } else {
-        m
-    }
+    if jni_clear_exc(env) { null_mut() } else { m }
 }
 
 unsafe fn jni_new_str(env: *mut JNIEnv, utf8_nul: &[u8]) -> jstring {
@@ -313,6 +279,14 @@ unsafe fn jni_new_global(env: *mut JNIEnv, obj: jobject) -> jobject {
     f(env, obj)
 }
 
+unsafe fn jni_del_global(env: *mut JNIEnv, obj: jobject) {
+    if !obj.is_null() {
+        let fns = *env;
+        let f: unsafe extern "C" fn(*mut JNIEnv, jobject) = core::mem::transmute(*fns.add(22));
+        f(env, obj);
+    }
+}
+
 unsafe fn jni_del_local(env: *mut JNIEnv, obj: jobject) {
     if !obj.is_null() {
         let fns = *env;
@@ -321,24 +295,23 @@ unsafe fn jni_del_local(env: *mut JNIEnv, obj: jobject) {
     }
 }
 
+fn current_activity_global() -> Option<(usize, jobject)> {
+    let br = OS_BRIDGE.get()?;
+    let act = *br.activity_global.lock().unwrap_or_else(|e| e.into_inner()) as jobject;
+    if act.is_null() { None } else { Some((br.vm, act)) }
+}
+
 unsafe fn os_ensure_mic_permission() -> bool {
-    let Some((vm, act)) = current_activity_global() else {
-        return false;
-    };
-    let Some(env) = attach_jni(vm as *mut JavaVM) else {
-        return false;
-    };
+    let Some((vm, act)) = current_activity_global() else { return false; };
+    let Some(env) = attach_jni(vm as *mut JavaVM) else { return false; };
     let act_cls = jni_find_class(env, b"android/app/Activity\0");
-    if act_cls.is_null() {
-        return false;
-    }
+    if act_cls.is_null() { return false; }
 
     let check_m = jni_get_method(env, act_cls, b"checkSelfPermission\0", b"(Ljava/lang/String;)I\0");
     let perm_str = jni_new_str(env, b"android.permission.RECORD_AUDIO\0");
     let call_int: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) -> i32 =
         core::mem::transmute(*(*env).add(51));
-    let args_chk = [jvalue { l: perm_str }];
-    let granted = call_int(env, act, check_m, args_chk.as_ptr()) == 0;
+    let granted = call_int(env, act, check_m, [jvalue { l: perm_str }].as_ptr()) == 0;
     let _ = jni_clear_exc(env);
 
     if !granted {
@@ -346,16 +319,10 @@ unsafe fn os_ensure_mic_permission() -> bool {
         let new_arr: unsafe extern "C" fn(*mut JNIEnv, i32, jclass, jobject) -> jobjectArray =
             core::mem::transmute(*(*env).add(172));
         let arr = new_arr(env, 1, str_cls, perm_str);
-        let req_m = jni_get_method(
-            env,
-            act_cls,
-            b"requestPermissions\0",
-            b"([Ljava/lang/String;I)V\0",
-        );
+        let req_m = jni_get_method(env, act_cls, b"requestPermissions\0", b"([Ljava/lang/String;I)V\0");
         let call_void: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) =
             core::mem::transmute(*(*env).add(63));
-        let args_req = [jvalue { l: arr }, jvalue { i: 100 }];
-        call_void(env, act, req_m, args_req.as_ptr());
+        call_void(env, act, req_m, [jvalue { l: arr }, jvalue { i: 100 }].as_ptr());
         let _ = jni_clear_exc(env);
         jni_del_local(env, arr);
         jni_del_local(env, str_cls);
@@ -367,48 +334,25 @@ unsafe fn os_ensure_mic_permission() -> bool {
 }
 
 unsafe fn os_set_wakelock(acquire: bool) {
-    let Some(br) = OS_BRIDGE.get() else {
-        return;
-    };
-    let Some(env) = attach_jni(br.vm as *mut JavaVM) else {
-        return;
-    };
+    let Some(br) = OS_BRIDGE.get() else { return; };
+    let Some(env) = attach_jni(br.vm as *mut JavaVM) else { return; };
     let mut wl_guard = br.wakelock_global.lock().unwrap_or_else(|e| e.into_inner());
 
     if *wl_guard == 0 && acquire {
         let act = *br.activity_global.lock().unwrap_or_else(|e| e.into_inner()) as jobject;
-        if act.is_null() {
-            return;
-        }
+        if act.is_null() { return; }
         let act_cls = jni_find_class(env, b"android/app/Activity\0");
-        let get_sys = jni_get_method(
-            env,
-            act_cls,
-            b"getSystemService\0",
-            b"(Ljava/lang/String;)Ljava/lang/Object;\0",
-        );
+        let get_sys = jni_get_method(env, act_cls, b"getSystemService\0", b"(Ljava/lang/String;)Ljava/lang/Object;\0");
         let pwr_str = jni_new_str(env, b"power\0");
         let call_obj: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) -> jobject =
             core::mem::transmute(*(*env).add(36));
         let pm = call_obj(env, act, get_sys, [jvalue { l: pwr_str }].as_ptr());
         let _ = jni_clear_exc(env);
-
         if !pm.is_null() {
             let pm_cls = jni_find_class(env, b"android/os/PowerManager\0");
-            let new_wl = jni_get_method(
-                env,
-                pm_cls,
-                b"newWakeLock\0",
-                b"(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;\0",
-            );
+            let new_wl = jni_get_method(env, pm_cls, b"newWakeLock\0", b"(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;\0");
             let tag = jni_new_str(env, b"MicPhone::NativeAudioLock\0");
-            // PARTIAL_WAKE_LOCK = 1 (CPU stays awake while OLED display is completely OFF)
-            let wl = call_obj(
-                env,
-                pm,
-                new_wl,
-                [jvalue { i: 1 }, jvalue { l: tag }].as_ptr(),
-            );
+            let wl = call_obj(env, pm, new_wl, [jvalue { i: 1 }, jvalue { l: tag }].as_ptr());
             let _ = jni_clear_exc(env);
             if !wl.is_null() {
                 *wl_guard = jni_new_global(env, wl) as usize;
@@ -431,7 +375,6 @@ unsafe fn os_set_wakelock(acquire: bool) {
         let held = call_bool(env, wl_obj, is_held_m, null()) != 0;
         let call_void: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) =
             core::mem::transmute(*(*env).add(63));
-
         if acquire && !held {
             let acq_m = jni_get_method(env, wl_cls, b"acquire\0", b"()V\0");
             call_void(env, wl_obj, acq_m, null());
@@ -445,19 +388,10 @@ unsafe fn os_set_wakelock(acquire: bool) {
 }
 
 unsafe fn os_is_battery_unrestricted() -> bool {
-    let Some((vm, act)) = current_activity_global() else {
-        return false;
-    };
-    let Some(env) = attach_jni(vm as *mut JavaVM) else {
-        return false;
-    };
+    let Some((vm, act)) = current_activity_global() else { return false; };
+    let Some(env) = attach_jni(vm as *mut JavaVM) else { return false; };
     let act_cls = jni_find_class(env, b"android/app/Activity\0");
-    let get_sys = jni_get_method(
-        env,
-        act_cls,
-        b"getSystemService\0",
-        b"(Ljava/lang/String;)Ljava/lang/Object;\0",
-    );
+    let get_sys = jni_get_method(env, act_cls, b"getSystemService\0", b"(Ljava/lang/String;)Ljava/lang/Object;\0");
     let pwr_str = jni_new_str(env, b"power\0");
     let call_obj: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) -> jobject =
         core::mem::transmute(*(*env).add(36));
@@ -465,12 +399,7 @@ unsafe fn os_is_battery_unrestricted() -> bool {
     let mut unrestricted = false;
     if !pm.is_null() {
         let pm_cls = jni_find_class(env, b"android/os/PowerManager\0");
-        let ign_m = jni_get_method(
-            env,
-            pm_cls,
-            b"isIgnoringBatteryOptimizations\0",
-            b"(Ljava/lang/String;)Z\0",
-        );
+        let ign_m = jni_get_method(env, pm_cls, b"isIgnoringBatteryOptimizations\0", b"(Ljava/lang/String;)Z\0");
         let pkg = jni_new_str(env, b"com.micphone.app\0");
         let call_bool: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) -> u8 =
             core::mem::transmute(*(*env).add(39));
@@ -486,52 +415,24 @@ unsafe fn os_is_battery_unrestricted() -> bool {
 }
 
 unsafe fn os_request_unrestricted_battery() {
-    let Some((vm, act)) = current_activity_global() else {
-        return;
-    };
-    let Some(env) = attach_jni(vm as *mut JavaVM) else {
-        return;
-    };
+    let Some((vm, act)) = current_activity_global() else { return; };
+    let Some(env) = attach_jni(vm as *mut JavaVM) else { return; };
     let uri_cls = jni_find_class(env, b"android/net/Uri\0");
-    let parse_m = jni_get_static_method(
-        env,
-        uri_cls,
-        b"parse\0",
-        b"(Ljava/lang/String;)Landroid/net/Uri;\0",
-    );
+    let parse_m = jni_get_static_method(env, uri_cls, b"parse\0", b"(Ljava/lang/String;)Landroid/net/Uri;\0");
     let uri_str = jni_new_str(env, b"package:com.micphone.app\0");
     let call_static_obj: unsafe extern "C" fn(*mut JNIEnv, jclass, jmethodID, *const jvalue) -> jobject =
         core::mem::transmute(*(*env).add(116));
     let uri_obj = call_static_obj(env, uri_cls, parse_m, [jvalue { l: uri_str }].as_ptr());
 
     let intent_cls = jni_find_class(env, b"android/content/Intent\0");
-    let ctor = jni_get_method(
-        env,
-        intent_cls,
-        b"<init>\0",
-        b"(Ljava/lang/String;Landroid/net/Uri;)V\0",
-    );
-    let action_str = jni_new_str(
-        env,
-        b"android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\0",
-    );
+    let ctor = jni_get_method(env, intent_cls, b"<init>\0", b"(Ljava/lang/String;Landroid/net/Uri;)V\0");
+    let action_str = jni_new_str(env, b"android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\0");
     let new_obj: unsafe extern "C" fn(*mut JNIEnv, jclass, jmethodID, *const jvalue) -> jobject =
         core::mem::transmute(*(*env).add(30));
-    let intent = new_obj(
-        env,
-        intent_cls,
-        ctor,
-        [jvalue { l: action_str }, jvalue { l: uri_obj }].as_ptr(),
-    );
-
+    let intent = new_obj(env, intent_cls, ctor, [jvalue { l: action_str }, jvalue { l: uri_obj }].as_ptr());
     if !intent.is_null() {
         let act_cls = jni_find_class(env, b"android/app/Activity\0");
-        let start_m = jni_get_method(
-            env,
-            act_cls,
-            b"startActivity\0",
-            b"(Landroid/content/Intent;)V\0",
-        );
+        let start_m = jni_get_method(env, act_cls, b"startActivity\0", b"(Landroid/content/Intent;)V\0");
         let call_void: unsafe extern "C" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) =
             core::mem::transmute(*(*env).add(63));
         call_void(env, act, start_m, [jvalue { l: intent }].as_ptr());
@@ -539,7 +440,6 @@ unsafe fn os_request_unrestricted_battery() {
         jni_del_local(env, act_cls);
         jni_del_local(env, intent);
     }
-
     jni_del_local(env, action_str);
     jni_del_local(env, intent_cls);
     jni_del_local(env, uri_obj);
@@ -548,19 +448,17 @@ unsafe fn os_request_unrestricted_battery() {
 }
 
 // ============================================================================
-// Pure POSIX `getifaddrs()` Network Interface Discovery (Zero Java!)
+// Pure POSIX `getifaddrs()` Multi-Interface IPv4 Discovery (Zero VPN Coupling!)
 // ============================================================================
 
-fn detect_phone_ips() -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
-    let mut ts_ip = None;
-    let mut lan_ip = None;
+fn detect_phone_ips() -> Vec<(&'static str, Ipv4Addr)> {
+    let mut list = Vec::new();
     unsafe {
         let mut head: *mut ifaddrs = null_mut();
         if getifaddrs(&mut head) == 0 && !head.is_null() {
             let mut cur = head;
             while !cur.is_null() {
                 let addr = (*cur).ifa_addr;
-                // AF_INET = 2, IFF_UP = 1, IFF_LOOPBACK = 8
                 if !addr.is_null()
                     && (*addr).sa_family == 2
                     && ((*cur).ifa_flags & 1) != 0
@@ -569,13 +467,22 @@ fn detect_phone_ips() -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
                     let sin = &*(addr as *const sockaddr_in);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr));
                     let oct = ip.octets();
-                    if oct[0] == 100 && (64..=127).contains(&oct[1]) {
-                        ts_ip = Some(ip);
+                    let kind = if oct[0] == 100 && (64..=127).contains(&oct[1]) {
+                        Some("VPN")
+                    } else if oct[0] == 192 && oct[1] == 168 && (oct[2] == 42 || oct[2] == 43) {
+                        Some("USB")
                     } else if (oct[0] == 192 && oct[1] == 168)
                         || oct[0] == 10
                         || (oct[0] == 172 && (16..=31).contains(&oct[1]))
                     {
-                        lan_ip = Some(ip);
+                        Some("Wi-Fi")
+                    } else {
+                        None
+                    };
+                    if let Some(k) = kind {
+                        if !list.iter().any(|(_, existing)| *existing == ip) {
+                            list.push((k, ip));
+                        }
                     }
                 }
                 cur = (*cur).ifa_next;
@@ -583,11 +490,37 @@ fn detect_phone_ips() -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
             freeifaddrs(head);
         }
     }
-    (ts_ip, lan_ip)
+    list.sort_by_key(|(k, _)| match *k {
+        "Wi-Fi" => 0,
+        "USB" => 1,
+        "VPN" => 2,
+        _ => 3,
+    });
+    list
 }
 
 // ============================================================================
-// Native Activity State & Event-Driven UI Loop
+// Modern AudioRelay-Inspired Palette (Charcoal + Electric Indigo + Mint)
+// ============================================================================
+
+const C_BG: u32 = rgba(18, 20, 26);          // #12141A
+const C_NAV: u32 = rgba(24, 27, 35);         // #181B23
+const C_CARD: u32 = rgba(30, 34, 45);        // #1E222D
+const C_SURFACE: u32 = rgba(39, 44, 58);     // #272C3A
+const C_BORDER: u32 = rgba(52, 58, 76);      // #343A4C
+const C_INDIGO: u32 = rgba(76, 110, 245);    // #4C6EF5
+const C_INDIGO_DIM: u32 = rgba(38, 52, 108); // #26346C
+const C_MINT: u32 = rgba(32, 201, 151);      // #20C997
+const C_MINT_DIM: u32 = rgba(22, 62, 54);
+const C_AMBER: u32 = rgba(250, 176, 5);
+const C_AMBER_DIM: u32 = rgba(86, 61, 16);
+const C_CORAL: u32 = rgba(250, 82, 82);
+const C_CORAL_DIM: u32 = rgba(96, 33, 38);
+const C_TEXT: u32 = rgba(241, 243, 245);
+const C_MUTED: u32 = rgba(144, 152, 169);
+
+// ============================================================================
+// Lifecycle Pipe & Synchronized Handshake
 // ============================================================================
 
 #[repr(u8)]
@@ -631,8 +564,9 @@ fn post_cmd_and_wait(cmd: AppCmd) {
         unsafe {
             let _ = write(h.cmd_write_fd, b.as_ptr().cast(), 1);
         }
-        let deadline = std::time::Duration::from_millis(500);
-        let _ = h.sync_cv.wait_timeout_while(g, deadline, |seq| *seq == before);
+        let _ = h
+            .sync_cv
+            .wait_timeout_while(g, std::time::Duration::from_millis(500), |seq| *seq == before);
     }
 }
 
@@ -646,8 +580,23 @@ fn signal_sync_ack() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MobileTab {
-    Server,
+    Connect,
+    Audio,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeypadTarget {
+    None,
+    PcAddr,
+    Pin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragSlider {
+    None,
+    Volume,
+    Gate,
 }
 
 #[derive(Clone, Copy)]
@@ -656,86 +605,118 @@ enum TouchAction {
     ToggleStream,
     ToggleMute,
     ConnectDiscovered,
-    ToggleKeypad,
+    OpenKeypad(KeypadTarget),
+    CloseKeypad,
     KeyChar(char),
     KeyBackspace,
     KeyClear,
-    GainDelta(i32),
+    Drag(DragSlider),
     SetPowerMode(i32),
     ToggleVoiceDsp,
+    ToggleDtxSleep,
+    ToggleAutoStart,
     ToggleAutoAccept,
-    GateDelta(i32),
+    ToggleWakeLock,
     RequestBatteryUnrestricted,
 }
 
 struct AppUiModel {
     tab: MobileTab,
+    keypad: KeypadTarget,
+    dragging: DragSlider,
     addr_input: String,
-    keypad_open: bool,
+    pin_input: String,
     power_mode: i32,
     gain_pct: i32,
     gate_peak: i32,
     voice_dsp: bool,
-    auto_accept: bool,
+    dtx_enabled: bool,
+    auto_start_on_launch: bool,
+    auto_accept_pc: bool,
+    use_wakelock: bool,
     battery_ok: bool,
     discovered_ip: Option<Ipv4Addr>,
     discovered_port: u16,
-    phone_ts_ip: Option<Ipv4Addr>,
-    phone_lan_ip: Option<Ipv4Addr>,
+    phone_ips: Vec<(&'static str, Ipv4Addr)>,
     zones: Vec<(UiRect, TouchAction)>,
+    vol_rect: UiRect,
+    gate_rect: UiRect,
     config_file: PathBuf,
+    font: Option<TtfFont>,
+    did_auto_start: bool,
 }
 
 impl AppUiModel {
     fn load(data_dir: PathBuf) -> Self {
         let config_file = data_dir.join("micphone_cfg.txt");
-        let mut model = Self {
-            tab: MobileTab::Server,
+        let mut m = Self {
+            tab: MobileTab::Connect,
+            keypad: KeypadTarget::None,
+            dragging: DragSlider::None,
             addr_input: String::new(),
-            keypad_open: false,
+            pin_input: String::new(),
             power_mode: 1,
             gain_pct: 100,
             gate_peak: 180,
             voice_dsp: true,
-            auto_accept: true,
+            dtx_enabled: true,
+            auto_start_on_launch: false,
+            auto_accept_pc: true,
+            use_wakelock: true,
             battery_ok: false,
             discovered_ip: None,
             discovered_port: 48765,
-            phone_ts_ip: None,
-            phone_lan_ip: None,
-            zones: Vec::with_capacity(32),
+            phone_ips: Vec::new(),
+            zones: Vec::with_capacity(40),
+            vol_rect: UiRect::new(0, 0, 0, 0),
+            gate_rect: UiRect::new(0, 0, 0, 0),
             config_file,
+            font: TtfFont::load_system_font(),
+            did_auto_start: false,
         };
-        if let Ok(txt) = std::fs::read_to_string(&model.config_file) {
+        if let Ok(txt) = std::fs::read_to_string(&m.config_file) {
             for line in txt.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k {
-                        "addr" => model.addr_input = v.to_string(),
-                        "mode" => model.power_mode = v.parse().unwrap_or(1).clamp(0, 2),
-                        "gain" => model.gain_pct = v.parse().unwrap_or(100).clamp(25, 300),
-                        "gate" => model.gate_peak = v.parse().unwrap_or(180).clamp(0, 2000),
-                        "dsp" => model.voice_dsp = v == "1",
-                        "auto" => model.auto_accept = v == "1",
+                        "addr" => m.addr_input = v.to_string(),
+                        "pin" => m.pin_input = v.to_string(),
+                        "mode" => m.power_mode = v.parse().unwrap_or(1).clamp(0, 2),
+                        "gain" => m.gain_pct = v.parse().unwrap_or(100).clamp(25, 300),
+                        "gate" => m.gate_peak = v.parse().unwrap_or(180).clamp(0, 1500),
+                        "dsp" => m.voice_dsp = v == "1",
+                        "dtx" => m.dtx_enabled = v == "1",
+                        "autostart" => m.auto_start_on_launch = v == "1",
+                        "auto" => m.auto_accept_pc = v == "1",
+                        "wakelock" => m.use_wakelock = v == "1",
                         _ => {}
                     }
                 }
             }
         }
-        set_gain_and_gate_internal(model.gain_pct, model.gate_peak);
-        model
+        set_gain_and_gate_internal(m.gain_pct, m.gate_peak);
+        set_dtx_enabled_internal(m.dtx_enabled);
+        m
     }
 
     fn save(&self) {
         let data = format!(
-            "addr={}\nmode={}\ngain={}\ngate={}\ndsp={}\nauto={}\n",
+            "addr={}\npin={}\nmode={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\n",
             self.addr_input,
+            self.pin_input,
             self.power_mode,
             self.gain_pct,
             self.gate_peak,
             if self.voice_dsp { 1 } else { 0 },
-            if self.auto_accept { 1 } else { 0 }
+            if self.dtx_enabled { 1 } else { 0 },
+            if self.auto_start_on_launch { 1 } else { 0 },
+            if self.auto_accept_pc { 1 } else { 0 },
+            if self.use_wakelock { 1 } else { 0 }
         );
         let _ = std::fs::write(&self.config_file, data);
+    }
+
+    fn pin_u32(&self) -> u32 {
+        self.pin_input.trim().parse::<u32>().unwrap_or(0)
     }
 
     fn parse_addr(&self) -> Option<(Ipv4Addr, u16)> {
@@ -753,18 +734,6 @@ impl AppUiModel {
         }
     }
 }
-
-const C_BG: u32 = rgba(11, 16, 27);
-const C_NAV: u32 = rgba(16, 23, 38);
-const C_CARD: u32 = rgba(20, 29, 47);
-const C_BORDER: u32 = rgba(38, 52, 79);
-const C_BTN: u32 = rgba(30, 42, 66);
-const C_ACCENT: u32 = rgba(16, 185, 129);
-const C_ACCENT_DARK: u32 = rgba(6, 95, 70);
-const C_WARN: u32 = rgba(245, 158, 11);
-const C_DANGER: u32 = rgba(220, 38, 38);
-const C_TEXT: u32 = rgba(241, 245, 249);
-const C_MUTED: u32 = rgba(148, 163, 184);
 
 unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     if win.is_null() {
@@ -788,379 +757,704 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
     ui.zones.clear();
 
     let w = buf.width;
-    let sc = (w / 270).clamp(2, 5); // e.g. 1080px -> scale=4
-    let pad = w / 28;
-    let top_inset = (buf.height / 22).max(sc * 12); // Clear Android 13+ camera punch-hole status bar
+    let h = buf.height;
+    // Scale proportionally to screen width (1080px reference -> unit = 3)
+    let dp = |v: i32| (v * w + 180) / 360;
+    let fs_title = dp(22) as u16;
+    let fs_h2 = dp(16) as u16;
+    let fs_body = dp(14) as u16;
+    let fs_sub = dp(12) as u16;
 
-    // Top Navigation Bar
-    let nav_h = sc * 22;
+    let pad = dp(16);
+    let top_inset = dp(44); // Clears status bar / camera cutout cleanly
+    let nav_h = dp(58);
+    let bottom_inset = dp(20);
+    let bbar_h = dp(64);
+    let bbar_y0 = h - bottom_inset - bbar_h;
+
+    // Top Header Bar
     cv.fill_rect(UiRect::new(0, 0, w, top_inset + nav_h), C_NAV);
-    cv.draw_text(pad, top_inset + sc * 4, "MICPHONE", sc + 1, C_TEXT);
-    cv.draw_text(
-        pad,
-        top_inset + sc * 14,
-        "RUST + ARM64 NEON",
-        (sc - 1).max(2),
-        C_ACCENT,
+    cv.fill_rect(UiRect::new(0, top_inset + nav_h - 2, w, top_inset + nav_h), C_BORDER);
+
+    let logo = UiRect::new(pad, top_inset + dp(10), pad + dp(38), top_inset + dp(48));
+    cv.fill_round_card(logo, C_INDIGO, C_INDIGO, dp(10) as f32);
+    cv.draw_text_centered_ttf(&mut ui.font, logo, "M", dp(20) as u16, true, C_TEXT);
+    cv.draw_text_ttf(&mut ui.font, pad + dp(48), top_inset + dp(8), "MicPhone", fs_title, true, C_TEXT);
+    cv.draw_text_ttf(
+        &mut ui.font,
+        pad + dp(48),
+        top_inset + dp(34),
+        "Pure Rust + ARM64 NEON",
+        fs_sub,
+        false,
+        C_MUTED,
     );
 
-    let tab_w = w / 4;
-    let srv_tab = UiRect::new(w - pad - tab_w * 2 - sc * 3, top_inset + sc * 3, w - pad - tab_w - sc * 3, top_inset + nav_h - sc * 3);
-    let set_tab = UiRect::new(w - pad - tab_w, top_inset + sc * 3, w - pad, top_inset + nav_h - sc * 3);
-    let on_srv = ui.tab == MobileTab::Server;
-    cv.fill_round_card(
-        srv_tab,
-        if on_srv { C_ACCENT_DARK } else { C_BTN },
-        if on_srv { C_ACCENT } else { C_BORDER },
-        sc * 3,
-    );
-    cv.draw_text_centered(srv_tab, "SERVER", sc, C_TEXT);
-    cv.fill_round_card(
-        set_tab,
-        if !on_srv { C_ACCENT_DARK } else { C_BTN },
-        if !on_srv { C_ACCENT } else { C_BORDER },
-        sc * 3,
-    );
-    cv.draw_text_centered(set_tab, "SETTINGS", sc, C_TEXT);
-    ui.zones.push((srv_tab, TouchAction::Tab(MobileTab::Server)));
-    ui.zones.push((set_tab, TouchAction::Tab(MobileTab::Settings)));
+    // Top-right connection pill
+    let streaming = SHARED.running.load(Ordering::Relaxed);
+    let muted = SHARED.muted.load(Ordering::Relaxed);
+    let (alive, dtx, _, rtt_tenths, peak, pkts) = read_telemetry_internal();
+    let pill = UiRect::new(w - pad - dp(92), top_inset + dp(14), w - pad, top_inset + dp(44));
+    let (p_bg, p_bd, p_txt) = if streaming && muted {
+        (C_AMBER_DIM, C_AMBER, "Muted")
+    } else if streaming && dtx {
+        (C_MINT_DIM, C_MINT, "DTX")
+    } else if streaming {
+        (C_MINT_DIM, C_MINT, "Live")
+    } else {
+        (C_SURFACE, C_BORDER, "Standby")
+    };
+    cv.fill_round_card(pill, p_bg, p_bd, dp(15) as f32);
+    cv.draw_text_centered_ttf(&mut ui.font, pill, p_txt, fs_sub, true, C_TEXT);
 
-    let mut y = top_inset + nav_h + pad;
+    let mut y = top_inset + nav_h + dp(14);
 
-    if on_srv {
-        // 1. Phone Tailscale / LAN IP Card
-        let ip_h = sc * 22;
-        let ip_card = UiRect::new(pad, y, w - pad, y + ip_h);
-        cv.fill_round_card(ip_card, C_CARD, C_BORDER, sc * 4);
-        cv.draw_text(pad * 2, y + sc * 4, "PHONE NETWORK", (sc - 1).max(2), C_MUTED);
-        let ip_line = match (ui.phone_ts_ip, ui.phone_lan_ip) {
-            (Some(ts), Some(lan)) => format!("TS {ts}  LAN {lan}"),
-            (Some(ts), None) => format!("TAILSCALE: {ts}"),
-            (None, Some(lan)) => format!("TS OFF | LAN: {lan}"),
-            (None, None) => String::from("TAILSCALE: NOT CONNECTED"),
-        };
-        cv.draw_text(pad * 2, y + sc * 12, &ip_line, sc, C_ACCENT);
-        y += ip_h + pad;
+    match ui.tab {
+        MobileTab::Connect => {
+            // Card 1: Hero Stream Control Card (AudioRelay-inspired clean center card)
+            let hero_h = dp(248);
+            let hero = UiRect::new(pad, y, w - pad, y + hero_h);
+            cv.fill_round_card(hero, C_CARD, C_BORDER, dp(18) as f32);
 
-        // 2. Active Microphone Stream Card
-        let stream_h = sc * 66;
-        let scard = UiRect::new(pad, y, w - pad, y + stream_h);
-        cv.fill_round_card(scard, C_CARD, C_BORDER, sc * 4);
-
-        let streaming = SHARED.running.load(Ordering::Relaxed);
-        let muted = SHARED.muted.load(Ordering::Relaxed);
-        let (alive, dtx, _rstop, rtt_tenths, peak, pkts) = read_telemetry_internal();
-
-        let (st_txt, st_col) = if !streaming {
-            ("IDLE - READY TO STREAM", C_TEXT)
-        } else if muted {
-            ("MICROPHONE MUTED", C_WARN)
-        } else if dtx {
-            ("LIVE (DTX RADIO SLEEP)", C_ACCENT)
-        } else {
-            ("LIVE STREAMING", C_ACCENT)
-        };
-        cv.draw_text(pad * 2, y + sc * 5, st_txt, sc, st_col);
-
-        let sub_txt = if streaming {
-            let rtt_ms = (rtt_tenths as f32) / 10.0;
-            let link = if alive { "PC LINKED" } else { "SENDING UDP" };
-            format!("{link} | RTT {rtt_ms:.1}MS | PKT {pkts}")
-        } else {
-            String::from("TAP START OR CONNECT FROM PC PLAYER")
-        };
-        cv.draw_text(pad * 2, y + sc * 14, &sub_txt, (sc - 1).max(2), C_MUTED);
-
-        // Segmented VU Meter
-        let vu_rc = UiRect::new(pad * 2, y + sc * 22, w - pad * 2, y + sc * 30);
-        cv.fill_round_card(vu_rc, C_NAV, C_BORDER, sc * 2);
-        let segs = 24;
-        let inner_w = vu_rc.w() - sc * 4;
-        let seg_w = (inner_w / segs) - sc;
-        let lit = if streaming && !muted {
-            ((peak.min(1000) * (segs as u32)) / 1000) as i32
-        } else {
-            0
-        };
-        for s in 0..segs {
-            let sx = vu_rc.x0 + sc * 2 + s * (seg_w + sc);
-            let sr = UiRect::new(sx, vu_rc.y0 + sc * 2, sx + seg_w, vu_rc.y1 - sc * 2);
-            let col = if s >= lit {
-                rgba(28, 38, 58)
-            } else if s > 20 {
-                C_DANGER
-            } else if s > 15 {
-                C_WARN
+            let orb_cx = (w / 2) as f32;
+            let orb_cy = (y + dp(62)) as f32;
+            let orb_r = dp(40) as f32;
+            let (halo_col, orb_col, orb_lbl) = if streaming && muted {
+                (C_AMBER_DIM, C_AMBER, "MUTED")
+            } else if streaming {
+                (C_MINT_DIM, C_MINT, "STOP")
             } else {
-                C_ACCENT
+                (C_INDIGO_DIM, C_INDIGO, "START")
             };
-            cv.fill_rect(sr, col);
-        }
-
-        // Start/Stop + Mute buttons
-        let btn_y = y + sc * 34;
-        let btn_h = sc * 14;
-        let mid_x = pad * 2 + ((w - pad * 4) * 3) / 5;
-        let start_rc = UiRect::new(pad * 2, btn_y, mid_x - sc * 2, btn_y + btn_h);
-        let mute_rc = UiRect::new(mid_x + sc * 2, btn_y, w - pad * 2, btn_y + btn_h);
-
-        if streaming {
-            cv.fill_round_card(start_rc, C_DANGER, C_DANGER, sc * 3);
-            cv.draw_text_centered(start_rc, "STOP STREAM", sc, C_TEXT);
-            cv.fill_round_card(
-                mute_rc,
-                if muted { rgba(120, 53, 15) } else { C_BTN },
-                if muted { C_WARN } else { C_BORDER },
-                sc * 3,
+            cv.fill_circle(orb_cx, orb_cy, orb_r + dp(10) as f32, halo_col);
+            cv.fill_circle(orb_cx, orb_cy, orb_r, orb_col);
+            let orb_rc = UiRect::new(
+                (orb_cx - orb_r) as i32,
+                (orb_cy - orb_r) as i32,
+                (orb_cx + orb_r) as i32,
+                (orb_cy + orb_r) as i32,
             );
-            cv.draw_text_centered(mute_rc, if muted { "UNMUTE" } else { "MUTE" }, sc, C_TEXT);
-            ui.zones.push((mute_rc, TouchAction::ToggleMute));
-        } else {
-            cv.fill_round_card(start_rc, C_ACCENT, C_ACCENT, sc * 3);
-            cv.draw_text_centered(start_rc, "START MIC", sc, C_BG);
-            cv.fill_round_card(mute_rc, C_NAV, C_BORDER, sc * 3);
-            cv.draw_text_centered(mute_rc, "MUTE", sc, C_MUTED);
-        }
-        ui.zones.push((start_rc, TouchAction::ToggleStream));
+            cv.draw_text_centered_ttf(&mut ui.font, orb_rc, orb_lbl, dp(15) as u16, true, C_TEXT);
+            ui.zones.push((orb_rc, TouchAction::ToggleStream));
 
-        // Gain controls [- 15%] [ VOLUME: 100% ] [+ 15%]
-        let gy = y + sc * 51;
-        let gh = sc * 11;
-        let gm_rc = UiRect::new(pad * 2, gy, pad * 2 + sc * 18, gy + gh);
-        let gp_rc = UiRect::new(w - pad * 2 - sc * 18, gy, w - pad * 2, gy + gh);
-        let gl_rc = UiRect::new(gm_rc.x1 + sc * 2, gy, gp_rc.x0 - sc * 2, gy + gh);
-        cv.fill_round_card(gm_rc, C_BTN, C_BORDER, sc * 2);
-        cv.draw_text_centered(gm_rc, "-", sc, C_TEXT);
-        cv.fill_round_card(gp_rc, C_BTN, C_BORDER, sc * 2);
-        cv.draw_text_centered(gp_rc, "+", sc, C_TEXT);
-        cv.draw_text_centered(gl_rc, &format!("VOLUME: {}%", ui.gain_pct), sc, C_TEXT);
-        ui.zones.push((gm_rc, TouchAction::GainDelta(-15)));
-        ui.zones.push((gp_rc, TouchAction::GainDelta(15)));
-
-        y += stream_h + pad;
-
-        // 3. Discovered PC + Target IP & Built-In Touch Numeric Pad Card
-        let pc_h = if ui.keypad_open { sc * 90 } else { sc * 44 };
-        let pcard = UiRect::new(pad, y, w - pad, y + pc_h);
-        cv.fill_round_card(pcard, C_CARD, C_BORDER, sc * 4);
-
-        if let Some(dip) = ui.discovered_ip {
-            let db_rc = UiRect::new(pad * 2, y + sc * 4, w - pad * 2, y + sc * 18);
-            cv.fill_round_card(db_rc, C_ACCENT_DARK, C_ACCENT, sc * 3);
-            cv.draw_text_centered(
-                db_rc,
-                &format!("CONNECT PC {dip}:{}", ui.discovered_port),
-                sc,
+            let st_title = if !streaming {
+                "Tap Start to Stream Microphone"
+            } else if muted {
+                "Microphone Muted"
+            } else if dtx {
+                "Streaming · DTX Radio Sleep"
+            } else {
+                "Streaming Audio Live"
+            };
+            cv.draw_text_centered_ttf(
+                &mut ui.font,
+                UiRect::new(pad + dp(12), y + dp(114), w - pad - dp(12), y + dp(138)),
+                st_title,
+                fs_h2,
+                true,
                 C_TEXT,
             );
-            ui.zones.push((db_rc, TouchAction::ConnectDiscovered));
-        } else {
-            cv.draw_text(
-                pad * 2,
-                y + sc * 8,
-                "LISTENING FOR PC TAILSCALE BEACON...",
-                (sc - 1).max(2),
+
+            let telemetry_line = if streaming {
+                let rtt_ms = (rtt_tenths as f32) / 10.0;
+                let link = if alive { "PC Connected" } else { "Sending UDP" };
+                format!("{link}  ·  RTT {rtt_ms:.1} ms  ·  Packets {pkts}")
+            } else {
+                String::from("Works over Wi-Fi, USB Tethering, VPN, or any IP")
+            };
+            cv.draw_text_centered_ttf(
+                &mut ui.font,
+                UiRect::new(pad + dp(12), y + dp(140), w - pad - dp(12), y + dp(160)),
+                &telemetry_line,
+                fs_sub,
+                false,
                 C_MUTED,
             );
-        }
 
-        let ip_box_y = y + sc * 22;
-        let edit_btn_w = sc * 32;
-        let ip_box = UiRect::new(pad * 2, ip_box_y, w - pad * 2 - edit_btn_w - sc * 2, ip_box_y + sc * 14);
-        let edit_btn = UiRect::new(ip_box.x1 + sc * 2, ip_box_y, w - pad * 2, ip_box_y + sc * 14);
-        cv.fill_round_card(
-            ip_box,
-            C_NAV,
-            if ui.keypad_open { C_ACCENT } else { C_BORDER },
-            sc * 3,
-        );
-        let disp_ip = if ui.addr_input.is_empty() {
-            "TAP TO ENTER PC IP"
-        } else {
-            ui.addr_input.as_str()
-        };
-        cv.draw_text(
-            ip_box.x0 + sc * 3,
-            ip_box.y0 + sc * 3,
-            disp_ip,
-            sc,
-            if ui.addr_input.is_empty() { C_MUTED } else { C_TEXT },
-        );
-        cv.fill_round_card(edit_btn, C_BTN, C_BORDER, sc * 3);
-        cv.draw_text_centered(
-            edit_btn,
-            if ui.keypad_open { "DONE" } else { "KEYPAD" },
-            (sc - 1).max(2),
-            C_TEXT,
-        );
-        ui.zones.push((ip_box, TouchAction::ToggleKeypad));
-        ui.zones.push((edit_btn, TouchAction::ToggleKeypad));
+            // Smooth Segmented VU Bar
+            let vu_rc = UiRect::new(pad + dp(16), y + dp(168), w - pad - dp(16), y + dp(188));
+            cv.fill_round_card(vu_rc, C_NAV, C_BORDER, dp(6) as f32);
+            let segs = 28;
+            let gap = dp(3).max(2);
+            let seg_w = (((vu_rc.w() - dp(10)) / segs) - gap).max(3);
+            let lit = if streaming && !muted {
+                ((peak.min(1000) * (segs as u32)) / 1000) as i32
+            } else {
+                0
+            };
+            for i in 0..segs {
+                let sx = vu_rc.x0 + dp(5) + i * (seg_w + gap);
+                let sr = UiRect::new(sx, vu_rc.y0 + dp(4), sx + seg_w, vu_rc.y1 - dp(4));
+                let col = if i >= lit {
+                    C_SURFACE
+                } else if i > 23 {
+                    C_CORAL
+                } else if i > 18 {
+                    C_AMBER
+                } else {
+                    C_MINT
+                };
+                cv.fill_round_card(sr, col, col, 2.0);
+            }
 
-        if ui.keypad_open {
-            let keys: [[(&str, TouchAction); 4]; 4] = [
-                [
-                    ("1", TouchAction::KeyChar('1')),
-                    ("2", TouchAction::KeyChar('2')),
-                    ("3", TouchAction::KeyChar('3')),
-                    ("DEL", TouchAction::KeyBackspace),
-                ],
-                [
-                    ("4", TouchAction::KeyChar('4')),
-                    ("5", TouchAction::KeyChar('5')),
-                    ("6", TouchAction::KeyChar('6')),
-                    ("CLR", TouchAction::KeyClear),
-                ],
-                [
-                    ("7", TouchAction::KeyChar('7')),
-                    ("8", TouchAction::KeyChar('8')),
-                    ("9", TouchAction::KeyChar('9')),
-                    (":", TouchAction::KeyChar(':')),
-                ],
-                [
-                    (".", TouchAction::KeyChar('.')),
-                    ("0", TouchAction::KeyChar('0')),
-                    ("100.", TouchAction::KeyChar('T')),
-                    ("OK", TouchAction::ToggleKeypad),
-                ],
-            ];
-            let ky0 = ip_box_y + sc * 17;
-            let kw = (w - pad * 4 - sc * 6) / 4;
-            let kh = sc * 11;
-            for (r_idx, row) in keys.iter().enumerate() {
-                for (c_idx, (lbl, act)) in row.iter().enumerate() {
-                    let kx = pad * 2 + (c_idx as i32) * (kw + sc * 2);
-                    let ky = ky0 + (r_idx as i32) * (kh + sc * 2);
-                    let krc = UiRect::new(kx, ky, kx + kw, ky + kh);
-                    cv.fill_round_card(krc, C_BTN, C_BORDER, sc * 2);
-                    cv.draw_text_centered(krc, lbl, sc, C_TEXT);
-                    ui.zones.push((krc, *act));
+            // Secondary Action Buttons: Start/Stop + Mute
+            let by = y + dp(198);
+            let bh = dp(38);
+            let mid = w / 2;
+            let b_left = UiRect::new(pad + dp(16), by, mid - dp(5), by + bh);
+            let b_right = UiRect::new(mid + dp(5), by, w - pad - dp(16), by + bh);
+            cv.fill_round_card(
+                b_left,
+                if streaming { C_CORAL_DIM } else { C_INDIGO },
+                if streaming { C_CORAL } else { C_INDIGO },
+                dp(10) as f32,
+            );
+            cv.draw_text_centered_ttf(
+                &mut ui.font,
+                b_left,
+                if streaming { "Stop Mic" } else { "Start Mic" },
+                fs_body,
+                true,
+                C_TEXT,
+            );
+            ui.zones.push((b_left, TouchAction::ToggleStream));
+
+            cv.fill_round_card(
+                b_right,
+                if streaming && muted { C_AMBER_DIM } else { C_SURFACE },
+                if streaming && muted { C_AMBER } else { C_BORDER },
+                dp(10) as f32,
+            );
+            cv.draw_text_centered_ttf(
+                &mut ui.font,
+                b_right,
+                if streaming && muted { "Unmute" } else { "Mute" },
+                fs_body,
+                true,
+                if streaming { C_TEXT } else { C_MUTED },
+            );
+            if streaming {
+                ui.zones.push((b_right, TouchAction::ToggleMute));
+            }
+
+            y += hero_h + dp(14);
+
+            // Card 2: Connect to Computer (Auto-discovered LAN/USB or Any IP Address)
+            let pc_card_h = if ui.keypad == KeypadTarget::PcAddr {
+                dp(274)
+            } else {
+                dp(140)
+            };
+            let pcard = UiRect::new(pad, y, w - pad, (y + pc_card_h).min(bbar_y0 - dp(10)));
+            cv.fill_round_card(pcard, C_CARD, C_BORDER, dp(16) as f32);
+            cv.draw_text_ttf(
+                &mut ui.font,
+                pad + dp(16),
+                y + dp(12),
+                "Target PC Address",
+                fs_h2,
+                true,
+                C_TEXT,
+            );
+
+            if let Some(dip) = ui.discovered_ip {
+                let db = UiRect::new(pad + dp(16), y + dp(40), w - pad - dp(16), y + dp(78));
+                cv.fill_round_card(db, C_MINT_DIM, C_MINT, dp(10) as f32);
+                cv.draw_text_centered_ttf(
+                    &mut ui.font,
+                    db,
+                    &format!("Connect Found PC  ·  {dip}:{}", ui.discovered_port),
+                    fs_body,
+                    true,
+                    C_TEXT,
+                );
+                ui.zones.push((db, TouchAction::ConnectDiscovered));
+            } else {
+                cv.draw_text_ttf(
+                    &mut ui.font,
+                    pad + dp(16),
+                    y + dp(48),
+                    "Listening for LAN / USB PC beacons, or enter IP below:",
+                    fs_sub,
+                    false,
+                    C_MUTED,
+                );
+            }
+
+            let ip_y = y + dp(88);
+            let k_btn_w = dp(80);
+            let ip_box = UiRect::new(pad + dp(16), ip_y, w - pad - dp(24) - k_btn_w, ip_y + dp(40));
+            let k_btn = UiRect::new(ip_box.x1 + dp(8), ip_y, w - pad - dp(16), ip_y + dp(40));
+            let kp_open = ui.keypad == KeypadTarget::PcAddr;
+            cv.fill_round_card(
+                ip_box,
+                C_NAV,
+                if kp_open { C_INDIGO } else { C_BORDER },
+                dp(10) as f32,
+            );
+            let disp = if ui.addr_input.is_empty() {
+                "Tap to enter PC IP (e.g. 192.168.0.10)"
+            } else {
+                ui.addr_input.as_str()
+            };
+            cv.draw_text_ttf(
+                &mut ui.font,
+                ip_box.x0 + dp(12),
+                ip_box.y0 + dp(11),
+                disp,
+                fs_body,
+                false,
+                if ui.addr_input.is_empty() { C_MUTED } else { C_TEXT },
+            );
+            cv.fill_round_card(
+                k_btn,
+                if kp_open { C_INDIGO } else { C_SURFACE },
+                if kp_open { C_INDIGO } else { C_BORDER },
+                dp(10) as f32,
+            );
+            cv.draw_text_centered_ttf(
+                &mut ui.font,
+                k_btn,
+                if kp_open { "Done" } else { "Keypad" },
+                fs_sub,
+                true,
+                C_TEXT,
+            );
+            ui.zones.push((
+                ip_box,
+                if kp_open {
+                    TouchAction::CloseKeypad
+                } else {
+                    TouchAction::OpenKeypad(KeypadTarget::PcAddr)
+                },
+            ));
+            ui.zones.push((
+                k_btn,
+                if kp_open {
+                    TouchAction::CloseKeypad
+                } else {
+                    TouchAction::OpenKeypad(KeypadTarget::PcAddr)
+                },
+            ));
+
+            if kp_open {
+                draw_touch_keypad(&mut cv, ui, pad + dp(16), ip_y + dp(48), w - pad * 2 - dp(32), dp(126), dp(6), fs_body);
+            } else {
+                y += pc_card_h + dp(14);
+                // Card 3: Phone Local IP Addresses (Wi-Fi / USB / VPN)
+                let rem = bbar_y0 - y - dp(12);
+                if rem >= dp(76) {
+                    let icard = UiRect::new(pad, y, w - pad, y + dp(96).min(rem));
+                    cv.fill_round_card(icard, C_CARD, C_BORDER, dp(16) as f32);
+                    cv.draw_text_ttf(
+                        &mut ui.font,
+                        pad + dp(16),
+                        y + dp(12),
+                        "Your Phone IP Addresses",
+                        fs_h2,
+                        true,
+                        C_TEXT,
+                    );
+                    if ui.phone_ips.is_empty() {
+                        cv.draw_text_ttf(
+                            &mut ui.font,
+                            pad + dp(16),
+                            y + dp(42),
+                            "No active IPv4 network detected",
+                            fs_body,
+                            false,
+                            C_MUTED,
+                        );
+                    } else {
+                        let summary: Vec<String> = ui
+                            .phone_ips
+                            .iter()
+                            .take(3)
+                            .map(|(k, ip)| format!("{k}: {ip}"))
+                            .collect();
+                        cv.draw_text_ttf(
+                            &mut ui.font,
+                            pad + dp(16),
+                            y + dp(42),
+                            &summary.join("   ·   "),
+                            fs_body,
+                            true,
+                            C_MINT,
+                        );
+                        cv.draw_text_ttf(
+                            &mut ui.font,
+                            pad + dp(16),
+                            y + dp(66),
+                            "Enter this IP on your PC app to connect from PC",
+                            fs_sub,
+                            false,
+                            C_MUTED,
+                        );
+                    }
                 }
             }
         }
-    } else {
-        // SETTINGS TAB
-        let p_card_h = sc * 60;
-        let p_card = UiRect::new(pad, y, w - pad, y + p_card_h);
-        cv.fill_round_card(p_card, C_CARD, C_BORDER, sc * 4);
-        cv.draw_text(pad * 2, y + sc * 5, "POWER & AUDIO PROFILE", sc, C_TEXT);
 
-        let modes = [
-            (0, "ECO 24KHZ ADPCM 96K + DTX"),
-            (1, "STANDARD 48KHZ PCM16 + DTX"),
-            (2, "LOW LATENCY 48KHZ 5MS"),
-        ];
-        for (idx, (m_val, lbl)) in modes.iter().enumerate() {
-            let my = y + sc * 15 + (idx as i32) * (sc * 14);
-            let mrc = UiRect::new(pad * 2, my, w - pad * 2, my + sc * 12);
-            let active = ui.power_mode == *m_val;
-            cv.fill_round_card(
-                mrc,
-                if active { C_ACCENT_DARK } else { C_BTN },
-                if active { C_ACCENT } else { C_BORDER },
-                sc * 3,
+        MobileTab::Audio => {
+            // Card 1: Audio Quality & Battery Profile
+            let c1_h = dp(208);
+            cv.fill_round_card(UiRect::new(pad, y, w - pad, y + c1_h), C_CARD, C_BORDER, dp(16) as f32);
+            cv.draw_text_ttf(&mut ui.font, pad + dp(16), y + dp(14), "Quality & Power Profile", fs_h2, true, C_TEXT);
+
+            let modes = [
+                (0, "Eco Battery Saver", "24 kHz · 4:1 ADPCM · 96 kbps · 20 ms bursts"),
+                (1, "Standard Balanced", "48 kHz · 16-bit PCM · 768 kbps · 10 ms"),
+                (2, "Ultra-Low Latency", "48 kHz · 16-bit PCM · 5 ms Fast-Path"),
+            ];
+            for (idx, (mv, title, sub)) in modes.iter().enumerate() {
+                let my = y + dp(46) + (idx as i32) * dp(52);
+                let rc = UiRect::new(pad + dp(16), my, w - pad - dp(16), my + dp(44));
+                let active = ui.power_mode == *mv;
+                cv.fill_round_card(
+                    rc,
+                    if active { C_INDIGO_DIM } else { C_SURFACE },
+                    if active { C_INDIGO } else { C_BORDER },
+                    dp(11) as f32,
+                );
+                cv.draw_text_ttf(&mut ui.font, rc.x0 + dp(14), rc.y0 + dp(6), title, fs_body, true, C_TEXT);
+                cv.draw_text_ttf(&mut ui.font, rc.x0 + dp(14), rc.y0 + dp(24), sub, fs_sub, false, C_MUTED);
+                ui.zones.push((rc, TouchAction::SetPowerMode(*mv)));
+            }
+            y += c1_h + dp(14);
+
+            // Card 2: Draggable Gain & Noise Gate Sliders
+            let c2_h = dp(168);
+            cv.fill_round_card(UiRect::new(pad, y, w - pad, y + c2_h), C_CARD, C_BORDER, dp(16) as f32);
+            cv.draw_text_ttf(
+                &mut ui.font,
+                pad + dp(16),
+                y + dp(14),
+                &format!("Microphone Gain:  {}%", ui.gain_pct),
+                fs_body,
+                true,
+                C_TEXT,
             );
-            cv.draw_text_centered(mrc, lbl, (sc - 1).max(2), C_TEXT);
-            ui.zones.push((mrc, TouchAction::SetPowerMode(*m_val)));
+            let vol_rc = UiRect::new(pad + dp(16), y + dp(40), w - pad - dp(16), y + dp(74));
+            ui.vol_rect = vol_rc;
+            cv.slider(vol_rc, ((ui.gain_pct - 25) as f32) / 275.0, C_INDIGO, C_NAV, C_BORDER);
+            ui.zones.push((vol_rc, TouchAction::Drag(DragSlider::Volume)));
+
+            cv.draw_text_ttf(
+                &mut ui.font,
+                pad + dp(16),
+                y + dp(88),
+                &format!("DTX Silence Gate Threshold:  {}", ui.gate_peak),
+                fs_body,
+                true,
+                C_TEXT,
+            );
+            let gate_rc = UiRect::new(pad + dp(16), y + dp(114), w - pad - dp(16), y + dp(148));
+            ui.gate_rect = gate_rc;
+            cv.slider(gate_rc, (ui.gate_peak as f32) / 1500.0, C_MINT, C_NAV, C_BORDER);
+            ui.zones.push((gate_rc, TouchAction::Drag(DragSlider::Gate)));
+            y += c2_h + dp(14);
+
+            // Card 3: Audio Hardware Switches
+            let c3_h = dp(132);
+            cv.fill_round_card(UiRect::new(pad, y, w - pad, y + c3_h), C_CARD, C_BORDER, dp(16) as f32);
+            draw_mobile_toggle_row(
+                &mut cv,
+                ui,
+                pad + dp(16),
+                y + dp(14),
+                w - pad * 2 - dp(32),
+                dp(48),
+                "Hardware Voice DSP (AEC / NS)",
+                "Low-power SoC echo & noise reduction",
+                ui.voice_dsp,
+                TouchAction::ToggleVoiceDsp,
+                fs_body,
+                fs_sub,
+            );
+            draw_mobile_toggle_row(
+                &mut cv,
+                ui,
+                pad + dp(16),
+                y + dp(70),
+                w - pad * 2 - dp(32),
+                dp(48),
+                "DTX Radio-Sleep on Silence",
+                "Skip silent UDP bursts to save battery",
+                ui.dtx_enabled,
+                TouchAction::ToggleDtxSleep,
+                fs_body,
+                fs_sub,
+            );
         }
-        y += p_card_h + pad;
 
-        // DSP & Screen-Off Battery Card
-        let d_card_h = sc * 74;
-        let d_card = UiRect::new(pad, y, w - pad, y + d_card_h);
-        cv.fill_round_card(d_card, C_CARD, C_BORDER, sc * 4);
-        cv.draw_text(pad * 2, y + sc * 5, "HARDWARE DSP & SCREEN-OFF", sc, C_TEXT);
+        MobileTab::Settings => {
+            // Card 1: Personal Startup & Connection Preferences
+            let c1_h = dp(200);
+            cv.fill_round_card(UiRect::new(pad, y, w - pad, y + c1_h), C_CARD, C_BORDER, dp(16) as f32);
+            cv.draw_text_ttf(&mut ui.font, pad + dp(16), y + dp(14), "Behavior & Power Preferences", fs_h2, true, C_TEXT);
 
-        let dsp_rc = UiRect::new(pad * 2, y + sc * 15, w - pad * 2, y + sc * 27);
-        cv.fill_round_card(
-            dsp_rc,
-            if ui.voice_dsp { C_ACCENT_DARK } else { C_BTN },
-            if ui.voice_dsp { C_ACCENT } else { C_BORDER },
-            sc * 3,
-        );
-        cv.draw_text_centered(
-            dsp_rc,
-            if ui.voice_dsp {
-                "HW VOICE DSP (AEC/NS): ON"
+            draw_mobile_toggle_row(
+                &mut cv,
+                ui,
+                pad + dp(16),
+                y + dp(46),
+                w - pad * 2 - dp(32),
+                dp(46),
+                "Auto-Start Mic on App Launch",
+                "Connect to last saved PC on launch",
+                ui.auto_start_on_launch,
+                TouchAction::ToggleAutoStart,
+                fs_body,
+                fs_sub,
+            );
+            draw_mobile_toggle_row(
+                &mut cv,
+                ui,
+                pad + dp(16),
+                y + dp(96),
+                w - pad * 2 - dp(32),
+                dp(46),
+                "Allow 1-Click Connect from PC",
+                "Accept incoming invites from PC app",
+                ui.auto_accept_pc,
+                TouchAction::ToggleAutoAccept,
+                fs_body,
+                fs_sub,
+            );
+            draw_mobile_toggle_row(
+                &mut cv,
+                ui,
+                pad + dp(16),
+                y + dp(146),
+                w - pad * 2 - dp(32),
+                dp(46),
+                "Screen-Off CPU Wake Lock",
+                "Keep mic active with screen turned off",
+                ui.use_wakelock,
+                TouchAction::ToggleWakeLock,
+                fs_body,
+                fs_sub,
+            );
+            y += c1_h + dp(14);
+
+            // Card 2: Security PIN & Screen-Off Battery Whitelist
+            let pin_open = ui.keypad == KeypadTarget::Pin;
+            let c2_h = if pin_open { dp(288) } else { dp(166) };
+            cv.fill_round_card(UiRect::new(pad, y, w - pad, (y + c2_h).min(bbar_y0 - dp(10))), C_CARD, C_BORDER, dp(16) as f32);
+            cv.draw_text_ttf(&mut ui.font, pad + dp(16), y + dp(14), "Security PIN & Background Battery", fs_h2, true, C_TEXT);
+
+            let pin_box = UiRect::new(pad + dp(16), y + dp(46), w - pad - dp(104), y + dp(86));
+            let pin_btn = UiRect::new(pin_box.x1 + dp(8), y + dp(46), w - pad - dp(16), y + dp(86));
+            cv.fill_round_card(pin_box, C_NAV, if pin_open { C_INDIGO } else { C_BORDER }, dp(10) as f32);
+            let p_str = if ui.pin_input.is_empty() || ui.pin_input == "0" {
+                "PIN: Disabled (Tap to set)"
             } else {
-                "HW VOICE DSP: OFF (RAW MIC)"
-            },
-            (sc - 1).max(2),
-            C_TEXT,
-        );
-        ui.zones.push((dsp_rc, TouchAction::ToggleVoiceDsp));
+                ui.pin_input.as_str()
+            };
+            cv.draw_text_ttf(
+                &mut ui.font,
+                pin_box.x0 + dp(12),
+                pin_box.y0 + dp(11),
+                p_str,
+                fs_body,
+                false,
+                if ui.pin_input.is_empty() { C_MUTED } else { C_TEXT },
+            );
+            cv.fill_round_card(pin_btn, if pin_open { C_INDIGO } else { C_SURFACE }, if pin_open { C_INDIGO } else { C_BORDER }, dp(10) as f32);
+            cv.draw_text_centered_ttf(&mut ui.font, pin_btn, if pin_open { "Save" } else { "Edit PIN" }, fs_sub, true, C_TEXT);
+            ui.zones.push((
+                pin_box,
+                if pin_open { TouchAction::CloseKeypad } else { TouchAction::OpenKeypad(KeypadTarget::Pin) },
+            ));
+            ui.zones.push((
+                pin_btn,
+                if pin_open { TouchAction::CloseKeypad } else { TouchAction::OpenKeypad(KeypadTarget::Pin) },
+            ));
 
-        let auto_rc = UiRect::new(pad * 2, y + sc * 30, w - pad * 2, y + sc * 42);
-        cv.fill_round_card(
-            auto_rc,
-            if ui.auto_accept { C_ACCENT_DARK } else { C_BTN },
-            if ui.auto_accept { C_ACCENT } else { C_BORDER },
-            sc * 3,
-        );
-        cv.draw_text_centered(
-            auto_rc,
-            if ui.auto_accept {
-                "PC 1-CLICK AUTO-CONNECT: ON"
+            if pin_open {
+                draw_touch_keypad(&mut cv, ui, pad + dp(16), y + dp(94), w - pad * 2 - dp(32), dp(126), dp(6), fs_body);
             } else {
-                "PC 1-CLICK AUTO-CONNECT: OFF"
-            },
-            (sc - 1).max(2),
-            C_TEXT,
-        );
-        ui.zones.push((auto_rc, TouchAction::ToggleAutoAccept));
+                let bat_rc = UiRect::new(pad + dp(16), y + dp(104), w - pad - dp(16), y + dp(148));
+                cv.fill_round_card(
+                    bat_rc,
+                    if ui.battery_ok { C_MINT_DIM } else { C_SURFACE },
+                    if ui.battery_ok { C_MINT } else { C_AMBER },
+                    dp(11) as f32,
+                );
+                cv.draw_text_centered_ttf(
+                    &mut ui.font,
+                    bat_rc,
+                    if ui.battery_ok {
+                        "Screen-Off Battery: Unrestricted (OK)"
+                    } else {
+                        "Allow Unrestricted Background Battery"
+                    },
+                    fs_body,
+                    true,
+                    C_TEXT,
+                );
+                ui.zones.push((bat_rc, TouchAction::RequestBatteryUnrestricted));
+            }
+        }
+    }
 
-        let gy = y + sc * 45;
-        let gm = UiRect::new(pad * 2, gy, pad * 2 + sc * 18, gy + sc * 11);
-        let gp = UiRect::new(w - pad * 2 - sc * 18, gy, w - pad * 2, gy + sc * 11);
-        let gl = UiRect::new(gm.x1 + sc * 2, gy, gp.x0 - sc * 2, gy + sc * 11);
-        cv.fill_round_card(gm, C_BTN, C_BORDER, sc * 2);
-        cv.draw_text_centered(gm, "-", sc, C_TEXT);
-        cv.fill_round_card(gp, C_BTN, C_BORDER, sc * 2);
-        cv.draw_text_centered(gp, "+", sc, C_TEXT);
-        cv.draw_text_centered(
-            gl,
-            &format!("DTX GATE: {}", ui.gate_peak),
-            (sc - 1).max(2),
-            C_TEXT,
-        );
-        ui.zones.push((gm, TouchAction::GateDelta(-40)));
-        ui.zones.push((gp, TouchAction::GateDelta(40)));
+    // Bottom Navigation Bar (3 Modern Tabs: Connect | Audio | Settings)
+    cv.fill_rect(UiRect::new(0, bbar_y0, w, h), C_NAV);
+    cv.fill_rect(UiRect::new(0, bbar_y0, w, bbar_y0 + 2), C_BORDER);
 
-        let bat_rc = UiRect::new(pad * 2, y + sc * 59, w - pad * 2, y + sc * 71);
-        cv.fill_round_card(
-            bat_rc,
-            if ui.battery_ok { C_ACCENT_DARK } else { C_BTN },
-            if ui.battery_ok { C_ACCENT } else { C_WARN },
-            sc * 3,
+    let btabs = [
+        (MobileTab::Connect, "Connect"),
+        (MobileTab::Audio, "Audio"),
+        (MobileTab::Settings, "Settings"),
+    ];
+    let col_w = (w - pad * 2) / 3;
+    for (idx, (t, lbl)) in btabs.iter().enumerate() {
+        let bx = pad + (idx as i32) * col_w;
+        let rc = UiRect::new(bx + dp(4), bbar_y0 + dp(10), bx + col_w - dp(4), bbar_y0 + bbar_h - dp(10));
+        let active = ui.tab == *t;
+        if active {
+            cv.fill_round_card(rc, C_INDIGO_DIM, C_INDIGO, dp(12) as f32);
+        }
+        cv.draw_text_centered_ttf(
+            &mut ui.font,
+            rc,
+            lbl,
+            fs_body,
+            active,
+            if active { C_TEXT } else { C_MUTED },
         );
-        cv.draw_text_centered(
-            bat_rc,
-            if ui.battery_ok {
-                "SCREEN-OFF BATTERY: UNRESTRICTED"
-            } else {
-                "ALLOW UNRESTRICTED BATTERY"
-            },
-            (sc - 1).max(2),
-            C_TEXT,
-        );
-        ui.zones.push((bat_rc, TouchAction::RequestBatteryUnrestricted));
+        ui.zones.push((rc, TouchAction::Tab(*t)));
     }
 
     let _ = ANativeWindow_unlockAndPost(win);
 }
 
-unsafe fn handle_touch(x: i32, y: i32, ui: &mut AppUiModel) {
-    let hit = ui
-        .zones
-        .iter()
-        .find(|(rc, _)| rc.contains(x, y))
-        .map(|(_, a)| *a);
-    let Some(act) = hit else {
+fn draw_mobile_toggle_row(
+    cv: &mut FrameCanvas<'_>,
+    ui: &mut AppUiModel,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    title: &str,
+    sub: &str,
+    on: bool,
+    act: TouchAction,
+    fs_body: u16,
+    fs_sub: u16,
+) {
+    let sw_w = (h * 11) / 10;
+    let sw_h = (h * 6) / 10;
+    let sw_rc = UiRect::new(x + w - sw_w, y + (h - sw_h) / 2, x + w, y + (h + sw_h) / 2);
+    cv.draw_text_ttf(&mut ui.font, x, y + 4, title, fs_body, true, C_TEXT);
+    cv.draw_text_ttf(&mut ui.font, x, y + (h / 2) + 2, sub, fs_sub, false, C_MUTED);
+    cv.toggle_switch(sw_rc, on, C_INDIGO, C_SURFACE, C_BORDER);
+    ui.zones.push((UiRect::new(x, y, x + w, y + h), act));
+}
+
+fn draw_touch_keypad(
+    cv: &mut FrameCanvas<'_>,
+    ui: &mut AppUiModel,
+    x0: i32,
+    y0: i32,
+    total_w: i32,
+    total_h: i32,
+    gap: i32,
+    fs: u16,
+) {
+    let keys: [[(&str, TouchAction); 4]; 4] = [
+        [
+            ("1", TouchAction::KeyChar('1')),
+            ("2", TouchAction::KeyChar('2')),
+            ("3", TouchAction::KeyChar('3')),
+            ("Del", TouchAction::KeyBackspace),
+        ],
+        [
+            ("4", TouchAction::KeyChar('4')),
+            ("5", TouchAction::KeyChar('5')),
+            ("6", TouchAction::KeyChar('6')),
+            ("Clr", TouchAction::KeyClear),
+        ],
+        [
+            ("7", TouchAction::KeyChar('7')),
+            ("8", TouchAction::KeyChar('8')),
+            ("9", TouchAction::KeyChar('9')),
+            (":", TouchAction::KeyChar(':')),
+        ],
+        [
+            (".", TouchAction::KeyChar('.')),
+            ("0", TouchAction::KeyChar('0')),
+            ("192.", TouchAction::KeyChar('L')),
+            ("OK", TouchAction::CloseKeypad),
+        ],
+    ];
+    let kw = (total_w - gap * 3) / 4;
+    let kh = (total_h - gap * 3) / 4;
+    for (r, row) in keys.iter().enumerate() {
+        for (c, (lbl, act)) in row.iter().enumerate() {
+            let kx = x0 + (c as i32) * (kw + gap);
+            let ky = y0 + (r as i32) * (kh + gap);
+            let krc = UiRect::new(kx, ky, kx + kw, ky + kh);
+            let is_ok = *lbl == "OK";
+            cv.fill_round_card(
+                krc,
+                if is_ok { C_INDIGO } else { C_SURFACE },
+                if is_ok { C_INDIGO } else { C_BORDER },
+                (kh as f32) * 0.28,
+            );
+            cv.draw_text_centered_ttf(&mut ui.font, krc, lbl, fs, true, C_TEXT);
+            ui.zones.push((krc, *act));
+        }
+    }
+}
+
+fn apply_mobile_slider(ui: &mut AppUiModel, which: DragSlider, x: i32) {
+    match which {
+        DragSlider::Volume => {
+            let span = ui.vol_rect.w().max(1);
+            let rel = (x - ui.vol_rect.x0).clamp(0, span);
+            ui.gain_pct = 25 + ((rel * 275) / span);
+            set_gain_and_gate_internal(ui.gain_pct, ui.gate_peak);
+        }
+        DragSlider::Gate => {
+            let span = ui.gate_rect.w().max(1);
+            let rel = (x - ui.gate_rect.x0).clamp(0, span);
+            ui.gate_peak = (rel * 1500) / span;
+            set_gain_and_gate_internal(ui.gain_pct, ui.gate_peak);
+        }
+        DragSlider::None => {}
+    }
+}
+
+unsafe fn start_stream_with_ui(ui: &AppUiModel, ip: Ipv4Addr, port: u16) {
+    if !os_ensure_mic_permission() {
         return;
-    };
+    }
+    if ui.use_wakelock {
+        os_set_wakelock(true);
+    }
+    set_dtx_enabled_internal(ui.dtx_enabled);
+    if start_engine(
+        ip,
+        port,
+        ui.pin_u32(),
+        PowerMode::from_i32(ui.power_mode),
+        ui.voice_dsp,
+    )
+    .is_err()
+    {
+        os_set_wakelock(false);
+    }
+}
+
+unsafe fn handle_touch_down(x: i32, y: i32, ui: &mut AppUiModel) {
+    let hit = ui.zones.iter().find(|(rc, _)| rc.contains(x, y)).map(|(_, a)| *a);
+    let Some(act) = hit else { return; };
 
     match act {
         TouchAction::Tab(t) => {
             ui.tab = t;
+            ui.keypad = KeypadTarget::None;
             if t == MobileTab::Settings {
                 ui.battery_ok = os_is_battery_unrestricted();
             }
@@ -1169,17 +1463,10 @@ unsafe fn handle_touch(x: i32, y: i32, ui: &mut AppUiModel) {
             if SHARED.running.load(Ordering::Relaxed) {
                 stop_engine();
                 os_set_wakelock(false);
-            } else if os_ensure_mic_permission() {
-                if let Some((ip, port)) = ui.parse_addr() {
-                    os_set_wakelock(true);
-                    if start_engine(ip, port, 0, PowerMode::from_i32(ui.power_mode), ui.voice_dsp)
-                        .is_err()
-                    {
-                        os_set_wakelock(false);
-                    }
-                } else {
-                    ui.keypad_open = true;
-                }
+            } else if let Some((ip, port)) = ui.parse_addr() {
+                start_stream_with_ui(ui, ip, port);
+            } else {
+                ui.keypad = KeypadTarget::PcAddr;
             }
         }
         TouchAction::ToggleMute => {
@@ -1190,48 +1477,38 @@ unsafe fn handle_touch(x: i32, y: i32, ui: &mut AppUiModel) {
             if let Some(ip) = ui.discovered_ip {
                 ui.addr_input = format!("{ip}:{}", ui.discovered_port);
                 ui.save();
-                if os_ensure_mic_permission() {
-                    os_set_wakelock(true);
-                    if start_engine(
-                        ip,
-                        ui.discovered_port,
-                        0,
-                        PowerMode::from_i32(ui.power_mode),
-                        ui.voice_dsp,
-                    )
-                    .is_err()
-                    {
-                        os_set_wakelock(false);
-                    }
-                }
+                start_stream_with_ui(ui, ip, ui.discovered_port);
             }
         }
-        TouchAction::ToggleKeypad => {
-            ui.keypad_open = !ui.keypad_open;
-            if !ui.keypad_open {
-                ui.save();
-            }
-        }
-        TouchAction::KeyChar('T') => {
-            if ui.addr_input.len() <= 18 {
-                ui.addr_input.push_str("100.");
-            }
-        }
-        TouchAction::KeyChar(c) => {
-            if ui.addr_input.len() < 21 {
-                ui.addr_input.push(c);
-            }
-        }
-        TouchAction::KeyBackspace => {
-            ui.addr_input.pop();
-        }
-        TouchAction::KeyClear => {
-            ui.addr_input.clear();
-        }
-        TouchAction::GainDelta(d) => {
-            ui.gain_pct = (ui.gain_pct + d).clamp(25, 300);
-            set_gain_and_gate_internal(ui.gain_pct, ui.gate_peak);
+        TouchAction::OpenKeypad(target) => ui.keypad = target,
+        TouchAction::CloseKeypad => {
+            ui.keypad = KeypadTarget::None;
             ui.save();
+            start_discovery_internal(ui.pin_u32());
+        }
+        TouchAction::KeyChar('L') => {
+            if ui.keypad == KeypadTarget::PcAddr && ui.addr_input.len() <= 17 {
+                ui.addr_input.push_str("192.168.");
+            }
+        }
+        TouchAction::KeyChar(c) => match ui.keypad {
+            KeypadTarget::PcAddr if ui.addr_input.len() < 21 => ui.addr_input.push(c),
+            KeypadTarget::Pin if c.is_ascii_digit() && ui.pin_input.len() < 8 => ui.pin_input.push(c),
+            _ => {}
+        },
+        TouchAction::KeyBackspace => match ui.keypad {
+            KeypadTarget::PcAddr => { ui.addr_input.pop(); }
+            KeypadTarget::Pin => { ui.pin_input.pop(); }
+            KeypadTarget::None => {}
+        },
+        TouchAction::KeyClear => match ui.keypad {
+            KeypadTarget::PcAddr => ui.addr_input.clear(),
+            KeypadTarget::Pin => ui.pin_input.clear(),
+            KeypadTarget::None => {}
+        },
+        TouchAction::Drag(which) => {
+            ui.dragging = which;
+            apply_mobile_slider(ui, which, x);
         }
         TouchAction::SetPowerMode(m) => {
             ui.power_mode = m;
@@ -1241,13 +1518,24 @@ unsafe fn handle_touch(x: i32, y: i32, ui: &mut AppUiModel) {
             ui.voice_dsp = !ui.voice_dsp;
             ui.save();
         }
-        TouchAction::ToggleAutoAccept => {
-            ui.auto_accept = !ui.auto_accept;
+        TouchAction::ToggleDtxSleep => {
+            ui.dtx_enabled = !ui.dtx_enabled;
+            set_dtx_enabled_internal(ui.dtx_enabled);
             ui.save();
         }
-        TouchAction::GateDelta(d) => {
-            ui.gate_peak = (ui.gate_peak + d).clamp(0, 2000);
-            set_gain_and_gate_internal(ui.gain_pct, ui.gate_peak);
+        TouchAction::ToggleAutoStart => {
+            ui.auto_start_on_launch = !ui.auto_start_on_launch;
+            ui.save();
+        }
+        TouchAction::ToggleAutoAccept => {
+            ui.auto_accept_pc = !ui.auto_accept_pc;
+            ui.save();
+        }
+        TouchAction::ToggleWakeLock => {
+            ui.use_wakelock = !ui.use_wakelock;
+            if SHARED.running.load(Ordering::Relaxed) {
+                os_set_wakelock(ui.use_wakelock);
+            }
             ui.save();
         }
         TouchAction::RequestBatteryUnrestricted => {
@@ -1262,13 +1550,11 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
 
     let handles = HANDLES.get().unwrap();
     let mut ui = AppUiModel::load(handles.data_dir.clone());
-    let (ts, lan) = detect_phone_ips();
-    ui.phone_ts_ip = ts;
-    ui.phone_lan_ip = lan;
+    ui.phone_ips = detect_phone_ips();
     ui.battery_ok = os_is_battery_unrestricted();
     let _ = os_ensure_mic_permission();
 
-    start_discovery_internal(0);
+    start_discovery_internal(ui.pin_u32());
 
     let mut cur_win: *mut ANativeWindow = null_mut();
     let mut cur_input: *mut AInputQueue = null_mut();
@@ -1276,10 +1562,14 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     let mut dirty = true;
 
     loop {
-        // Power-critical timeout policy:
-        // - Screen OFF / hidden (`!visible` or `cur_win.is_null()`): `-1` (infinite kernel epoll sleep, 0.00% UI CPU!)
-        // - Visible & streaming: `80` ms (~12.5 Hz smooth VU meter)
-        // - Visible & idle (listening for PC discovery): `500` ms (2 Hz ultra-low wakeup)
+        if ui.auto_start_on_launch && !ui.did_auto_start {
+            ui.did_auto_start = true;
+            if let Some((ip, port)) = ui.parse_addr() {
+                start_stream_with_ui(&ui, ip, port);
+                dirty = true;
+            }
+        }
+
         let timeout_ms = if !visible || cur_win.is_null() {
             -1
         } else if dirty {
@@ -1298,11 +1588,9 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                 match cmd_byte {
                     x if x == AppCmd::Start as u8 => {
                         visible = true;
-                        let (ts2, lan2) = detect_phone_ips();
-                        ui.phone_ts_ip = ts2;
-                        ui.phone_lan_ip = lan2;
+                        ui.phone_ips = detect_phone_ips();
                         ui.battery_ok = os_is_battery_unrestricted();
-                        start_discovery_internal(0);
+                        start_discovery_internal(ui.pin_u32());
                         dirty = true;
                     }
                     x if x == AppCmd::Stop as u8 => {
@@ -1330,12 +1618,8 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         if !cur_win.is_null() {
                             ANativeWindow_release(cur_win);
                         }
-                        let w_ptr = *handles
-                            .pending_window
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                        cur_win = *handles.pending_window.lock().unwrap_or_else(|e| e.into_inner())
                             as *mut ANativeWindow;
-                        cur_win = w_ptr;
                         if !cur_win.is_null() {
                             ANativeWindow_setBuffersGeometry(cur_win, 0, 0, WINDOW_FORMAT_RGBA_8888);
                             visible = true;
@@ -1353,19 +1637,10 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         if !cur_input.is_null() {
                             AInputQueue_detachLooper(cur_input);
                         }
-                        cur_input = *handles
-                            .pending_input
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                        cur_input = *handles.pending_input.lock().unwrap_or_else(|e| e.into_inner())
                             as *mut AInputQueue;
                         if !cur_input.is_null() {
-                            AInputQueue_attachLooper(
-                                cur_input,
-                                looper,
-                                IDENT_INPUT,
-                                null(),
-                                null_mut(),
-                            );
+                            AInputQueue_attachLooper(cur_input, looper, IDENT_INPUT, null(), null_mut());
                         }
                     }
                     x if x == AppCmd::InputLost as u8 => {
@@ -1375,9 +1650,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         }
                         signal_sync_ack();
                     }
-                    x if x == AppCmd::Redraw as u8 => {
-                        dirty = true;
-                    }
+                    x if x == AppCmd::Redraw as u8 => dirty = true,
                     _ => {}
                 }
             }
@@ -1390,11 +1663,24 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                 let mut handled = 0;
                 if AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION {
                     let action = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
-                    if action == AMOTION_EVENT_ACTION_DOWN {
-                        let tx = AMotionEvent_getX(ev, 0) as i32;
-                        let ty = AMotionEvent_getY(ev, 0) as i32;
-                        handle_touch(tx, ty, &mut ui);
-                        dirty = true;
+                    let tx = AMotionEvent_getX(ev, 0) as i32;
+                    let ty = AMotionEvent_getY(ev, 0) as i32;
+                    match action {
+                        AMOTION_EVENT_ACTION_DOWN => {
+                            handle_touch_down(tx, ty, &mut ui);
+                            dirty = true;
+                        }
+                        AMOTION_EVENT_ACTION_MOVE if ui.dragging != DragSlider::None => {
+                            let which = ui.dragging;
+                            apply_mobile_slider(&mut ui, which, tx);
+                            dirty = true;
+                        }
+                        AMOTION_EVENT_ACTION_UP if ui.dragging != DragSlider::None => {
+                            ui.dragging = DragSlider::None;
+                            ui.save();
+                            dirty = true;
+                        }
+                        _ => {}
                     }
                     handled = 1;
                 }
@@ -1402,28 +1688,14 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             }
         }
 
-        // Poll PC discovery & remote stop
         if let Some((is_invite, port, ip)) = poll_discovery_internal() {
             ui.discovered_ip = Some(ip);
             ui.discovered_port = port;
             if ui.addr_input.is_empty() {
                 ui.addr_input = format!("{ip}:{port}");
             }
-            if is_invite && ui.auto_accept && !SHARED.running.load(Ordering::Relaxed) {
-                if os_ensure_mic_permission() {
-                    os_set_wakelock(true);
-                    if start_engine(
-                        ip,
-                        port,
-                        0,
-                        PowerMode::from_i32(ui.power_mode),
-                        ui.voice_dsp,
-                    )
-                    .is_err()
-                    {
-                        os_set_wakelock(false);
-                    }
-                }
+            if is_invite && ui.auto_accept_pc && !SHARED.running.load(Ordering::Relaxed) {
+                start_stream_with_ui(&ui, ip, port);
             }
             dirty = true;
         }
@@ -1443,20 +1715,15 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
 }
 
 // ============================================================================
-// `ANativeActivity` Lifecycle Callbacks & Sole Entrypoint
+// `ANativeActivity` Callbacks & Entrypoint
 // ============================================================================
 
-unsafe extern "C" fn cb_on_start(_act: *mut ANativeActivity) {
-    post_cmd(AppCmd::Start);
-}
-
-unsafe extern "C" fn cb_on_stop(_act: *mut ANativeActivity) {
-    post_cmd(AppCmd::Stop);
-}
-
-unsafe extern "C" fn cb_on_destroy(_act: *mut ANativeActivity) {
-    post_cmd_and_wait(AppCmd::Destroy);
-}
+unsafe extern "C" fn cb_on_start(_act: *mut ANativeActivity) { post_cmd(AppCmd::Start); }
+unsafe extern "C" fn cb_on_stop(_act: *mut ANativeActivity) { post_cmd(AppCmd::Stop); }
+unsafe extern "C" fn cb_on_destroy(_act: *mut ANativeActivity) { post_cmd_and_wait(AppCmd::Destroy); }
+unsafe extern "C" fn cb_on_window_redraw(_act: *mut ANativeActivity, _win: *mut ANativeWindow) { post_cmd(AppCmd::Redraw); }
+unsafe extern "C" fn cb_on_window_destroyed(_act: *mut ANativeActivity, _win: *mut ANativeWindow) { post_cmd_and_wait(AppCmd::WindowLost); }
+unsafe extern "C" fn cb_on_input_destroyed(_act: *mut ANativeActivity, _q: *mut AInputQueue) { post_cmd_and_wait(AppCmd::InputLost); }
 
 unsafe extern "C" fn cb_on_window_created(_act: *mut ANativeActivity, win: *mut ANativeWindow) {
     if !win.is_null() {
@@ -1468,23 +1735,11 @@ unsafe extern "C" fn cb_on_window_created(_act: *mut ANativeActivity, win: *mut 
     }
 }
 
-unsafe extern "C" fn cb_on_window_redraw(_act: *mut ANativeActivity, _win: *mut ANativeWindow) {
-    post_cmd(AppCmd::Redraw);
-}
-
-unsafe extern "C" fn cb_on_window_destroyed(_act: *mut ANativeActivity, _win: *mut ANativeWindow) {
-    post_cmd_and_wait(AppCmd::WindowLost);
-}
-
 unsafe extern "C" fn cb_on_input_created(_act: *mut ANativeActivity, queue: *mut AInputQueue) {
     if let Some(h) = HANDLES.get() {
         *h.pending_input.lock().unwrap_or_else(|e| e.into_inner()) = queue as usize;
     }
     post_cmd(AppCmd::InputReady);
-}
-
-unsafe extern "C" fn cb_on_input_destroyed(_act: *mut ANativeActivity, _queue: *mut AInputQueue) {
-    post_cmd_and_wait(AppCmd::InputLost);
 }
 
 unsafe fn cstr_to_path(ptr: *const u8) -> PathBuf {
@@ -1495,8 +1750,7 @@ unsafe fn cstr_to_path(ptr: *const u8) -> PathBuf {
     while *ptr.add(len) != 0 {
         len += 1;
     }
-    let s = String::from_utf8_lossy(core::slice::from_raw_parts(ptr, len)).into_owned();
-    PathBuf::from(s)
+    PathBuf::from(String::from_utf8_lossy(core::slice::from_raw_parts(ptr, len)).into_owned())
 }
 
 #[no_mangle]

@@ -1,4 +1,4 @@
-//! Shared lock-free engine state, Tailscale/LAN/USB bidirectional discovery, and zero-allocation UDP receiver.
+//! Shared lock-free engine state, pure IP-based LAN/USB/VPN discovery, and zero-allocation UDP receiver.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::windows::io::AsRawSocket;
@@ -13,7 +13,7 @@ use micphone_core::protocol::{
 };
 use micphone_core::ringbuf::LockFreeJitterBuffer;
 
-use crate::tailscale::PeerDevice;
+use crate::net_if::LocalInterface;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 
@@ -26,34 +26,46 @@ pub struct DiscoveredPhone {
     pub ip: Ipv4Addr,
     pub transport: &'static str,
     pub app_ready: bool,
-    pub peer_online: bool,
+    pub saved: bool,
     pub last_seen_ms: u64,
 }
 
 static DISCOVERED_PHONES: OnceLock<Mutex<Vec<DiscoveredPhone>>> = OnceLock::new();
+static SUBNET_BROADCASTS: OnceLock<Mutex<Vec<Ipv4Addr>>> = OnceLock::new();
 
 fn phone_registry() -> &'static Mutex<Vec<DiscoveredPhone>> {
     DISCOVERED_PHONES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-pub fn seed_tailscale_peers(peers: &[PeerDevice]) {
-    let mut reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
-    for p in peers {
-        if !p.os.eq_ignore_ascii_case("android") && !p.os.eq_ignore_ascii_case("ios") {
-            continue;
+fn broadcast_registry() -> &'static Mutex<Vec<Ipv4Addr>> {
+    SUBNET_BROADCASTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn set_interface_broadcasts(ifaces: &[LocalInterface]) {
+    let mut list = broadcast_registry().lock().unwrap_or_else(|e| e.into_inner());
+    list.clear();
+    for i in ifaces {
+        if !list.contains(&i.broadcast) && i.broadcast != Ipv4Addr::BROADCAST {
+            list.push(i.broadcast);
         }
-        if let Some(existing) = reg.iter_mut().find(|d| d.ip == p.ip) {
-            existing.peer_online = p.online;
-            if existing.name.is_empty() {
-                existing.name = p.name.clone();
-            }
+    }
+}
+
+pub fn seed_saved_peers(saved_ips: &[String]) {
+    let mut reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
+    for raw in saved_ips {
+        let Ok(ip) = raw.trim().parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if let Some(existing) = reg.iter_mut().find(|d| d.ip == ip) {
+            existing.saved = true;
         } else {
             reg.push(DiscoveredPhone {
-                name: p.name.clone(),
-                ip: p.ip,
-                transport: "Tailscale",
+                name: format!("Saved Phone ({ip})"),
+                ip,
+                transport: classify_transport(ip),
                 app_ready: false,
-                peer_online: p.online,
+                saved: true,
                 last_seen_ms: 0,
             });
         }
@@ -68,18 +80,23 @@ pub fn list_discovered_phones() -> Vec<DiscoveredPhone> {
             d.app_ready = false;
         }
     }
-    reg.sort_by_key(|d| (!d.app_ready, !d.peer_online));
+    reg.sort_by_key(|d| (!d.app_ready, !d.saved));
     reg.clone()
 }
 
-fn classify_transport(ip: Ipv4Addr) -> &'static str {
+pub fn classify_transport(ip: Ipv4Addr) -> &'static str {
     let oct = ip.octets();
     if oct[0] == 100 && (64..=127).contains(&oct[1]) {
-        "Tailscale"
+        "VPN"
     } else if oct[0] == 192 && oct[1] == 168 && (oct[2] == 42 || oct[2] == 43 || oct[2] == 137) {
-        "USB/Hotspot"
+        "USB"
+    } else if (oct[0] == 192 && oct[1] == 168)
+        || oct[0] == 10
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+    {
+        "LAN"
     } else {
-        "Wi-Fi LAN"
+        "IP"
     }
 }
 
@@ -92,7 +109,6 @@ fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
             d.name = raw_name;
         }
         d.app_ready = true;
-        d.peer_online = true;
         d.last_seen_ms = now;
     } else {
         reg.push(DiscoveredPhone {
@@ -104,7 +120,7 @@ fn note_phone_ready(ip: Ipv4Addr, name_bytes: &[u8]) {
             ip,
             transport: classify_transport(ip),
             app_ready: true,
-            peer_online: true,
+            saved: false,
             last_seen_ms: now,
         });
     }
@@ -116,6 +132,9 @@ pub struct EngineState {
     pub pin: AtomicU32,
     pub gain_pct: AtomicU32,
     pub target_buffer_ms: AtomicU32,
+    pub noise_gate_permille: AtomicU32,
+    pub soft_limiter: AtomicBool,
+    pub use_iaudioclient3: AtomicBool,
     pub selected_device_idx: AtomicUsize,
     pub device_switch_seq: AtomicU32,
 
@@ -125,6 +144,7 @@ pub struct EngineState {
     pub client_last_seen_ms: AtomicU64,
     pub client_rtt_us: AtomicU32,
     pub client_mode: AtomicU32, // 0 = idle, 1 = PCM16, 2 = ADPCM4, 3 = DTX Silence, 4 = Muted
+    pub active_wasapi_ac3: AtomicBool,
 }
 
 pub static STATE: EngineState = EngineState {
@@ -133,6 +153,9 @@ pub static STATE: EngineState = EngineState {
     pin: AtomicU32::new(0),
     gain_pct: AtomicU32::new(100),
     target_buffer_ms: AtomicU32::new(25),
+    noise_gate_permille: AtomicU32::new(0),
+    soft_limiter: AtomicBool::new(true),
+    use_iaudioclient3: AtomicBool::new(true),
     selected_device_idx: AtomicUsize::new(0),
     device_switch_seq: AtomicU32::new(0),
 
@@ -142,6 +165,7 @@ pub static STATE: EngineState = EngineState {
     client_last_seen_ms: AtomicU64::new(0),
     client_rtt_us: AtomicU32::new(0),
     client_mode: AtomicU32::new(0),
+    active_wasapi_ac3: AtomicBool::new(false),
 };
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -187,7 +211,7 @@ pub fn client_connected() -> Option<(Ipv4Addr, u16, String, &'static str)> {
     ))
 }
 
-/// AudioRelay-style PC -> Phone connection trigger: invites phone at `target_ip` to start streaming to this PC.
+/// Sends a direct IP `ConnectInvite` packet to invite a phone at `target_ip` to stream to this PC.
 pub fn send_connect_invite(target_ip: Ipv4Addr, hostname: &str) {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         return;
@@ -212,7 +236,6 @@ pub fn send_connect_invite(target_ip: Ipv4Addr, hostname: &str) {
     }
 }
 
-/// Disconnects the currently streaming phone cleanly (AudioRelay Stop button behavior).
 pub fn disconnect_active_client() {
     if let Some((ip, cport, _, _)) = client_connected() {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
@@ -288,19 +311,25 @@ fn broadcast_idle_beacons(sock: &UdpSocket, host_slice: &[u8], port: u16, pin: u
     if n == 0 {
         return;
     }
-    // 1. LAN & USB Tethering subnet broadcast
+    // 1. Global + per-adapter subnet broadcast (discovers Wi-Fi LAN & USB Tethering phones automatically)
     let _ = sock.send_to(
         &pkt[..n],
         SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_UDP_PORT),
     );
-    // 2. Direct Tailscale unicast beacons to known mobile peers (since WireGuard doesn't forward 255.255.255.255!).
-    // Also send to AUDIO_SOURCE_UDP_PORT (48767) from our bound 48765 socket to punch Windows Firewall statefully!
+    let bcasts = broadcast_registry()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    for bcast in bcasts {
+        let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(bcast, DISCOVERY_UDP_PORT));
+    }
+
+    // 2. Direct unicast beacons to saved/recent phone IPs (works across VPN / Tailscale / routed networks
+    //    without any VPN CLI dependency, and punches Windows Firewall statefully on port 48767!)
     let peers = list_discovered_phones();
     for p in peers {
-        if p.peer_online {
-            let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, DISCOVERY_UDP_PORT));
-            let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, AUDIO_SOURCE_UDP_PORT));
-        }
+        let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, DISCOVERY_UDP_PORT));
+        let _ = sock.send_to(&pkt[..n], SocketAddrV4::new(p.ip, AUDIO_SOURCE_UDP_PORT));
     }
 }
 
@@ -317,19 +346,9 @@ extern "system" {
         lpOverlapped: *mut core::ffi::c_void,
         lpCompletionRoutine: *const core::ffi::c_void,
     ) -> i32;
-    fn setsockopt(
-        s: usize,
-        level: i32,
-        optname: i32,
-        optval: *const u8,
-        optlen: i32,
-    ) -> i32;
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
 }
 
-/// Applies Windows 10+ Winsock2 low-latency real-time audio socket optimizations:
-/// - Disables `SIO_UDP_CONNRESET` so unreachable peer beacons never abort `recv_from`
-/// - Enlarges kernel `SO_RCVBUF` to 256 KB to eliminate micro-burst packet drops
-/// - Sets IPv4 `IP_TOS` = `0xB8` (DSCP EF Expedited Forwarding voice priority)
 fn configure_win10_realtime_udp_socket(sock: &UdpSocket) {
     const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
     const SOL_SOCKET: i32 = 0xFFFF;
@@ -362,7 +381,8 @@ fn configure_win10_realtime_udp_socket(sock: &UdpSocket) {
 pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     let port = STATE.port.load(Ordering::Relaxed);
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-    let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("Failed to bind UDP {bind_addr}: {e}"))?;
+    let sock =
+        UdpSocket::bind(bind_addr).map_err(|e| format!("Failed to bind UDP {bind_addr}: {e}"))?;
     configure_win10_realtime_udp_socket(&sock);
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
@@ -377,7 +397,6 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
     let mut beacon_seq: u32 = 1;
 
     while STATE.running.load(Ordering::Relaxed) {
-        // Send lightweight discovery beacons immediately and every 2.5s ONLY while no phone is streaming
         if client_connected().is_none() {
             let now = monotonic_ms();
             if last_beacon_ms == 0 || now.saturating_sub(last_beacon_ms) >= 2500 {
@@ -440,7 +459,6 @@ pub fn run_udp_receiver(hostname: String) -> Result<(), String> {
             _ => {}
         }
 
-        // Active streaming session packets
         STATE.client_ip.store(u32::from(*src_v4.ip()), Ordering::Relaxed);
         STATE.client_port.store(src_v4.port(), Ordering::Relaxed);
         STATE.client_last_seen_ms.store(monotonic_ms(), Ordering::Relaxed);

@@ -719,7 +719,7 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             // 1. Try Windows 10+ IAudioClient3::InitializeSharedAudioStream at minimum driver period first
             //    when native device mix format is 48 kHz 2-channel 32-bit float!
             let mut initialized_via_ac3 = false;
-            if use_event {
+            if use_event && STATE.use_iaudioclient3.load(Ordering::Relaxed) {
                 let mut ac3_void: *mut c_void = null_mut();
                 if ((*(*audio_client).lpVtbl).QueryInterface)(
                     audio_client,
@@ -769,6 +769,9 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                 }
             }
 
+            STATE
+                .active_wasapi_ac3
+                .store(initialized_via_ac3, Ordering::Relaxed);
             let mut hr_init_client = if initialized_via_ac3 {
                 0
             } else if use_event {
@@ -871,7 +874,27 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                 } else {
                     let gain = (STATE.gain_pct.load(Ordering::Relaxed) as f32) * 0.01;
                     // Handwritten x86_64 SSE2 assembly converts i16 mono -> stereo f32 directly into WASAPI buffer!
-                    let peak = pcm_i16_to_f32_stereo_asm(&mono_scratch[..avail], dst_f32, gain);
+                    let mut peak = pcm_i16_to_f32_stereo_asm(&mono_scratch[..avail], dst_f32, gain);
+
+                    // Optional PC-side receiver noise gate
+                    let gate_pm = STATE.noise_gate_permille.load(Ordering::Relaxed);
+                    if gate_pm > 0 && ((peak * 1000.0) as u32) < gate_pm {
+                        let _ = ((*(*render_client).lpVtbl).ReleaseBuffer)(render_client, avail as u32, 2);
+                        let prev = STATE.last_peak_permille.load(Ordering::Relaxed);
+                        STATE.last_peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    // Optional soft limiter to prevent harsh digital clipping above 0.94
+                    if peak > 0.94 && STATE.soft_limiter.load(Ordering::Relaxed) {
+                        for s in dst_f32.iter_mut() {
+                            if s.abs() > 0.90 {
+                                *s = s.tanh();
+                            }
+                        }
+                        peak = peak.tanh();
+                    }
+
                     let _ = ((*(*render_client).lpVtbl).ReleaseBuffer)(render_client, avail as u32, 0);
                     let permille = ((peak * 1000.0) as u32).min(1000);
                     STATE.last_peak_permille.store(permille, Ordering::Relaxed);

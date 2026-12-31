@@ -1,79 +1,29 @@
-//! MicPhone Windows Native Receiver (`micphone-pc.exe`).
+//! MicPhone Windows 10+ Native Receiver (`micphone-pc.exe`).
 //!
-//! Zero external crate dependencies. Supports:
-//! - Native Win32 GUI + System Tray (default when launched without `--cli`)
-//! - Headless ultra-low-footprint CLI mode (`--cli`)
-//! - Diagnostics & WASAPI virtual loopback probe (`--doctor`, `--devices`)
-//! - Local user install / uninstall (`--install`, `--uninstall`)
+//! 100% pure Rust + x86_64 AVX2/SSE2 Assembly. Zero third-party Cargo crates and zero VPN/Tailscale CLI dependency.
+//! Works over any IPv4 network: Wi-Fi LAN, Ethernet, USB Tethering, Tailscale, WireGuard, or direct IP.
 
+mod config;
 mod gui_win32;
 mod net;
-mod tailscale;
+mod net_if;
 mod wasapi;
 
+use std::net::Ipv4Addr;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use config::AppConfig;
 use micphone_core::asm_dsp::has_x86_64_avx2;
 use micphone_core::protocol::DEFAULT_UDP_PORT;
 use net::{
-    client_connected, run_udp_receiver, seed_tailscale_peers, set_target_buffer_ms, JITTER_RING,
-    SAMPLE_RATE, STATE,
+    client_connected, run_udp_receiver, seed_saved_peers, send_connect_invite,
+    set_interface_broadcasts, set_target_buffer_ms, JITTER_RING, SAMPLE_RATE, STATE,
 };
-use tailscale::query_tailscale;
+use net_if::query_local_network;
 use wasapi::{enumerate_output_devices, probe_virtual_loopback, run_wasapi_render_loop};
-
-fn print_help() {
-    println!(
-        "\
-MicPhone PC Receiver v0.2.0 (Zero-Dep Rust + x86_64 SSE2 Assembly + WASAPI)
-
-USAGE:
-  micphone-pc.exe [OPTIONS]
-
-MODES:
-  (default)          Launch native Win32 control window + system tray (~2 MB RAM)
-  --cli              Run headless console daemon (~1.4 MB RAM, 0% GUI overhead)
-  --tray             Start minimized directly in the Windows system tray
-  --devices          List active WASAPI output endpoints and paired virtual mics
-  --doctor           Verify Tailscale IP, virtual audio cable, and WASAPI loopback
-  --install          Install to %LOCALAPPDATA%\\MicPhone and create Start Menu shortcut
-  --uninstall        Remove installed binary and Start Menu shortcut
-
-OPTIONS:
-  --port <PORT>      UDP listen port (default: {DEFAULT_UDP_PORT})
-  --pin <DIGITS>     Optional numeric PIN (1..99999999) for packet authentication
-  --device <QUERY>   Select output device by index or name substring
-  --buffer-ms <MS>   Target jitter buffer in ms (10..200, default: 25)
-  --gain <PCT>       Initial output gain percent (10..300, default: 100)
-  -h, --help         Show this help
-"
-    );
-}
-
-fn cmd_devices() -> i32 {
-    let devs = enumerate_output_devices();
-    if devs.is_empty() {
-        println!("No active WASAPI audio output endpoints found.");
-        return 1;
-    }
-    println!("\nActive WASAPI Render Endpoints (virtual mic cables prioritized):\n");
-    for (i, d) in devs.iter().enumerate() {
-        let tag = if d.is_virtual {
-            format!(" [VIRTUAL: {}]", d.virtual_kind)
-        } else {
-            String::new()
-        };
-        println!("  [{i:>2}] {}{tag}", d.name);
-        if let Some(ref mic) = d.paired_mic_name {
-            println!("       -> Paired Windows Mic: {mic}");
-        }
-    }
-    println!();
-    0
-}
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -105,6 +55,56 @@ fn check_windows_10_or_newer() -> Result<(u32, u32, u32), String> {
     }
 }
 
+fn print_help() {
+    println!(
+        "\
+MicPhone PC Receiver (Zero-Dep Rust + x86_64 AVX2/SSE2 Assembly + Win10+ WASAPI)
+
+USAGE:
+  micphone-pc.exe [OPTIONS]
+
+MODES:
+  (default)          Launch modern Win10+ dark GUI + system tray
+  --cli              Run headless console daemon (~2 MB RAM, 0% GUI overhead)
+  --tray             Start minimized directly in the Windows system tray
+  --devices          List active WASAPI output endpoints and paired virtual mics
+  --doctor           Verify OS/SIMD, local IP adapters, virtual audio cable & loopback
+  --install          Install to %LOCALAPPDATA%\\MicPhone and create Start Menu shortcut
+  --uninstall        Remove installed binary, Start Menu shortcut & startup entry
+
+OPTIONS:
+  --port <PORT>      UDP listen port (default: {DEFAULT_UDP_PORT})
+  --pin <DIGITS>     Optional numeric PIN for packet authentication
+  --device <QUERY>   Select output device by index or name substring
+  --buffer-ms <MS>   Target jitter buffer in ms (10..200)
+  --gain <PCT>       Initial output gain percent (10..300)
+  -h, --help         Show this help
+"
+    );
+}
+
+fn cmd_devices() -> i32 {
+    let devs = enumerate_output_devices();
+    if devs.is_empty() {
+        println!("No active WASAPI audio output endpoints found.");
+        return 1;
+    }
+    println!("\nActive WASAPI Render Endpoints (virtual mic cables prioritized):\n");
+    for (i, d) in devs.iter().enumerate() {
+        let tag = if d.is_virtual {
+            format!(" [VIRTUAL: {}]", d.virtual_kind)
+        } else {
+            String::new()
+        };
+        println!("  [{i:>2}] {}{tag}", d.name);
+        if let Some(ref mic) = d.paired_mic_name {
+            println!("       -> Paired Windows Mic: {mic}");
+        }
+    }
+    println!();
+    0
+}
+
 fn cmd_doctor() -> i32 {
     println!("\n=== MicPhone Native Diagnostics (Rust + AVX2/SSE2 + Win10+ IAudioClient3) ===\n");
     if let Ok((maj, min, build)) = check_windows_10_or_newer() {
@@ -115,25 +115,15 @@ fn cmd_doctor() -> i32 {
         };
         println!("[OK]   OS & SIMD:      Windows {maj}.{min} (Build {build}) | {simd}");
     }
-    let ts = query_tailscale();
-    match ts.local_ip {
-        Some(ip) => {
-            println!("[OK]   Tailscale Host: {} ({ip})", ts.hostname);
-            if !ts.peers.is_empty() {
-                println!("[OK]   Tailscale Peers:");
-                for p in &ts.peers {
-                    println!(
-                        "         - {} ({}, {}, {})",
-                        p.name,
-                        p.os,
-                        p.ip,
-                        if p.online { "online" } else { "offline" }
-                    );
-                }
-            }
-        }
-        None => {
-            println!("[WARN] Could not detect Tailscale IPv4. Ensure Tailscale is connected.");
+
+    let net_info = query_local_network();
+    println!("[OK]   Host Name:      {}", net_info.hostname);
+    if net_info.interfaces.is_empty() {
+        println!("[WARN] No active IPv4 network adapters detected.");
+    } else {
+        println!("[OK]   IPv4 Adapters:");
+        for iface in &net_info.interfaces {
+            println!("         - {:<5} {:<15} ({})", iface.kind, iface.ip, iface.adapter_name);
         }
     }
 
@@ -203,7 +193,7 @@ fn cmd_install() -> i32 {
     let shortcut = std::path::Path::new(&appdata)
         .join(r"Microsoft\Windows\Start Menu\Programs\MicPhone.lnk");
     let ps_cmd = format!(
-        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='MicPhone Tailscale Wireless Mic Receiver';$s.Save()",
+        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='MicPhone Wireless IP Microphone Receiver';$s.Save()",
         shortcut.display(),
         dst_exe.display(),
         install_dir.display()
@@ -215,11 +205,11 @@ fn cmd_install() -> i32 {
     println!("Installed MicPhone PC Receiver:");
     println!("  Binary:   {}", dst_exe.display());
     println!("  Shortcut: {}", shortcut.display());
-    println!("\nNote: If Windows Defender Firewall prompts on first launch, allow Private/Public networks for Tailscale UDP.");
     0
 }
 
 fn cmd_uninstall() -> i32 {
+    let _ = config::set_windows_startup(false, false);
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let dir = std::path::Path::new(&local_app).join("MicPhone");
         let _ = std::fs::remove_dir_all(&dir);
@@ -239,13 +229,11 @@ fn main() {
         eprintln!("{msg}");
         std::process::exit(1);
     }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cfg = AppConfig::load();
     let mut cli_mode = false;
-    let mut start_tray = false;
-    let mut port = DEFAULT_UDP_PORT;
-    let mut pin: u32 = 0;
-    let mut buffer_ms: u32 = 25;
-    let mut gain_pct: u32 = 100;
+    let mut force_tray = false;
     let mut device_query: Option<String> = None;
 
     let mut i = 0;
@@ -260,22 +248,22 @@ fn main() {
             "--install" => std::process::exit(cmd_install()),
             "--uninstall" => std::process::exit(cmd_uninstall()),
             "--cli" => cli_mode = true,
-            "--tray" => start_tray = true,
+            "--tray" => force_tray = true,
             "--port" if i + 1 < args.len() => {
                 i += 1;
-                port = args[i].parse().unwrap_or(DEFAULT_UDP_PORT);
+                cfg.port = args[i].parse().unwrap_or(cfg.port).max(1);
             }
             "--pin" if i + 1 < args.len() => {
                 i += 1;
-                pin = args[i].parse().unwrap_or(0);
+                cfg.pin = args[i].parse().unwrap_or(cfg.pin);
             }
             "--buffer-ms" if i + 1 < args.len() => {
                 i += 1;
-                buffer_ms = args[i].parse().unwrap_or(25);
+                cfg.target_buffer_ms = args[i].parse().unwrap_or(cfg.target_buffer_ms).clamp(10, 200);
             }
             "--gain" if i + 1 < args.len() => {
                 i += 1;
-                gain_pct = args[i].parse().unwrap_or(100).clamp(10, 300);
+                cfg.gain_pct = args[i].parse().unwrap_or(cfg.gain_pct).clamp(10, 300);
             }
             "--device" if i + 1 < args.len() => {
                 i += 1;
@@ -312,20 +300,36 @@ fn main() {
                 selected_idx = pos;
             }
         }
+    } else if !cfg.preferred_device_id.is_empty() {
+        if let Some((pos, _)) = devices
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.id == cfg.preferred_device_id)
+        {
+            selected_idx = pos;
+        }
     }
 
-    STATE.port.store(port, Ordering::Relaxed);
-    STATE.pin.store(pin, Ordering::Relaxed);
-    STATE.gain_pct.store(gain_pct, Ordering::Relaxed);
-    STATE.selected_device_idx.store(selected_idx, Ordering::Relaxed);
-    set_target_buffer_ms(buffer_ms);
+    STATE.port.store(cfg.port, Ordering::Relaxed);
+    STATE.pin.store(cfg.pin, Ordering::Relaxed);
+    STATE.gain_pct.store(cfg.gain_pct, Ordering::Relaxed);
+    STATE
+        .noise_gate_permille
+        .store(cfg.noise_gate_permille, Ordering::Relaxed);
+    STATE
+        .soft_limiter
+        .store(cfg.soft_limiter, Ordering::Relaxed);
+    STATE
+        .use_iaudioclient3
+        .store(cfg.use_iaudioclient3, Ordering::Relaxed);
+    STATE
+        .selected_device_idx
+        .store(selected_idx, Ordering::Relaxed);
+    set_target_buffer_ms(cfg.target_buffer_ms);
 
-    let ts = query_tailscale();
-    seed_tailscale_peers(&ts.peers);
-    let connect_addr = match ts.local_ip {
-        Some(ip) => format!("{ip}:{port}"),
-        None => format!("0.0.0.0:{port}"),
-    };
+    let net_info = query_local_network();
+    set_interface_broadcasts(&net_info.interfaces);
+    seed_saved_peers(&cfg.saved_peers);
 
     let render_devices = devices.clone();
     let _audio_thread = thread::Builder::new()
@@ -333,7 +337,7 @@ fn main() {
         .spawn(move || run_wasapi_render_loop(render_devices))
         .expect("spawn wasapi thread");
 
-    let host_name = ts.hostname.clone();
+    let host_name = net_info.hostname.clone();
     let _net_thread = thread::Builder::new()
         .name("micphone-udp".into())
         .spawn(move || {
@@ -344,20 +348,33 @@ fn main() {
         })
         .expect("spawn udp thread");
 
+    // Auto-reconnect last known phone IP if configured
+    if cfg.auto_reconnect && !cfg.last_phone_ip.is_empty() {
+        if let Ok(ip) = cfg.last_phone_ip.parse::<Ipv4Addr>() {
+            let hn = net_info.hostname.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(350));
+                send_connect_invite(ip, &hn);
+            });
+        }
+    }
+
     if cli_mode {
         let sel = &devices[selected_idx];
         println!("============================================================");
-        println!("  MicPhone PC Receiver (CLI) — Rust + SSE2 Assembly + WASAPI");
+        println!("  MicPhone PC Receiver (CLI) — Rust + AVX2/SSE2 + WASAPI");
         println!("============================================================");
-        println!("  Tailscale UDP Endpoint: {connect_addr}");
+        for iface in &net_info.interfaces {
+            println!("  Listen Address ({:<5}): {}:{}", iface.kind, iface.ip, cfg.port);
+        }
         println!("  Output Device:          [{}] {}", selected_idx, sel.name);
         if let Some(ref mic) = sel.paired_mic_name {
             println!("  Windows Mic Input:      {mic}");
         }
-        if pin > 0 {
-            println!("  PIN Auth:               {pin}");
+        if cfg.pin > 0 {
+            println!("  PIN Auth:               {}", cfg.pin);
         }
-        println!("  Target Jitter Buffer:   {buffer_ms} ms");
+        println!("  Target Jitter Buffer:   {} ms", cfg.target_buffer_ms);
         println!("============================================================");
 
         while STATE.running.load(Ordering::Relaxed) {
@@ -380,6 +397,6 @@ fn main() {
             }
         }
     } else {
-        gui_win32::run_win32_gui(ts, devices, start_tray);
+        gui_win32::run_win32_gui(cfg, net_info, devices, force_tray);
     }
 }

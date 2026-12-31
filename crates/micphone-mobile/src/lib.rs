@@ -17,6 +17,7 @@ mod aaudio;
 pub mod font_renderer;
 #[cfg(target_os = "android")]
 mod native_app;
+pub mod ttf;
 
 #[cfg(target_os = "android")]
 use core::ffi::c_void;
@@ -75,6 +76,7 @@ pub(crate) struct MobileShared {
     pub running: AtomicBool,
     pub discovery_running: AtomicBool,
     pub muted: AtomicBool,
+    pub dtx_enabled: AtomicBool,
     pub dtx_active: AtomicBool,
     pub server_alive: AtomicBool,
     pub remote_stop_req: AtomicBool,
@@ -94,6 +96,7 @@ pub(crate) static SHARED: MobileShared = MobileShared {
     running: AtomicBool::new(false),
     discovery_running: AtomicBool::new(false),
     muted: AtomicBool::new(false),
+    dtx_enabled: AtomicBool::new(true),
     dtx_active: AtomicBool::new(false),
     server_alive: AtomicBool::new(false),
     remote_stop_req: AtomicBool::new(false),
@@ -252,7 +255,8 @@ impl RealtimeCaptureProcessor {
         let permille = ((metrics.peak as u32) * 1000) / 32767;
         SHARED.peak_permille.store(permille, Ordering::Relaxed);
 
-        let dtx_enabled = self.power_mode != PowerMode::UltraLowLatency;
+        let dtx_enabled =
+            self.power_mode != PowerMode::UltraLowLatency && SHARED.dtx_enabled.load(Ordering::Relaxed);
         if dtx_enabled {
             let energy_floor = ((gate_peak as u64) * (gate_peak as u64)) / 4;
             if !metrics.gated && metrics.mean_square >= energy_floor.max(1600) {
@@ -634,6 +638,11 @@ pub fn start_engine(
 #[allow(dead_code)]
 pub(crate) fn set_muted_internal(muted: bool) {
     SHARED.muted.store(muted, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_dtx_enabled_internal(enabled: bool) {
+    SHARED.dtx_enabled.store(enabled, Ordering::Relaxed);
 }
 
 #[allow(dead_code)]

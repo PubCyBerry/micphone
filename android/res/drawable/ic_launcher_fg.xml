@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Mobius Flow mark. Geometry comes from soundlink-core/src/icons.rs; 0.6667 = 72dp visible area / 108dp canvas -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.6667"
+        android:scaleY="0.6667">
+        <path
+            android:pathData="M42.69,58.95L40.21,49.40L54.71,34.91A13,13 0 0,1 76.90,44.10"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="9.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M41.99,34.80A23.8,23.8 0 0,1 74.70,22.89"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="5.4"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M65.31,49.05L67.79,58.60L53.29,73.09A13,13 0 0,1 31.10,63.90"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="9.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M66.01,73.20A23.8,23.8 0 0,1 33.30,85.11"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="5.4"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

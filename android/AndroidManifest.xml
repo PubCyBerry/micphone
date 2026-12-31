@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.micphone.app"
+    package="com.soundlink.app"
     android:versionName="0.6.0"> <!-- x-release-please-version -->
 
     <!-- Strictly Android 13 (API 33, Tiramisu) and above, arm64-v8a native only -->
@@ -15,20 +15,21 @@
     <!-- android:hasCode="false" => Zero Java, Zero Kotlin, Zero classes.dex! 100% Native Rust + AArch64 NEON -->
     <application
         android:label="@string/app_name"
-        android:icon="@drawable/ic_mic"
+        android:icon="@drawable/ic_launcher"
         android:allowBackup="true"
         android:hasCode="false"
         android:extractNativeLibs="false"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/AppTheme">
 
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode">
             <meta-data
                 android:name="android.app.lib_name"
-                android:value="micphone_mobile" />
+                android:value="soundlink_mobile" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

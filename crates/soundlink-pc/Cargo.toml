@@ -1,0 +1,15 @@
+[package]
+name = "soundlink-pc"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency native Windows wireless microphone receiver (WASAPI + Win32 GUI/Tray + x86_64 SSE2 Assembly)"
+
+[[bin]]
+name = "soundlink-pc"
+path = "src/main.rs"
+
+[dependencies]
+soundlink-core = { path = "../soundlink-core" }
+
+[build-dependencies]
+soundlink-core = { path = "../soundlink-core" }

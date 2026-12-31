@@ -1,0 +1,12 @@
+[package]
+name = "soundlink-mobile"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency Android native audio transmitter (AAudio C FFI + AArch64 NEON Assembly + DTX radio power-saver)"
+
+[lib]
+name = "soundlink_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soundlink-core = { path = "../soundlink-core" }

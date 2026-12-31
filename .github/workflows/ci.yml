@@ -28,18 +28,18 @@ jobs:
           ("y`n" * 20) | & $sdkMgr --sdk_root="$env:ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
 
       - name: Run unit & SIMD assembly tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Windows native receiver & signed Android APK
         shell: pwsh
         run: |
           ./scripts/build-pc.ps1
           ./scripts/build-android.ps1
-          & "$env:ANDROID_HOME\build-tools\34.0.0\zipalign.exe" -c -v 4 .\dist\micphone-mobile.apk
+          & "$env:ANDROID_HOME\build-tools\34.0.0\zipalign.exe" -c -v 4 .\dist\soundlink-mobile.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: micphone-binaries
+          name: soundlink-binaries
           path: |
-            dist/micphone-pc.exe
-            dist/micphone-mobile.apk
+            dist/soundlink-pc.exe
+            dist/soundlink-mobile.apk

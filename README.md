@@ -2,11 +2,18 @@
 
 **Turn your Android phone or tablet into a clean, ultra-low-latency wireless microphone for Windows.**
 
-[![Latest Release](https://img.shields.io/github/v/release/PubCyBerry/Soundlink?style=flat-square&color=4C6EF5)](https://github.com/PubCyBerry/Soundlink/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/PubCyBerry/Soundlink/ci.yml?style=flat-square&label=build)](https://github.com/PubCyBerry/Soundlink/actions)
+[![Latest Release](https://img.shields.io/github/v/release/PubCyBerry/soundlink?style=flat-square&color=2563EB)](https://github.com/PubCyBerry/soundlink/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/PubCyBerry/soundlink/ci.yml?style=flat-square&label=build)](https://github.com/PubCyBerry/soundlink/actions)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%2010%2B%20%7C%20Android%2013%2B-181C25?style=flat-square)](#compatibility)
 
 Soundlink streams crisp microphone audio between your Android devices and Windows PCs over **Wi-Fi, Ethernet, USB tethering, or VPN (Tailscale, WireGuard, etc.)**, with no cloud servers, no accounts, and no background bloat.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/soundlink-dark.png">
+    <img src="docs/soundlink-light.png" width="760" alt="Soundlink on Windows and Android with one phone connected">
+  </picture>
+</p>
 
 ---
 
@@ -17,18 +24,20 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
 - **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, optional security PIN, screen-off background support, and built-in loopback test.
-- **Fluid, Calm Interface (EN / 한국어)**: Unified low-fatigue dark design system with hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery) and automatic **English & 한국어** localization.
+- **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address.
+- **Fluid, Calm Interface (EN / 한국어)**: One white and cobalt design on both platforms with **light and dark modes** that follow the system, hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery), and automatic **English & 한국어** localization.
 
 ---
 
 ## Quick Start
 
 1. **Install on Windows**
-   - Download `Soundlink-pc.exe` from [GitHub Releases](https://github.com/PubCyBerry/Soundlink/releases/latest).
-   - Run it directly, or install it to your Start Menu (`Soundlink-pc.exe --install`).
+   - Download `soundlink-pc.exe` from [GitHub Releases](https://github.com/PubCyBerry/soundlink/releases/latest).
+   - Run it directly, or install it to your Start Menu (`soundlink-pc.exe --install`).
    - In Discord, Zoom, OBS, or Windows Sound settings, select your paired virtual microphone (e.g., `Steam Streaming Microphone` or [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)).
 2. **Install on Android**
-   - Download and install `Soundlink-mobile.apk` from [GitHub Releases](https://github.com/PubCyBerry/Soundlink/releases/latest).
+   - Download and install `soundlink-mobile.apk` from [GitHub Releases](https://github.com/PubCyBerry/soundlink/releases/latest).
+   - Versions up to 0.6.0 used another app ID. Uninstall the old app after installing this one, because its settings are not carried over.
 3. **Connect (Single or Multi-Device)**
    - Open Soundlink on both devices. On the same Wi-Fi or USB connection, devices appear automatically: tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
    - Over VPN (such as Tailscale) or another subnet, enter the IP shown on screen once; Soundlink remembers it for quick reconnection.
@@ -49,18 +58,18 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 
 Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2/SSE2 and `aarch64` NEON) with **zero third-party Cargo crates**, **zero Java/Kotlin**, and **zero `classes.dex`**.
 
-- **Core (`crates/Soundlink-core`)**: `#![no_std]` SIMD DSP/VAD kernels, 512-pt FFT 22-band Bark MCRA spectral voice denoiser + 2.5 ms keyboard transient suppressor, 4:1 IMA ADPCM codec, 20-byte zero-copy UDP protocol with keyed PIN MAC, lock-free SPSC jitter ring, shared design tokens + spring motion engine, and static KO/EN localization.
-- **Windows (`crates/Soundlink-pc`)**: Persistent DIB backbuffer + corner-only SDF renderer with adaptive 1 ms active timer, Per-Monitor DPI V2, lock-free 4-channel real-time WASAPI `IAudioClient3` mixer + MMCSS `"Pro Audio"`, `GetAdaptersAddresses` IPv4 enumeration, `HKCU\...\Run` startup integration, and pure-Rust COFF `.rsrc` icon embedding.
-- **Android (`crates/Soundlink-mobile`)**: Codeless `ANativeActivity` (`android:hasCode="false"`), `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
+- **Core (`crates/soundlink-core`)**: `#![no_std]` SIMD DSP/VAD kernels, 512-pt FFT 22-band Bark MCRA spectral voice denoiser + 2.5 ms keyboard transient suppressor, 4:1 IMA ADPCM codec, 20-byte zero-copy UDP protocol with keyed PIN MAC, lock-free SPSC jitter ring, shared design tokens, UI components + spring motion engine, and static KO/EN localization.
+- **Windows (`crates/soundlink-pc`)**: Persistent DIB backbuffer + corner-only SDF renderer with adaptive 1 ms active timer, Per-Monitor DPI V2, lock-free 4-channel real-time WASAPI `IAudioClient3` mixer + MMCSS `"Pro Audio"`, `GetAdaptersAddresses` IPv4 enumeration, `HKCU\...\Run` startup integration, and pure-Rust COFF `.rsrc` icon embedding.
+- **Android (`crates/soundlink-mobile`)**: Codeless `ANativeActivity` (`android:hasCode="false"`), `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
 
 ```powershell
 # Run workspace tests (SIMD bit-exactness, spectral denoiser, keyboard suppressor, ADPCM, multi-PC simulcast)
 cargo test --workspace
 
-# Build Windows native binary (dist/Soundlink-pc.exe)
+# Build Windows native binary (dist/soundlink-pc.exe)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-pc.ps1
 
-# Build signed zero-DEX Android 13+ APK (dist/Soundlink-mobile.apk)
+# Build signed zero-DEX Android 13+ APK (dist/soundlink-mobile.apk)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1
 ```
 

@@ -1,0 +1,484 @@
+//! Design tokens of both apps: light/dark palettes, geometry and the spring primitive.
+//!
+//! `components` turns them into controls and `motion` into transitions.
+
+/// Platform-agnostic sRGB color token with lossless conversion to Windows BGRA/GDI and Android RGBA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    #[inline]
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Windows 32-bit top-down DIB pixel (`0xAARRGGBB` / little-endian BGRA).
+    #[inline]
+    pub const fn bgra(self) -> u32 {
+        0xFF00_0000 | ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    /// Android `WINDOW_FORMAT_RGBA_8888` pixel (`0xAABBGGRR` / little-endian RGBA).
+    #[inline]
+    pub const fn rgba(self) -> u32 {
+        0xFF00_0000 | ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
+    }
+
+    /// Win32 GDI `COLORREF` (`0x00BBGGRR`).
+    #[inline]
+    pub const fn gdi(self) -> u32 {
+        (self.r as u32) | ((self.g as u32) << 8) | ((self.b as u32) << 16)
+    }
+
+    /// Linear interpolation between two color tokens for smooth hover, press, and theme crossfades.
+    #[inline]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let f = t.clamp(0.0, 1.0);
+        let inv = 1.0 - f;
+        Self {
+            r: (self.r as f32 * inv + other.r as f32 * f + 0.5) as u8,
+            g: (self.g as f32 * inv + other.g as f32 * f + 0.5) as u8,
+            b: (self.b as f32 * inv + other.b as f32 * f + 0.5) as u8,
+        }
+    }
+}
+
+/// Light/dark appearance preference. `Auto` follows the operating system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ThemeMode {
+    Auto = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Also accepts the theme names saved by v0.6.0 and earlier.
+    #[inline]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim() {
+            "light" | "daylight_ivory" => Self::Light,
+            "dark" | "carbon_amber" | "forest_mint" | "obsidian_pearl" => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    pub const fn is_dark(self, os_dark: bool) -> bool {
+        match self {
+            Self::Auto => os_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+
+    #[inline]
+    pub const fn colors(self, os_dark: bool) -> ThemeColors {
+        if self.is_dark(os_dark) {
+            THEME_DARK
+        } else {
+            THEME_LIGHT
+        }
+    }
+}
+
+/// Complete semantic color palette of one appearance, supporting smooth animated crossfades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub canvas: Rgb,
+    pub chrome: Rgb,
+    pub surface: Rgb,
+    pub subtle: Rgb,
+    pub subtle_hover: Rgb,
+    pub subtle_pressed: Rgb,
+    pub well: Rgb,
+
+    pub border: Rgb,
+    pub border_hover: Rgb,
+    pub divider: Rgb,
+
+    pub accent: Rgb,
+    pub accent_hover: Rgb,
+    pub accent_pressed: Rgb,
+    pub accent_soft: Rgb,
+    pub accent_glow: Rgb,
+    pub accent_border: Rgb,
+    pub accent_text: Rgb,
+    pub accent_on: Rgb,
+
+    pub live: Rgb,
+    pub live_soft: Rgb,
+    pub live_glow: Rgb,
+    pub live_border: Rgb,
+    pub live_text: Rgb,
+    pub live_on: Rgb,
+
+    pub warn: Rgb,
+    pub warn_soft: Rgb,
+    pub warn_border: Rgb,
+
+    pub danger: Rgb,
+    pub danger_soft: Rgb,
+    pub danger_border: Rgb,
+
+    pub text_primary: Rgb,
+    pub text_secondary: Rgb,
+    pub text_tertiary: Rgb,
+    pub knob: Rgb,
+}
+
+impl ThemeColors {
+    /// Smoothly interpolate every color token between two palettes for animated light/dark switching.
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        if t <= 0.001 {
+            return self;
+        }
+        if t >= 0.999 {
+            return other;
+        }
+        Self {
+            canvas: self.canvas.lerp(other.canvas, t),
+            chrome: self.chrome.lerp(other.chrome, t),
+            surface: self.surface.lerp(other.surface, t),
+            subtle: self.subtle.lerp(other.subtle, t),
+            subtle_hover: self.subtle_hover.lerp(other.subtle_hover, t),
+            subtle_pressed: self.subtle_pressed.lerp(other.subtle_pressed, t),
+            well: self.well.lerp(other.well, t),
+            border: self.border.lerp(other.border, t),
+            border_hover: self.border_hover.lerp(other.border_hover, t),
+            divider: self.divider.lerp(other.divider, t),
+            accent: self.accent.lerp(other.accent, t),
+            accent_hover: self.accent_hover.lerp(other.accent_hover, t),
+            accent_pressed: self.accent_pressed.lerp(other.accent_pressed, t),
+            accent_soft: self.accent_soft.lerp(other.accent_soft, t),
+            accent_glow: self.accent_glow.lerp(other.accent_glow, t),
+            accent_border: self.accent_border.lerp(other.accent_border, t),
+            accent_text: self.accent_text.lerp(other.accent_text, t),
+            accent_on: self.accent_on.lerp(other.accent_on, t),
+            live: self.live.lerp(other.live, t),
+            live_soft: self.live_soft.lerp(other.live_soft, t),
+            live_glow: self.live_glow.lerp(other.live_glow, t),
+            live_border: self.live_border.lerp(other.live_border, t),
+            live_text: self.live_text.lerp(other.live_text, t),
+            live_on: self.live_on.lerp(other.live_on, t),
+            warn: self.warn.lerp(other.warn, t),
+            warn_soft: self.warn_soft.lerp(other.warn_soft, t),
+            warn_border: self.warn_border.lerp(other.warn_border, t),
+            danger: self.danger.lerp(other.danger, t),
+            danger_soft: self.danger_soft.lerp(other.danger_soft, t),
+            danger_border: self.danger_border.lerp(other.danger_border, t),
+            text_primary: self.text_primary.lerp(other.text_primary, t),
+            text_secondary: self.text_secondary.lerp(other.text_secondary, t),
+            text_tertiary: self.text_tertiary.lerp(other.text_tertiary, t),
+            knob: self.knob.lerp(other.knob, t),
+        }
+    }
+}
+
+/// Dark appearance: near-black slate and cobalt.
+pub const THEME_DARK: ThemeColors = ThemeColors {
+    canvas: Rgb::new(15, 17, 22),
+    chrome: Rgb::new(20, 22, 28),
+    surface: Rgb::new(26, 29, 37),
+    subtle: Rgb::new(37, 41, 52),
+    subtle_hover: Rgb::new(48, 53, 66),
+    subtle_pressed: Rgb::new(31, 34, 43),
+    well: Rgb::new(18, 20, 26),
+
+    border: Rgb::new(51, 56, 70),
+    border_hover: Rgb::new(75, 82, 101),
+    divider: Rgb::new(40, 44, 55),
+
+    accent: Rgb::new(52, 110, 240),
+    accent_hover: Rgb::new(74, 128, 248),
+    accent_pressed: Rgb::new(38, 88, 208),
+    accent_soft: Rgb::new(26, 41, 80),
+    accent_glow: Rgb::new(21, 32, 60),
+    accent_border: Rgb::new(54, 92, 180),
+    accent_text: Rgb::new(143, 180, 255),
+    accent_on: Rgb::new(255, 255, 255),
+
+    live: Rgb::new(52, 199, 112),
+    live_soft: Rgb::new(18, 47, 33),
+    live_glow: Rgb::new(17, 38, 29),
+    live_border: Rgb::new(36, 120, 72),
+    live_text: Rgb::new(92, 219, 144),
+    live_on: Rgb::new(10, 24, 16),
+
+    warn: Rgb::new(240, 180, 64),
+    warn_soft: Rgb::new(51, 40, 20),
+    warn_border: Rgb::new(145, 108, 38),
+
+    danger: Rgb::new(240, 98, 98),
+    danger_soft: Rgb::new(56, 28, 32),
+    danger_border: Rgb::new(156, 62, 66),
+
+    text_primary: Rgb::new(240, 243, 248),
+    text_secondary: Rgb::new(163, 170, 184),
+    text_tertiary: Rgb::new(122, 129, 144),
+    knob: Rgb::new(250, 251, 253),
+};
+
+/// Light appearance: white surfaces and cobalt.
+pub const THEME_LIGHT: ThemeColors = ThemeColors {
+    canvas: Rgb::new(244, 243, 239),
+    chrome: Rgb::new(250, 249, 246),
+    surface: Rgb::new(255, 255, 255),
+    subtle: Rgb::new(236, 234, 228),
+    subtle_hover: Rgb::new(226, 223, 215),
+    subtle_pressed: Rgb::new(216, 213, 204),
+    well: Rgb::new(242, 240, 235),
+
+    border: Rgb::new(216, 213, 204),
+    border_hover: Rgb::new(182, 178, 168),
+    divider: Rgb::new(232, 229, 222),
+
+    accent: Rgb::new(37, 99, 235),
+    accent_hover: Rgb::new(29, 78, 216),
+    accent_pressed: Rgb::new(30, 64, 175),
+    accent_soft: Rgb::new(231, 239, 254),
+    accent_glow: Rgb::new(219, 231, 252),
+    accent_border: Rgb::new(147, 182, 248),
+    accent_text: Rgb::new(29, 78, 216),
+    accent_on: Rgb::new(255, 255, 255),
+
+    live: Rgb::new(22, 163, 74),
+    live_soft: Rgb::new(226, 247, 234),
+    live_glow: Rgb::new(212, 242, 224),
+    live_border: Rgb::new(124, 208, 154),
+    live_text: Rgb::new(20, 122, 58),
+    live_on: Rgb::new(255, 255, 255),
+
+    warn: Rgb::new(194, 120, 18),
+    warn_soft: Rgb::new(253, 243, 222),
+    warn_border: Rgb::new(232, 186, 102),
+
+    danger: Rgb::new(214, 56, 56),
+    danger_soft: Rgb::new(253, 234, 234),
+    danger_border: Rgb::new(236, 154, 154),
+
+    text_primary: Rgb::new(24, 24, 27),
+    text_secondary: Rgb::new(92, 91, 87),
+    text_tertiary: Rgb::new(138, 136, 128),
+    knob: Rgb::new(255, 255, 255),
+};
+
+/// Corner radii in logical pixels (Android dp, 96-DPI px).
+pub mod radius {
+    /// Selection pill inside a segmented control, and small badges.
+    pub const XS: i32 = 6;
+    /// Buttons, fields, segmented controls and list entries.
+    pub const SM: i32 = 8;
+    /// Cards.
+    pub const LG: i32 = 14;
+    /// Fully round ends. Canvases limit a radius to half the shorter side.
+    pub const FULL: i32 = 99;
+}
+
+/// Spacing in logical pixels.
+pub mod space {
+    /// Card edge to its content, and the smallest margin around anything inside a card.
+    pub const CARD_PAD: i32 = 16;
+    pub const CARD_GAP: i32 = 12;
+    /// Between neighboring controls.
+    pub const CONTROL_GAP: i32 = 8;
+}
+
+/// Icon box sizes in logical pixels.
+pub mod icon_size {
+    /// Next to small text.
+    pub const SUB: i32 = 14;
+    pub const BUTTON: i32 = 18;
+    /// First column of a settings row.
+    pub const ROW: i32 = 20;
+    /// List entries and the tab bar.
+    pub const ENTRY: i32 = 22;
+}
+
+/// Shared critically-damped spring & easing primitives.
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    pub value: f32,
+    pub target: f32,
+    pub velocity: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+impl Spring {
+    #[inline]
+    pub const fn control(initial: f32) -> Self {
+        Self {
+            value: initial,
+            target: initial,
+            velocity: 0.0,
+            stiffness: 290.0,
+            damping: 31.0,
+        }
+    }
+
+    #[inline]
+    pub const fn nav(initial: f32) -> Self {
+        Self {
+            value: initial,
+            target: initial,
+            velocity: 0.0,
+            stiffness: 230.0,
+            damping: 29.0,
+        }
+    }
+
+    #[inline]
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    #[inline]
+    pub fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.velocity = 0.0;
+    }
+
+    #[inline]
+    pub fn is_moving(&self) -> bool {
+        (self.value - self.target).abs() > 0.0015 || self.velocity.abs() > 0.004
+    }
+
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        if !self.is_moving() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        let mut rem = dt_sec.clamp(0.001, 0.050);
+        while rem > 0.0 {
+            let h = rem.min(0.008);
+            let force = (self.target - self.value) * self.stiffness;
+            let damp = -self.velocity * self.damping;
+            self.velocity += (force + damp) * h;
+            self.value += self.velocity * h;
+            rem -= h;
+        }
+        if !self.is_moving() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+#[inline]
+pub fn approach(current: f32, target: f32, rate: f32, dt_sec: f32) -> (f32, bool) {
+    let diff = target - current;
+    if diff.abs() < 0.0015 {
+        return (target, false);
+    }
+    let alpha = (rate * dt_sec.clamp(0.001, 0.050)).clamp(0.0, 1.0);
+    let next = current + diff * alpha;
+    if (target - next).abs() < 0.0015 {
+        (target, false)
+    } else {
+        (next, true)
+    }
+}
+
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_converges_and_sleeps_cleanly() {
+        let mut s = Spring::control(0.0);
+        s.set_target(1.0);
+        let mut steps = 0;
+        while s.step(1.0 / 60.0) && steps < 120 {
+            steps += 1;
+        }
+        assert!(steps > 5 && steps < 45, "unexpected settle steps: {steps}");
+        assert!((s.value - 1.0).abs() < 1e-5);
+        assert!(!s.is_moving());
+    }
+
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let lum = |c: Rgb| {
+            let ch = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn mode_roundtrips_and_migrates_legacy_theme_names() {
+        for mode in ThemeMode::ALL {
+            assert_eq!(ThemeMode::from_str(mode.as_str()), mode);
+        }
+        assert_eq!(ThemeMode::from_str("daylight_ivory"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_str("carbon_amber"), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Auto.colors(true), THEME_DARK);
+        assert_eq!(ThemeMode::Auto.colors(false), THEME_LIGHT);
+        assert_eq!(ThemeMode::Light.colors(true), THEME_LIGHT);
+    }
+
+    #[test]
+    fn palettes_crossfade_and_convert_accurately() {
+        let mid = THEME_DARK.lerp(THEME_LIGHT, 0.5);
+        assert!(mid.canvas.r > THEME_DARK.canvas.r && mid.canvas.r < THEME_LIGHT.canvas.r);
+        assert_eq!(THEME_LIGHT.accent.bgra(), 0xFF25_63EB);
+        assert_eq!(THEME_LIGHT.accent.rgba(), 0xFFEB_6325);
+        assert_eq!(THEME_LIGHT.accent.gdi(), 0x00EB_6325);
+    }
+
+    #[test]
+    fn android_launch_screen_uses_canvas_colors() {
+        let hex = |c: Rgb| std::format!("#{:02X}{:02X}{:02X}<", c.r, c.g, c.b);
+        for (xml, th) in [
+            (include_str!("../../../android/res/values/theme.xml"), THEME_LIGHT),
+            (include_str!("../../../android/res/values-night/theme.xml"), THEME_DARK),
+        ] {
+            assert_eq!(xml.matches(&hex(th.canvas)).count(), 2);
+        }
+    }
+
+    #[test]
+    fn palettes_keep_readable_contrast() {
+        for th in [THEME_LIGHT, THEME_DARK] {
+            for bg in [th.surface, th.canvas, th.chrome, th.well] {
+                assert!(contrast(th.text_primary, bg) >= 7.0);
+                assert!(contrast(th.text_secondary, bg) >= 4.5);
+                assert!(contrast(th.text_tertiary, bg) >= 3.0);
+            }
+            assert!(contrast(th.accent_on, th.accent) >= 4.5);
+            assert!(contrast(th.accent, th.surface) >= 3.0);
+            assert!(contrast(th.accent_text, th.accent_soft) >= 4.5);
+            assert!(contrast(th.live_text, th.live_soft) >= 4.5);
+        }
+    }
+}

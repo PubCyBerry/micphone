@@ -1,10 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/micphone-core",
-    "crates/micphone-pc",
-    "crates/micphone-mobile",
+    "crates/soundlink-core",
+    "crates/soundlink-pc",
+    "crates/soundlink-mobile",
 ]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2021"
 
 [profile.release]
 opt-level = 3

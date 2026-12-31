@@ -33,10 +33,10 @@ $androidJar = Join-Path $platform.FullName "android.jar"
 # Target strictly arm64-v8a + Android 13 (API 33) and above
 $ndkClang = Join-Path $ndk.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android33-clang.cmd"
 
-Write-Host "[1/4] Compiling libmicphone_mobile.so (100% Rust + AArch64 NEON Assembly, Android 13+ API 33, arm64-v8a)..."
+Write-Host "[1/4] Compiling libsoundlink_mobile.so (100% Rust + AArch64 NEON Assembly, Android 13+ API 33, arm64-v8a)..."
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ndkClang
-cargo build --release -p micphone-mobile --target aarch64-linux-android
-if ($LASTEXITCODE -ne 0) { throw "cargo build -p micphone-mobile failed with exit code $LASTEXITCODE" }
+cargo build --release -p soundlink-mobile --target aarch64-linux-android
+if ($LASTEXITCODE -ne 0) { throw "cargo build -p soundlink-mobile failed with exit code $LASTEXITCODE" }
 
 $workDir = "$repoRoot\android\build"
 if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
@@ -65,12 +65,12 @@ $flatFiles = (Get-ChildItem "$workDir\compiled_res\*.flat").FullName
     $flatFiles
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
-Write-Host "[3/4] Embedding arm64-v8a/libmicphone_mobile.so (Zero DEX, ZIP STORE Method=0)..."
+Write-Host "[3/4] Embedding arm64-v8a/libsoundlink_mobile.so (Zero DEX, ZIP STORE Method=0)..."
 $jarExe = Join-Path $env:JAVA_HOME "bin\jar.exe"
-Copy-Item -Force "$repoRoot\target\aarch64-linux-android\release\libmicphone_mobile.so" "$workDir\apk_stage\lib\arm64-v8a\libmicphone_mobile.so"
+Copy-Item -Force "$repoRoot\target\aarch64-linux-android\release\libsoundlink_mobile.so" "$workDir\apk_stage\lib\arm64-v8a\libsoundlink_mobile.so"
 
-& $jarExe u0f "$workDir\unaligned.apk" -C "$workDir\apk_stage" "lib/arm64-v8a/libmicphone_mobile.so"
-if ($LASTEXITCODE -ne 0) { throw "jar u0f libmicphone_mobile.so failed" }
+& $jarExe u0f "$workDir\unaligned.apk" -C "$workDir\apk_stage" "lib/arm64-v8a/libsoundlink_mobile.so"
+if ($LASTEXITCODE -ne 0) { throw "jar u0f libsoundlink_mobile.so failed" }
 
 New-Item -ItemType Directory -Force -Path "$repoRoot\dist" | Out-Null
 & $zipalign -f -p 4 "$workDir\unaligned.apk" "$workDir\aligned.apk"
@@ -78,22 +78,22 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "[4/4] Signing pure-native APK (v2 + v3)..."
 $keystore = if ($env:ANDROID_KEYSTORE_PATH) { $env:ANDROID_KEYSTORE_PATH } else { "$repoRoot\android\community-signing.jks" }
-$ksPass = if ($env:ANDROID_KEYSTORE_PASS) { $env:ANDROID_KEYSTORE_PASS } else { "micphone123" }
+$ksPass = if ($env:ANDROID_KEYSTORE_PASS) { $env:ANDROID_KEYSTORE_PASS } else { "soundlink" }
 if (-not (Test-Path $keystore)) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     & keytool -genkeypair -keystore $keystore -storepass $ksPass -keypass $ksPass `
-        -alias micphone -keyalg RSA -keysize 2048 -validity 10000 `
-        -dname "CN=MicPhone, OU=Audio, O=MicPhone, L=Seoul, S=Seoul, C=KR" *> $null
+        -alias soundlink -keyalg RSA -keysize 2048 -validity 10000 `
+        -dname "CN=Soundlink, OU=Audio, O=Soundlink, L=Seoul, S=Seoul, C=KR" *> $null
     $ErrorActionPreference = $prevEap
 }
 
 $apksignerJar = Join-Path $buildTools.FullName "lib\apksigner.jar"
 & java -jar $apksignerJar sign --ks $keystore --ks-pass "pass:$ksPass" --key-pass "pass:$ksPass" `
-    --out "$repoRoot\dist\micphone-mobile.apk" "$workDir\aligned.apk"
+    --out "$repoRoot\dist\soundlink-mobile.apk" "$workDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed with exit code $LASTEXITCODE" }
-Remove-Item -Force "$repoRoot\dist\micphone-mobile.apk.idsig" -ErrorAction SilentlyContinue
+Remove-Item -Force "$repoRoot\dist\soundlink-mobile.apk.idsig" -ErrorAction SilentlyContinue
 
-$apkKb = [Math]::Round((Get-Item "$repoRoot\dist\micphone-mobile.apk").Length / 1KB, 1)
-$soKb = [Math]::Round((Get-Item "$repoRoot\target\aarch64-linux-android\release\libmicphone_mobile.so").Length / 1KB, 1)
-Write-Host "Built pure-native dist\micphone-mobile.apk ($apkKb KB total, 0 DEX, libmicphone_mobile.so = $soKb KB)"
+$apkKb = [Math]::Round((Get-Item "$repoRoot\dist\soundlink-mobile.apk").Length / 1KB, 1)
+$soKb = [Math]::Round((Get-Item "$repoRoot\target\aarch64-linux-android\release\libsoundlink_mobile.so").Length / 1KB, 1)
+Write-Host "Built pure-native dist\soundlink-mobile.apk ($apkKb KB total, 0 DEX, libsoundlink_mobile.so = $soKb KB)"

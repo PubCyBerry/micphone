@@ -1,0 +1,7 @@
+[package]
+name = "soundlink-core"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency no_std audio DSP (x86_64 SSE2 & AArch64 NEON assembly), ADPCM codec, lock-free jitter buffer, and wire protocol"
+
+[dependencies]

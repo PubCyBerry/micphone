@@ -1,0 +1,285 @@
+//! Zero-dependency pure-Rust compile-time Windows `.ico` COFF `.rsrc` generator.
+//!
+//! Rasterizes the shared Soundlink brand badge (`soundlink_core::icons`) with 4x4 supersampling
+//! and links it directly into the Windows PE `.rsrc` section (Explorer, Start Menu, Taskbar,
+//! Titlebar, and System Tray) without requiring `windres`, `rc.exe`, or any external crate.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use soundlink_core::icons::{brand_badge_sdf, brand_mark_sdf, BRAND_BG, BRAND_BOX, BRAND_FG};
+
+/// Small (16), taskbar (24) and large (32) icons at 100 to 200 % scaling, plus Explorer sizes.
+const SIZES: [u32; 10] = [256, 64, 48, 40, 36, 32, 30, 24, 20, 16];
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_os != "windows" || target_arch != "x86_64" {
+        return;
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
+
+    let dibs: Vec<(u32, Vec<u8>)> = SIZES.iter().map(|&sz| (sz, build_icon_dib(sz))).collect();
+
+    let coff = build_rsrc_coff(&dibs);
+    let obj_path = out_dir.join("soundlink_icon.obj");
+    fs::write(&obj_path, &coff).expect("failed to write soundlink_icon.obj");
+
+    // Link the pure-COFF `.rsrc` object directly into the final PE binary (works on both MSVC link.exe & GNU ld)
+    println!("cargo:rustc-link-arg={}", obj_path.display());
+}
+
+/// Rasterize the brand badge into a Win32 DIB (`BITMAPINFOHEADER` + bottom-up BGRA + bottom-up 1bpp AND mask).
+fn build_icon_dib(size: u32) -> Vec<u8> {
+    let sz = size as usize;
+    let bgra_bytes = sz * sz * 4;
+    let mask_stride = ((sz + 31) / 32) * 4;
+    let mask_bytes = mask_stride * sz;
+
+    let mut out = Vec::with_capacity(40 + bgra_bytes + mask_bytes);
+
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(size as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // biHeight (XOR + AND)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    out.extend_from_slice(&((bgra_bytes + mask_bytes) as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut xor_buf = vec![0u8; bgra_bytes];
+    let mut and_buf = vec![0u8; mask_bytes];
+
+    // 4x4 stratified supersampling per output pixel for studio-grade edges at every DPI
+    const SS: usize = 4;
+    let inv_ss2 = 1.0 / ((SS * SS) as f32);
+    let scale = BRAND_BOX / (size as f32);
+
+    for y in 0..sz {
+        // DIB rows are bottom-up
+        let dib_y = sz - 1 - y;
+        let row_off = dib_y * sz * 4;
+        let mask_row = dib_y * mask_stride;
+
+        for x in 0..sz {
+            let mut sum_a = 0.0f32;
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+
+            for sy in 0..SS {
+                let uy = ((y as f32) + ((sy as f32) + 0.5) / (SS as f32)) * scale;
+                for sx in 0..SS {
+                    let ux = ((x as f32) + ((sx as f32) + 0.5) / (SS as f32)) * scale;
+                    if brand_badge_sdf(ux, uy) <= 0.0 {
+                        let color = if brand_mark_sdf(ux, uy) <= 0.0 { BRAND_FG } else { BRAND_BG };
+                        sum_a += 1.0;
+                        sum_r += color.r as f32;
+                        sum_g += color.g as f32;
+                        sum_b += color.b as f32;
+                    }
+                }
+            }
+
+            let alpha_f = (sum_a * inv_ss2).clamp(0.0, 1.0);
+            let a_u8 = (alpha_f * 255.0 + 0.5) as u8;
+            let (r_u8, g_u8, b_u8) = if sum_a > 0.0 {
+                (
+                    (sum_r / sum_a + 0.5).clamp(0.0, 255.0) as u8,
+                    (sum_g / sum_a + 0.5).clamp(0.0, 255.0) as u8,
+                    (sum_b / sum_a + 0.5).clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                (0, 0, 0)
+            };
+
+            let px_off = row_off + x * 4;
+            xor_buf[px_off] = b_u8;
+            xor_buf[px_off + 1] = g_u8;
+            xor_buf[px_off + 2] = r_u8;
+            xor_buf[px_off + 3] = a_u8;
+
+            if a_u8 < 128 {
+                and_buf[mask_row + (x >> 3)] |= 0x80 >> (x & 7);
+            }
+        }
+    }
+
+    out.extend_from_slice(&xor_buf);
+    out.extend_from_slice(&and_buf);
+    out
+}
+
+fn push_dir(buf: &mut Vec<u8>, entries: &[(u32, u32)]) {
+    buf.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    buf.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    buf.extend_from_slice(&0u16.to_le_bytes()); // MajorVersion
+    buf.extend_from_slice(&0u16.to_le_bytes()); // MinorVersion
+    buf.extend_from_slice(&0u16.to_le_bytes()); // NumberOfNamedEntries
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes()); // NumberOfIdEntries
+    for &(id, offset) in entries {
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&offset.to_le_bytes());
+    }
+}
+
+/// Builds a valid x86_64 Windows COFF `.o` containing `.rsrc` with `RT_ICON` (3) and `RT_GROUP_ICON` (14).
+fn build_rsrc_coff(dibs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let n_icons = dibs.len();
+    let n_leaves = n_icons + 1;
+
+    // Build RT_GROUP_ICON payload: GRPICONDIR (6 bytes) + n_icons * GRPICONDIRENTRY (14 bytes)
+    let mut group_icon = Vec::with_capacity(6 + n_icons * 14);
+    group_icon.extend_from_slice(&0u16.to_le_bytes()); // idReserved
+    group_icon.extend_from_slice(&1u16.to_le_bytes()); // idType = 1 (icon)
+    group_icon.extend_from_slice(&(n_icons as u16).to_le_bytes()); // idCount
+    for (idx, (sz, blob)) in dibs.iter().enumerate() {
+        let dim = if *sz >= 256 { 0u8 } else { *sz as u8 };
+        group_icon.push(dim); // bWidth
+        group_icon.push(dim); // bHeight
+        group_icon.push(0); // bColorCount
+        group_icon.push(0); // bReserved
+        group_icon.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+        group_icon.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+        group_icon.extend_from_slice(&(blob.len() as u32).to_le_bytes()); // dwBytesInRes
+        group_icon.extend_from_slice(&((idx + 1) as u16).to_le_bytes()); // nID (matches RT_ICON ID)
+    }
+
+    // Compute exact layout of `.rsrc` directories and data entries:
+    // Root dir: 16 + 2*8 = 32 bytes
+    // L2 RT_ICON dir: 16 + n_icons*8 bytes
+    // L2 RT_GROUP_ICON dir: 16 + 1*8 = 24 bytes
+    // L3 Lang dirs: n_leaves * (16 + 8) = n_leaves * 24 bytes
+    // Data entries: n_leaves * 16 bytes
+    let off_root = 0u32;
+    let off_l2_icon = off_root + 32;
+    let off_l2_group = off_l2_icon + 16 + (n_icons as u32) * 8;
+    let off_l3_base = off_l2_group + 24;
+    let off_data_entry_base = off_l3_base + (n_leaves as u32) * 24;
+    let mut cursor = off_data_entry_base + (n_leaves as u32) * 16;
+
+    // Collect payload offsets (4-byte aligned)
+    let mut payload_offsets = Vec::with_capacity(n_leaves);
+    let mut payload_sizes = Vec::with_capacity(n_leaves);
+    for (_, blob) in dibs {
+        cursor = (cursor + 3) & !3;
+        payload_offsets.push(cursor);
+        payload_sizes.push(blob.len() as u32);
+        cursor += blob.len() as u32;
+    }
+    cursor = (cursor + 3) & !3;
+    payload_offsets.push(cursor);
+    payload_sizes.push(group_icon.len() as u32);
+
+    let mut rsrc = Vec::new();
+    const SUBDIR: u32 = 0x8000_0000;
+
+    // Level 1: Root (Type 3 = RT_ICON, Type 14 = RT_GROUP_ICON)
+    push_dir(&mut rsrc, &[(3, SUBDIR | off_l2_icon), (14, SUBDIR | off_l2_group)]);
+    assert_eq!(rsrc.len() as u32, off_l2_icon);
+
+    // Level 2: RT_ICON IDs 1..=n_icons
+    let icon_entries: Vec<(u32, u32)> = (0..n_icons)
+        .map(|i| ((i + 1) as u32, SUBDIR | (off_l3_base + (i as u32) * 24)))
+        .collect();
+    push_dir(&mut rsrc, &icon_entries);
+    assert_eq!(rsrc.len() as u32, off_l2_group);
+
+    // Level 2: RT_GROUP_ICON ID 1
+    push_dir(
+        &mut rsrc,
+        &[(1, SUBDIR | (off_l3_base + (n_icons as u32) * 24))],
+    );
+    assert_eq!(rsrc.len() as u32, off_l3_base);
+
+    // Level 3: Language directories (en-US = 0x0409) pointing to leaf Data Entries
+    for i in 0..n_leaves {
+        push_dir(&mut rsrc, &[(0x0409, off_data_entry_base + (i as u32) * 16)]);
+    }
+    assert_eq!(rsrc.len() as u32, off_data_entry_base);
+
+    // Leaf IMAGE_RESOURCE_DATA_ENTRY entries (remember each OffsetToData offset for COFF relocation!)
+    let mut reloc_vaddrs = Vec::with_capacity(n_leaves);
+    for i in 0..n_leaves {
+        reloc_vaddrs.push(rsrc.len() as u32);
+        rsrc.extend_from_slice(&payload_offsets[i].to_le_bytes()); // OffsetToData (relocated via ADDR32NB)
+        rsrc.extend_from_slice(&payload_sizes[i].to_le_bytes()); // Size
+        rsrc.extend_from_slice(&0u32.to_le_bytes()); // CodePage
+        rsrc.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+    }
+
+    // Payloads
+    for (i, (_, blob)) in dibs.iter().enumerate() {
+        while (rsrc.len() as u32) < payload_offsets[i] {
+            rsrc.push(0);
+        }
+        rsrc.extend_from_slice(blob);
+    }
+    while (rsrc.len() as u32) < payload_offsets[n_icons] {
+        rsrc.push(0);
+    }
+    rsrc.extend_from_slice(&group_icon);
+    while rsrc.len() % 4 != 0 {
+        rsrc.push(0);
+    }
+
+    // Assemble x86_64 COFF file
+    let raw_ptr = 20u32 + 40u32;
+    let reloc_ptr = raw_ptr + (rsrc.len() as u32);
+    let symtab_ptr = reloc_ptr + (reloc_vaddrs.len() as u32) * 10;
+
+    let mut coff = Vec::with_capacity(symtab_ptr as usize + 22);
+
+    // COFF File Header (20 bytes)
+    coff.extend_from_slice(&0x8664u16.to_le_bytes()); // Machine = AMD64
+    coff.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    coff.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    coff.extend_from_slice(&symtab_ptr.to_le_bytes()); // PointerToSymbolTable
+    coff.extend_from_slice(&1u32.to_le_bytes()); // NumberOfSymbols
+    coff.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
+    coff.extend_from_slice(&0u16.to_le_bytes()); // Characteristics
+
+    // Section Header `.rsrc` (40 bytes)
+    coff.extend_from_slice(b".rsrc\0\0\0");
+    coff.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+    coff.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+    coff.extend_from_slice(&(rsrc.len() as u32).to_le_bytes()); // SizeOfRawData
+    coff.extend_from_slice(&raw_ptr.to_le_bytes()); // PointerToRawData
+    coff.extend_from_slice(&reloc_ptr.to_le_bytes()); // PointerToRelocations
+    coff.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+    coff.extend_from_slice(&(reloc_vaddrs.len() as u16).to_le_bytes()); // NumberOfRelocations
+    coff.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+    coff.extend_from_slice(&0x4030_0040u32.to_le_bytes()); // INITIALIZED_DATA | MEM_READ | ALIGN_4BYTES
+
+    // Section Raw Data
+    coff.extend_from_slice(&rsrc);
+
+    // Relocations (IMAGE_REL_AMD64_ADDR32NB = 3 against Symbol 0 `.rsrc`)
+    for va in reloc_vaddrs {
+        coff.extend_from_slice(&va.to_le_bytes());
+        coff.extend_from_slice(&0u32.to_le_bytes()); // SymbolTableIndex = 0 (.rsrc)
+        coff.extend_from_slice(&3u16.to_le_bytes()); // IMAGE_REL_AMD64_ADDR32NB
+    }
+
+    // Symbol Table (1 entry = 18 bytes): `.rsrc` static section symbol
+    coff.extend_from_slice(b".rsrc\0\0\0");
+    coff.extend_from_slice(&0u32.to_le_bytes()); // Value
+    coff.extend_from_slice(&1i16.to_le_bytes()); // SectionNumber (1-based)
+    coff.extend_from_slice(&0u16.to_le_bytes()); // Type
+    coff.push(3u8); // StorageClass = IMAGE_SYM_CLASS_STATIC
+    coff.push(0u8); // NumberOfAuxSymbols
+
+    // Empty COFF String Table (4-byte size field = 4)
+    coff.extend_from_slice(&4u32.to_le_bytes());
+
+    coff
+}

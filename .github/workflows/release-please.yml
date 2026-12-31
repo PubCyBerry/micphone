@@ -55,14 +55,14 @@ jobs:
           cargo test --workspace
           ./scripts/build-pc.ps1
           ./scripts/build-android.ps1
-          & "$env:ANDROID_HOME\build-tools\34.0.0\zipalign.exe" -c -v 4 .\dist\micphone-mobile.apk
+          & "$env:ANDROID_HOME\build-tools\34.0.0\zipalign.exe" -c -v 4 .\dist\soundlink-mobile.apk
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/micphone-pc.exe
-            dist/micphone-mobile.apk
+            dist/soundlink-pc.exe
+            dist/soundlink-mobile.apk
 
       - name: Attach release assets
         env:
@@ -70,6 +70,6 @@ jobs:
         shell: pwsh
         run: |
           gh release upload "${{ needs.release-please.outputs.tag_name }}" `
-            dist/micphone-pc.exe `
-            dist/micphone-mobile.apk `
+            dist/soundlink-pc.exe `
+            dist/soundlink-mobile.apk `
             --clobber

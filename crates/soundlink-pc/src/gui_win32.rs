@@ -12,7 +12,7 @@
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::net::Ipv4Addr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -61,12 +61,17 @@ const WIN_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_NCCALCSIZE: u32 = 0x0083;
+const WM_NCHITTEST: u32 = 0x0084;
+const WM_NCACTIVATE: u32 = 0x0086;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_TIMER: u32 = 0x0113;
 const WM_CHAR: u32 = 0x0102;
@@ -99,6 +104,9 @@ const WM_SHOW_EXISTING: u32 = WM_APP + 2;
 const WM_FINISH_IME: u32 = WM_APP + 3;
 
 const SC_MINIMIZE: usize = 0xF020;
+const ASFW_ANY: u32 = u32::MAX;
+const HTCLIENT: LRESULT = 1;
+const HTCAPTION: LRESULT = 2;
 
 const ICON_SMALL: usize = 0;
 const ICON_BIG: usize = 1;
@@ -328,7 +336,8 @@ extern "system" {
     fn GetClipboardData(uFormat: u32) -> *mut c_void;
     fn CloseClipboard() -> i32;
     fn GetKeyState(nVirtKey: i32) -> i16;
-    fn AdjustWindowRectEx(lpRect: *mut RECT, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
+    fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
+    fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
     fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
 }
 
@@ -849,7 +858,8 @@ enum HitAction {
     SetTheme(ThemeMode),
     SetLangPref(LangPref),
     CopyAdapterIp(Ipv4Addr),
-    HideToTray,
+    MinimizeWindow,
+    CloseWindow,
     QuitApp,
 }
 
@@ -1292,37 +1302,42 @@ unsafe fn query_window_dpi(hwnd: HWND) -> i32 {
     96
 }
 
+/// The client area covers the whole window, so the window has the size of the layout.
 unsafe fn resize_client_to_dpi(hwnd: HWND, dpi: i32) {
-    let mut rc = RECT::new(0, 0, scale_dpi(BASE_W, dpi), scale_dpi(BASE_H, dpi));
-    let mut adjusted = false;
-    let u32_mod = LoadLibraryA(b"user32.dll\0".as_ptr());
-    if !u32_mod.is_null() {
-        let p = GetProcAddress(u32_mod, b"AdjustWindowRectExForDpi\0".as_ptr());
-        if !p.is_null() {
-            type FnAdjDpi = unsafe extern "system" fn(*mut RECT, u32, i32, u32, u32) -> i32;
-            let f: FnAdjDpi = core::mem::transmute(p);
-            adjusted = f(&mut rc, WIN_STYLE, 0, 0, dpi as u32) != 0;
-        }
-    }
-    if !adjusted { AdjustWindowRectEx(&mut rc, WIN_STYLE, 0, 0); }
-    SetWindowPos(hwnd, null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    SetWindowPos(hwnd, null_mut(), 0, 0, scale_dpi(BASE_W, dpi), scale_dpi(BASE_H, dpi), flags);
 }
 
-/// Matches the title bar and the tray menu to the current mode.
+/// Keeps the shadow that Windows draws around a framed window.
+unsafe fn extend_window_shadow(hwnd: HWND) {
+    if let Some(extend) = dll_export(c"dwmapi.dll", c"DwmExtendFrameIntoClientArea".as_ptr().cast()) {
+        let extend: unsafe extern "system" fn(HWND, *const [i32; 4]) -> i32 = core::mem::transmute(extend);
+        extend(hwnd, &[0, 0, 0, 1]);
+    }
+}
+
+/// The header moves the window like a title bar, except where it has a control.
+unsafe fn hit_test_header(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let mut pt = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+    ScreenToClient(hwnd, &mut pt);
+    let Some(Ok(ui)) = UI.get().map(|m| m.try_lock()) else { return HTCLIENT; };
+    let on_control = ui.hit_zones.iter().any(|z| z.rect.contains(pt.x, pt.y));
+    if pt.y < scale_dpi(HEADER_H, ui.dpi) && !on_control { HTCAPTION } else { HTCLIENT }
+}
+
+/// Matches the window border and the tray menu to the current mode.
 unsafe fn apply_window_theme(hwnd: HWND, th: ThemeColors, dark: bool) {
     if let Some(set_attr) = dll_export(c"dwmapi.dll", c"DwmSetWindowAttribute".as_ptr().cast()) {
         type FnDwmSetAttr = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
         let set_attr: FnDwmSetAttr = core::mem::transmute(set_attr);
         const DARK_MODE: u32 = 20;
         const CORNER_PREFERENCE: u32 = 33;
-        const CAPTION_COLOR: u32 = 35;
-        const TEXT_COLOR: u32 = 36;
+        const BORDER_COLOR: u32 = 34;
         // Windows 10 ignores the attributes it does not know.
         for (attr, value) in [
             (DARK_MODE, dark as u32),
             (CORNER_PREFERENCE, 2),
-            (CAPTION_COLOR, th.chrome.gdi()),
-            (TEXT_COLOR, th.text_primary.gdi()),
+            (BORDER_COLOR, th.border.gdi()),
         ] {
             let _ = set_attr(hwnd, attr, (&value as *const u32).cast(), 4);
         }
@@ -1640,11 +1655,15 @@ impl Painter<'_, '_> {
         let rc = self.rc(CARD_L + 44, 13, 220, 47);
         self.text(rc, "Soundlink", Font::Title, th.text_primary, DT_LEFT);
 
-        let tray = self.rc(CARD_R - 34, 13, CARD_R, 47);
-        self.icon_button(tray, Tone::Neutral, Icon::TrayDock, HitAction::HideToTray);
+        let (minimize, close) = (HitAction::MinimizeWindow, HitAction::CloseWindow);
+        let rc = self.rc(CARD_R - 34, 13, CARD_R, 47);
+        let look = self.mix(Tone::Ghost, Tone::Danger, self.ui.anim.hover.get(close), close);
+        self.button(rc, look, 1.0, Some(Icon::Close), "", close);
+        let rc = self.rc(CARD_R - 72, 13, CARD_R - 38, 47);
+        self.icon_button(rc, Tone::Ghost, Icon::Minimize, minimize);
 
         let (pill, relabel) = (self.ui.anim.tab_pill.value, self.ui.anim.page.chrome_opacity());
-        let rc = self.rc(CARD_R - 42 - 234, 13, CARD_R - 42, 47);
+        let rc = self.rc(CARD_R - 80 - 234, 13, CARD_R - 80, 47);
         let tabs = [(Tab::Player, tr.tab_connect), (Tab::Audio, tr.tab_audio), (Tab::Settings, tr.tab_settings)];
         let tabs = tabs.map(|(tab, label)| (None, label, HitAction::SwitchTab(tab)));
         self.group(rc, th.chrome, relabel, |p| p.segmented(rc, Font::Bold, pill, 1.0, &tabs));
@@ -2180,7 +2199,13 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             }
         }
         HitAction::OpenSoundCpl => {
-            let _ = Command::new("control.exe").args(["mmsys.cpl", ",1"]).spawn();
+            // The console of this process is closed, so its handles must not be inherited.
+            let mut cmd = Command::new("control.exe");
+            cmd.args(["mmsys.cpl", ",1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            AllowSetForegroundWindow(ASFW_ANY);
+            if cmd.spawn().is_err() {
+                ui.show_toast(tr.toast_no_sound_settings);
+            }
         }
         HitAction::ToggleMute => {
             let next = !STATE.master_muted.load(Ordering::Relaxed);
@@ -2330,9 +2355,14 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             ui.anim.copied_ip = Some(ip);
             ui.anim.copied_hold_sec = 1.6;
         }
-        HitAction::HideToTray => {
+        // Same messages as the system menu and Alt+F4, so the tray setting applies to all of them.
+        HitAction::MinimizeWindow | HitAction::CloseWindow => {
+            ui.hover_action = None;
             drop(ui);
-            hide_to_tray(hwnd);
+            let close = pressed == HitAction::CloseWindow;
+            let (msg, param) = if close { (WM_CLOSE, 0) } else { (WM_SYSCOMMAND, SC_MINIMIZE) };
+            PostMessageW(hwnd, msg, param, 0);
+            InvalidateRect(hwnd, null(), 0);
             return;
         }
         HitAction::QuitApp => {
@@ -2498,6 +2528,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_ERASEBKGND => 1,
+        WM_NCCALCSIZE => 0,
+        // -1 keeps Windows from drawing its own title bar over the header.
+        WM_NCACTIVATE => DefWindowProcW(hwnd, msg, wparam, -1),
+        WM_NCHITTEST => hit_test_header(hwnd, lparam),
+        WM_NCLBUTTONDOWN => {
+            if let Ok(mut g) = UI.get().unwrap().lock() { leave_text_field(hwnd, &mut g); }
+            InvalidateRect(hwnd, null(), 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SYSCOMMAND => {
             if (wparam & 0xFFF0) == SC_MINIMIZE {
                 let to_tray = UI.get().and_then(|m| m.lock().ok()).map(|g| g.cfg.minimize_to_tray_on_close).unwrap_or(true);
@@ -2894,6 +2933,7 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         let actual_dpi = query_window_dpi(hwnd);
         if let Ok(mut g) = UI.get().unwrap().lock() { g.dpi = actual_dpi; }
         create_dpi_fonts(actual_dpi);
+        extend_window_shadow(hwnd);
         resize_client_to_dpi(hwnd, actual_dpi);
         apply_window_theme(hwnd, init_colors, is_dark);
 

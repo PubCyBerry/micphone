@@ -10,7 +10,8 @@ mod net_if;
 mod wasapi;
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -70,8 +71,8 @@ MODES:
   --tray             Start minimized directly in the Windows system tray
   --devices          List active WASAPI output endpoints and paired virtual mics
   --doctor           Verify OS/SIMD, local IP adapters, virtual audio cable & loopback
-  --install          Install to %LOCALAPPDATA%\\Soundlink and create Start Menu shortcut
-  --uninstall        Remove installed binary, Start Menu shortcut & startup entry
+  --install          Install to %LOCALAPPDATA%\\Soundlink and create Start Menu shortcut & installed app entry
+  --uninstall        Remove installed binary, Start Menu shortcut, startup & installed app entry
 
 OPTIONS:
   --port <PORT>      UDP listen port (default: {DEFAULT_UDP_PORT})
@@ -245,6 +246,9 @@ fn cmd_install() -> i32 {
     println!("Installed Soundlink:");
     println!("  Binary:   {}", dst_exe.display());
     println!("  Shortcut: {}", shortcut.display());
+    if let Err(e) = config::register_installed_app(&dst_exe, &dir) {
+        eprintln!("Failed to add Soundlink to the installed apps of Windows: {e}");
+    }
     config::migrate_legacy_settings();
     config::migrate_startup_entry(&dst_exe);
     remove_legacy_install();
@@ -252,17 +256,39 @@ fn cmd_install() -> i32 {
     0
 }
 
+/// Windows cannot delete a running executable, so a hidden shell removes the folder once this process has exited.
+fn remove_dir_after_exit(dir: &Path) -> std::io::Result<()> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("cmd.exe")
+        .raw_arg(format!("/d /c \"ping -n 3 127.0.0.1 >nul & rd /s /q \"{}\"\"", dir.display()))
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
 fn cmd_uninstall() -> i32 {
     let _ = config::set_windows_startup(false, false);
     stop_other_instances("soundlink-pc.exe");
     if let Some(dir) = install_dir("Soundlink") {
-        let _ = std::fs::remove_dir_all(&dir);
-        println!("Removed {}", dir.display());
+        let running_inside = std::env::current_exe().is_ok_and(|exe| exe.starts_with(&dir));
+        let removed = if running_inside { remove_dir_after_exit(&dir) } else { std::fs::remove_dir_all(&dir) };
+        match removed {
+            Ok(()) => println!("Removed {}", dir.display()),
+            Err(e) => {
+                eprintln!("Failed to remove {}: {e}", dir.display());
+                return 1;
+            }
+        }
     }
     if let Some(shortcut) = start_menu_shortcut("Soundlink") {
         let _ = std::fs::remove_file(&shortcut);
         println!("Removed {}", shortcut.display());
     }
+    config::unregister_installed_app();
     refresh_shell_icons();
     0
 }

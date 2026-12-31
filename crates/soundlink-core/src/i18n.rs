@@ -121,6 +121,7 @@ pub struct Strings {
 
     // PC Toasts
     pub toast_no_vmic: &'static str,
+    pub toast_no_sound_settings: &'static str,
     pub toast_invalid_ip: &'static str,
     pub toast_saved_net: &'static str,
     pub toast_saved_port_restart: &'static str,
@@ -245,6 +246,7 @@ pub const EN: Strings = Strings {
     pc_pin_opt: "PIN",
 
     toast_no_vmic: "No virtual audio cable found",
+    toast_no_sound_settings: "Could not open the Windows sound settings",
     toast_invalid_ip: "Enter a valid IPv4 address",
     toast_saved_net: "Saved network settings",
     toast_saved_port_restart: "Saved port (restart to apply)",
@@ -366,6 +368,7 @@ pub const KO: Strings = Strings {
     pc_pin_opt: "PIN",
 
     toast_no_vmic: "설치된 가상 오디오 케이블이 없습니다",
+    toast_no_sound_settings: "Windows 소리 설정을 열지 못했습니다",
     toast_invalid_ip: "올바른 IPv4 주소를 입력하세요",
     toast_saved_net: "네트워크 설정을 저장했습니다",
     toast_saved_port_restart: "포트를 저장했습니다 (재시작 후 적용)",

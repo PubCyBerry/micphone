@@ -36,6 +36,8 @@ pub enum Icon {
     Keyboard,
     TrayDock,
     WindowClose,
+    Minimize,
+    Close,
     AutoStart,
     Reconnect,
     Refresh,
@@ -257,6 +259,8 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
         Icon::WindowClose => frame((12.0, 12.0), (7.4, 6.6), 1.8)
             .min(line((9.8, 9.8), (14.2, 14.2)))
             .min(line((14.2, 9.8), (9.8, 14.2))),
+        Icon::Minimize => line((6.2, 12.0), (17.8, 12.0)),
+        Icon::Close => line((6.2, 6.2), (17.8, 17.8)).min(line((17.8, 6.2), (6.2, 17.8))),
         Icon::AutoStart => ring(x, y, (12.0, 12.0), 7.2).min(path(&[
             (10.2, 8.8),
             (15.2, 12.0),
@@ -359,10 +363,11 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 37] = [
+    const ALL: [Icon; 39] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
-        Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::AutoStart,
+        Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::Minimize, Icon::Close,
+        Icon::AutoStart,
         Icon::Reconnect, Icon::Refresh, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
         Icon::Previous, Icon::Next, Icon::Wifi,

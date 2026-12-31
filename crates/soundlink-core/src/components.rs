@@ -75,6 +75,8 @@ impl Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Neutral,
+    /// Part of the title bar until the pointer is on it.
+    Ghost,
     Primary,
     Live,
     Warn,
@@ -94,6 +96,10 @@ impl Tone {
                 border: th.border.lerp(th.border_hover, hover.max(press)),
                 ink: th.text_primary,
             },
+            Tone::Ghost => {
+                let fill = th.chrome.lerp(th.subtle_hover, hover).lerp(th.subtle_pressed, press);
+                Look { fill, border: fill, ink: th.text_secondary.lerp(th.text_primary, hover) }
+            }
             Tone::Primary => {
                 let fill = th.accent.lerp(th.accent_hover, hover).lerp(th.accent_pressed, press);
                 Look { fill, border: fill, ink: th.accent_on }

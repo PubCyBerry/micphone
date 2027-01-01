@@ -253,32 +253,37 @@ unsafe fn install(apk: &[u8]) -> Option<()> {
 
         let sig = b"(Landroid/content/pm/PackageInstaller$SessionParams;)I\0";
         let id = installer.int(b"createSession\0", sig, &[jvalue { l: params.object }])?;
-        let sig = b"(I)Landroid/content/pm/PackageInstaller$Session;\0";
-        let session = installer.get(b"openSession\0", sig, &[jvalue { i: id }]);
-        let session = Object::new(env, b"android/content/pm/PackageInstaller$Session\0", session)?;
-        let args = [jstr(env, FILE), jvalue { j: 0 }, jvalue { j: apk.len() as i64 }];
-        let out = session.get(b"openWrite\0", b"(Ljava/lang/String;JJ)Ljava/io/OutputStream;\0", &args);
-        let out = Object::new(env, b"java/io/OutputStream\0", out)?;
-        let buffer = new_buffer(env);
-        let fns = *env;
-        let copy: unsafe extern "C" fn(*mut JNIEnv, jobject, i32, i32, *const u8) = core::mem::transmute(*fns.add(208));
-        for chunk in apk.chunks(CHUNK) {
-            copy(env, buffer, 0, chunk.len() as i32, chunk.as_ptr());
-            out.run(b"write\0", b"([BII)V\0", &[jvalue { l: buffer }, jvalue { i: 0 }, jvalue { i: chunk.len() as i32 }])?;
-        }
-        session.run(b"fsync\0", b"(Ljava/io/OutputStream;)V\0", &[jvalue { l: out.object }])?;
-        out.run(b"close\0", b"()V\0", &[])?;
-
-        // Android adds the result to this intent, so it has to stay mutable.
-        let result = pending_intent(env, context, b"getBroadcast\0", intent(env, RECEIVER_CLASS, None), true);
-        let result = jni_get_obj(env, result, b"getIntentSender\0", b"()Landroid/content/IntentSender;\0", &[]);
-        SESSION.store(id, Ordering::Relaxed);
-        let committed = session.run(b"commit\0", b"(Landroid/content/IntentSender;)V\0", &[jvalue { l: result }]);
+        let committed = commit(env, context, installer, id, apk);
         if committed.is_none() {
             SESSION.store(0, Ordering::Relaxed);
+            abandon(installer, id);
         }
         committed
     })?
+}
+
+unsafe fn commit(env: *mut JNIEnv, context: jobject, installer: Object, id: i32, apk: &[u8]) -> Option<()> {
+    let sig = b"(I)Landroid/content/pm/PackageInstaller$Session;\0";
+    let session = installer.get(b"openSession\0", sig, &[jvalue { i: id }]);
+    let session = Object::new(env, b"android/content/pm/PackageInstaller$Session\0", session)?;
+    let args = [jstr(env, FILE), jvalue { j: 0 }, jvalue { j: apk.len() as i64 }];
+    let out = session.get(b"openWrite\0", b"(Ljava/lang/String;JJ)Ljava/io/OutputStream;\0", &args);
+    let out = Object::new(env, b"java/io/OutputStream\0", out)?;
+    let buffer = new_buffer(env);
+    let fns = *env;
+    let copy: unsafe extern "C" fn(*mut JNIEnv, jobject, i32, i32, *const u8) = core::mem::transmute(*fns.add(208));
+    for chunk in apk.chunks(CHUNK) {
+        copy(env, buffer, 0, chunk.len() as i32, chunk.as_ptr());
+        out.run(b"write\0", b"([BII)V\0", &[jvalue { l: buffer }, jvalue { i: 0 }, jvalue { i: chunk.len() as i32 }])?;
+    }
+    session.run(b"fsync\0", b"(Ljava/io/OutputStream;)V\0", &[jvalue { l: out.object }])?;
+    out.run(b"close\0", b"()V\0", &[])?;
+
+    // Android adds the result to this intent, so it has to stay mutable.
+    let result = pending_intent(env, context, b"getBroadcast\0", intent(env, RECEIVER_CLASS, None), true);
+    let result = jni_get_obj(env, result, b"getIntentSender\0", b"()Landroid/content/IntentSender;\0", &[]);
+    SESSION.store(id, Ordering::Relaxed);
+    session.run(b"commit\0", b"(Landroid/content/IntentSender;)V\0", &[jvalue { l: result }])
 }
 
 unsafe fn abandon(installer: Object, session: i32) {

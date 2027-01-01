@@ -661,7 +661,8 @@ pub fn probe_virtual_loopback(render_id: &str, capture_id: &str) -> Result<f32, 
 fn measure_delays(frames: usize) {
     let heard_at = monotonic_us_u32().wrapping_add((frames * 1000 / 48) as u32);
     for slot in &SOURCES {
-        let Some(captured) = slot.ring.next_captured_us().filter(|_| slot.ring.buffered_samples() > 0) else { continue };
+        let heard = slot.ring.is_playing() && slot.ring.buffered_samples() > 0;
+        let Some(captured) = slot.ring.next_captured_us().filter(|_| heard) else { continue };
         let delay = heard_at.wrapping_sub(captured);
         if delay < 5_000_000 {
             slot.delay_us.store(smooth(slot.delay_us.load(Ordering::Relaxed), delay), Ordering::Relaxed);
@@ -907,37 +908,40 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                     next_measure_ms = now + 100;
                     measure_delays((padding + period) as usize + SpeechEnhancer::delay(dn_lvl));
                 }
-                let mut active_mixed = 0usize;
+                let (mut listening, mut active_mixed) = (false, 0usize);
                 mix_f32[..avail].fill(0.0);
 
-                if !master_muted {
-                    const INV_I16: f32 = 1.0 / 32768.0;
-                    for slot in &SOURCES {
-                        if !slot.is_active(now) || slot.muted.load(Ordering::Relaxed) {
-                            slot.peak_permille.store(0, Ordering::Relaxed);
-                            continue;
-                        }
-                        let popped = slot.ring.pop_into(&mut mono_scratch[..avail]);
-                        if popped > 0 {
-                            let mut slot_peak = 0.0f32;
-                            for i in 0..avail {
-                                let v = (mono_scratch[i] as f32) * INV_I16;
-                                let av = v.abs();
-                                if av > slot_peak {
-                                    slot_peak = av;
-                                }
-                                mix_f32[i] += v;
+                const INV_I16: f32 = 1.0 / 32768.0;
+                for slot in &SOURCES {
+                    if master_muted || !slot.is_active(now) || slot.muted.load(Ordering::Relaxed) {
+                        slot.ring.drain();
+                        slot.peak_permille.store(0, Ordering::Relaxed);
+                        continue;
+                    }
+                    listening = true;
+                    let popped = slot.ring.pop_into(&mut mono_scratch[..avail]);
+                    if popped > 0 {
+                        let mut slot_peak = 0.0f32;
+                        for i in 0..avail {
+                            let v = (mono_scratch[i] as f32) * INV_I16;
+                            let av = v.abs();
+                            if av > slot_peak {
+                                slot_peak = av;
                             }
-                            slot.peak_permille
-                                .store(((slot_peak * 1000.0) as u32).min(1000), Ordering::Relaxed);
-                            active_mixed += 1;
-                        } else {
-                            let prev = slot.peak_permille.load(Ordering::Relaxed);
-                            slot.peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
+                            mix_f32[i] += v;
                         }
+                        slot.peak_permille
+                            .store(((slot_peak * 1000.0) as u32).min(1000), Ordering::Relaxed);
+                        active_mixed += 1;
+                    } else {
+                        let prev = slot.peak_permille.load(Ordering::Relaxed);
+                        slot.peak_permille.store((prev * 3) / 4, Ordering::Relaxed);
                     }
                 }
 
+                if !listening {
+                    enhancer.drop_sound();
+                }
                 if active_mixed == 0 {
                     let _ = ((*(*render_client).lpVtbl).ReleaseBuffer)(render_client, avail as u32, 2);
                     let prev = STATE.last_peak_permille.load(Ordering::Relaxed);

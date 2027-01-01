@@ -270,6 +270,7 @@ impl RealtimeCaptureProcessor {
 
         if SHARED.muted.load(Ordering::Relaxed) {
             self.accum_len = 0;
+            self.enhancer.drop_sound();
             SHARED.peak_permille.store(0, Ordering::Relaxed);
             SHARED.dtx_active.store(true, Ordering::Relaxed);
             let now = now_ms();

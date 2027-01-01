@@ -123,19 +123,24 @@ impl SpeechEnhancer {
         if denoise == DenoiseLevel::Off { 0 } else { 2 * HOP_SIZE }
     }
 
-    pub fn reset(&mut self) {
+    /// Drops the sound that has not come out yet, and keeps what is known about the noise.
+    pub fn drop_sound(&mut self) {
         self.hp_z1 = 0.0;
         self.hp_z2 = 0.0;
+        self.in_ring = [0.0; FFT_SIZE];
+        self.out_ola = [0.0; FFT_SIZE];
+        self.out_ready = [0.0; HOP_SIZE];
+        self.hop_pos = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.drop_sound();
         self.kb_env_fast = 1e-4;
         self.kb_env_slow = 1e-4;
         self.kb_voice_env = 1e-4;
         self.kb_prev_sample = 0.0;
         self.kb_gain = 1.0;
         self.kb_hold_samples = 0;
-        self.in_ring = [0.0; FFT_SIZE];
-        self.out_ola = [0.0; FFT_SIZE];
-        self.out_ready = [0.0; HOP_SIZE];
-        self.hop_pos = 0;
         self.noise_psd = [1e-5; NUM_BANDS];
         self.min_psd = [1e-5; NUM_BANDS];
         self.min_hold_psd = [1e-5; NUM_BANDS];
@@ -471,6 +476,23 @@ mod tests {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let u = ((*seed >> 8) as f32) / 16_777_216.0;
         (u * 2.0 - 1.0) * 0.05
+    }
+
+    #[test]
+    fn dropped_sound_does_not_come_out_later() {
+        let mut enh = SpeechEnhancer::new();
+        let mut pass = |drop: bool| {
+            let mut tone: [f32; 480] = core::array::from_fn(|i| 0.5 * sin_approx(2.0 * PI * ((i % 48) as f32) / 48.0));
+            enh.process_in_place(&mut tone, DenoiseLevel::Balanced, true);
+            if drop {
+                enh.drop_sound();
+            }
+            let mut silence = [0.0f32; 960];
+            enh.process_in_place(&mut silence, DenoiseLevel::Balanced, true);
+            silence.iter().fold(0.0f32, |peak, x| peak.max(x.abs()))
+        };
+        assert!(pass(false) > 0.05);
+        assert_eq!(pass(true), 0.0);
     }
 
     #[test]

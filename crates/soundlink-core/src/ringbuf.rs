@@ -103,6 +103,12 @@ impl LockFreeJitterBuffer {
         self.target_samples.load(Ordering::Relaxed)
     }
 
+    /// Whether sound comes out, rather than being collected until there is enough.
+    #[inline]
+    pub fn is_playing(&self) -> bool {
+        self.primed.load(Ordering::Relaxed)
+    }
+
     /// Notify buffer that transmitter entered DTX battery-saving silence mode.
     #[inline]
     pub fn mark_dtx_silence(&self) {
@@ -142,6 +148,12 @@ impl LockFreeJitterBuffer {
         self.watch_again();
         // A newer request stays for the next pop.
         let _ = self.restart_at.compare_exchange(at, NO_RESTART, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Consumer: drops everything instead of playing it, so that nothing from before a mute is heard after it.
+    pub fn drain(&self) {
+        self.read_pos.0.store(self.write_pos.0.load(Ordering::Acquire), Ordering::Release);
+        self.primed.store(false, Ordering::Relaxed);
     }
 
     /// When the next sample to be popped was captured, in microseconds.
@@ -443,5 +455,24 @@ mod tests {
         }
         producer.join().unwrap();
         assert!(newest > 0);
+    }
+
+    #[test]
+    fn sound_from_before_a_mute_is_gone_afterwards() {
+        static RING: LockFreeJitterBuffer = LockFreeJitterBuffer::new(480);
+        let mut out = [0i16; 480];
+        for n in 1..=3 {
+            RING.push_frame(&[1000; 480], n, None);
+        }
+        assert_eq!(RING.pop_into(&mut out), 480);
+        for n in 4..=100 {
+            RING.push_frame(&[2000; 480], n, None);
+            RING.drain();
+        }
+        assert!(!RING.is_playing());
+        RING.push_frame(&[3000; 480], 101, None);
+        assert_eq!(RING.pop_into(&mut out), 480);
+        assert_eq!(out, [3000; 480]);
+        assert_eq!(RING.overruns.load(Ordering::Relaxed), 0);
     }
 }

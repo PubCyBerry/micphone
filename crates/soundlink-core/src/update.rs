@@ -367,6 +367,8 @@ mod tests {
         assert_eq!(Release::parse(&json.replace("sha256:bb", "md5:bb"), "app.exe"), None);
         assert_eq!(Release::parse(&json.replace("sha256:bb", "sha256:b"), "app.exe"), None);
         assert_eq!(Release::parse(&json.replace("sha256:bb", "sha256:zz"), "app.exe"), None);
+        // The notes after the last file name a checksum, which is not its own.
+        assert_eq!(Release::parse(&json.replace("\"digest\":\"sha256:bb", "\"label\":\"sha256:bb"), "app.exe"), None);
         // Every prefix of the answer, as after a broken connection.
         for end in 0..json.find("\"body\"").unwrap() {
             let _ = Release::parse(&json[..end], "app.exe");

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.1](https://github.com/PubCyBerry/soundlink/compare/v0.9.0...v0.9.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **core:** keep old sound from coming back when a phone connects again ([f1e11f0](https://github.com/PubCyBerry/soundlink/commit/f1e11f04b4866c67f633897c2fb750b3d091e1e3))
+* **mobile:** do not hold up the main thread while Android updates the notification ([6760a94](https://github.com/PubCyBerry/soundlink/commit/6760a94bde3a8663021596fc94691e2a19c49f16))
+* **mobile:** remove the files of an update that could not be handed over ([0e02e01](https://github.com/PubCyBerry/soundlink/commit/0e02e01708d46c3a5a84f1ac263c4a4ac72f536d))
+* **pc:** go back to the previous version when the new one does not start ([a861ca4](https://github.com/PubCyBerry/soundlink/commit/a861ca4728434e9604fb2778d710424ab165c296))
+* **pc:** lower the output delay again after the PC was late once ([9edea40](https://github.com/PubCyBerry/soundlink/commit/9edea4051be81782ae84bd66f384c66de951fd91))
+* play nothing from before a mute after it ([bde7d9c](https://github.com/PubCyBerry/soundlink/commit/bde7d9cbaf4028b2b50490ed82d22e2825294abd))
+* play nothing from before a mute, and harden updates and threads ([0338f23](https://github.com/PubCyBerry/soundlink/commit/0338f236fd732f40ff37a5f54c10c6fb5c8ecc21))
+
 ## [0.9.0](https://github.com/PubCyBerry/soundlink/compare/v0.8.0...v0.9.0) (2026-12-31)
 
 

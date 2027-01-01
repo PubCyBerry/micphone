@@ -33,6 +33,7 @@ struct Service {
     status: Option<Status>,
 }
 
+/// Never held during a call into Android, which can take long while the main thread waits for this.
 static SERVICE: Mutex<Service> = Mutex::new(Service { instance: 0, starting: false, status: None });
 
 fn service() -> std::sync::MutexGuard<'static, Service> {
@@ -77,20 +78,25 @@ pub fn is_on() -> bool {
 /// Shows `status`. Starts the service first when it is off, which needs the app on screen.
 pub unsafe fn show(status: Status) {
     let mut s = service();
-    if s.status.as_ref() == Some(&status) && (s.instance != 0 || s.starting) {
+    let (runs, starting) = (s.instance != 0, s.starting);
+    if s.status.as_ref() == Some(&status) && (runs || starting) {
         return;
     }
-    if s.instance != 0 {
+    s.status = Some(status.clone());
+    s.starting = !runs;
+    drop(s);
+    if runs {
         with_activity(|env, context| post(env, context, NOTIFICATION_ID, notification(env, context, &status)));
-    } else if !s.starting {
+    } else if !starting {
         let started = with_activity(|env, activity| {
             let sig = b"(Landroid/content/Intent;)Landroid/content/ComponentName;\0";
             let args = [jvalue { l: intent(env, SERVICE_CLASS, None) }];
             !jni_get_obj(env, activity, b"startForegroundService\0", sig, &args).is_null()
         });
-        s.starting = started == Some(true);
+        if started != Some(true) {
+            service().starting = false;
+        }
     }
-    s.status = Some(status);
 }
 
 pub(super) unsafe fn post(env: *mut JNIEnv, context: jobject, id: i32, notification: jobject) {
@@ -112,6 +118,7 @@ pub unsafe fn ask(prompt: Option<&Prompt>, lang: Lang) {
         return;
     }
     *shown = prompt.cloned();
+    drop(shown);
     with_activity(|env, context| match prompt {
         Some(prompt) => post(env, context, PAIR_NOTIFICATION_ID, pair_notification(env, context, prompt, strings(lang))),
         None => cancel(env, context, PAIR_NOTIFICATION_ID),
@@ -123,18 +130,24 @@ pub unsafe fn hide() {
     let mut s = service();
     s.status = None;
     let instance = core::mem::take(&mut s.instance) as jobject;
+    drop(s);
     if !instance.is_null() {
         with_activity(|env, _| {
-            stop(env, instance);
+            leave_foreground(env, instance);
+            jni_run(env, instance, b"stopSelf\0", b"()V\0", &[]);
             jni_del_global(env, instance);
         });
     }
 }
 
-unsafe fn stop(env: *mut JNIEnv, service: jobject) {
+unsafe fn leave_foreground(env: *mut JNIEnv, service: jobject) {
     const STOP_FOREGROUND_REMOVE: i32 = 1;
     jni_run(env, service, b"stopForeground\0", b"(I)V\0", &[jvalue { i: STOP_FOREGROUND_REMOVE }]);
-    jni_run(env, service, b"stopSelf\0", b"()V\0", &[]);
+}
+
+/// Stops the service unless it was started again after `start`. Ending it then would end the app.
+unsafe fn stop_after(env: *mut JNIEnv, service: jobject, start: i32) {
+    jni_run(env, service, b"stopSelf\0", b"(I)V\0", &[jvalue { i: start }]);
 }
 
 /// Intent for a class of this app. `command` is delivered to `onStartCommand`.
@@ -343,35 +356,40 @@ pub unsafe extern "C" fn Java_com_soundlink_app_MicService_onBind(_env: *mut JNI
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn Java_com_soundlink_app_MicService_onStartCommand(env: *mut JNIEnv, this: jobject, intent: jobject, _flags: i32, _id: i32) -> i32 {
+pub unsafe extern "C" fn Java_com_soundlink_app_MicService_onStartCommand(env: *mut JNIEnv, this: jobject, intent: jobject, _flags: i32, id: i32) -> i32 {
     const START_NOT_STICKY: i32 = 2;
     const TYPE_MICROPHONE: i32 = 1 << 7;
     let action = jni_get_obj(env, intent, b"getAction\0", b"()Ljava/lang/String;\0", &[]);
     if let Some(command) = jni_read_string(env, action).parse().ok().and_then(AppCmd::from_notification) {
         post_cmd(command);
         // A button can outlive the service, which Android then creates again just for the command.
-        let s = service();
-        if s.instance == 0 && !s.starting {
-            jni_run(env, this, b"stopSelf\0", b"()V\0", &[]);
+        if !is_on() {
+            stop_after(env, this, id);
         }
         return START_NOT_STICKY;
     }
     if !jni_push_frame(env) {
         return START_NOT_STICKY;
     }
-    let mut s = service();
-    s.starting = false;
     let idle = Status { state: LinkState::Idle, detail: String::new(), since_ms: 0, lang: Lang::En, allowed: false };
-    // Android ends the app when a started service does not come to the foreground, even one to be removed.
-    let content = notification(env, this, s.status.as_ref().unwrap_or(&idle));
-    let args = [jvalue { i: NOTIFICATION_ID }, jvalue { l: content }, jvalue { i: TYPE_MICROPHONE }];
-    jni_run(env, this, b"startForeground\0", b"(ILandroid/app/Notification;I)V\0", &args);
-    let old = core::mem::take(&mut s.instance) as jobject;
-    jni_del_global(env, old);
-    if s.status.is_some() {
-        s.instance = jni_new_global(env, this) as usize;
-    } else {
-        stop(env, this);
+    let mut status = service().status.clone();
+    loop {
+        // Android ends the app when a started service does not come to the foreground, even one to be removed.
+        let content = notification(env, this, status.as_ref().unwrap_or(&idle));
+        let args = [jvalue { i: NOTIFICATION_ID }, jvalue { l: content }, jvalue { i: TYPE_MICROPHONE }];
+        jni_run(env, this, b"startForeground\0", b"(ILandroid/app/Notification;I)V\0", &args);
+        let mut s = service();
+        if s.status == status {
+            s.starting = false;
+            let instance = if status.is_some() { jni_new_global(env, this) } else { null_mut() };
+            jni_del_global(env, core::mem::replace(&mut s.instance, instance as usize) as jobject);
+            break;
+        }
+        status = s.status.clone();
+    }
+    if status.is_none() {
+        leave_foreground(env, this);
+        stop_after(env, this, id);
     }
     jni_pop_frame(env);
     START_NOT_STICKY

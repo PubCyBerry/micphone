@@ -1836,6 +1836,28 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             dirty = true;
         }
 
+        // Before the events: a PC that leaves may come right back, as after a change of its port.
+        // Keep active_pcs synced if a specific PC sent Bye while streaming.
+        if SHARED.running.load(Ordering::Relaxed) {
+            let live_t = link::targets();
+            if live_t != ui.active_pcs {
+                ui.active_pcs = live_t;
+                dirty = true;
+            }
+        }
+
+        let (_, _, remote_stop, restart_req, _, _, _) = read_telemetry_internal();
+        if remote_stop && SHARED.running.load(Ordering::Relaxed) {
+            stop_stream();
+            dirty = true;
+        } else if restart_req && SHARED.running.load(Ordering::Relaxed) {
+            // Auto-recover from Bluetooth/headphone audio route disconnect!
+            SHARED.stream_restart_req.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(120));
+            start_stream_with_ui(&mut ui);
+            dirty = true;
+        }
+
         for event in link::take_events() {
             let tr = ui.tr();
             match event {
@@ -1859,27 +1881,6 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
         }
         dirty |= ui.follow_pairing();
         mic_service::ask(ui.prompt.as_ref().filter(|_| !visible && ui.anim.pairing.target == 1.0), ui.lang());
-
-        // Keep active_pcs synced if a specific PC sent Bye while streaming
-        if SHARED.running.load(Ordering::Relaxed) {
-            let live_t = link::targets();
-            if live_t != ui.active_pcs {
-                ui.active_pcs = live_t;
-                dirty = true;
-            }
-        }
-
-        let (_, _, remote_stop, restart_req, _, _, _) = read_telemetry_internal();
-        if remote_stop && SHARED.running.load(Ordering::Relaxed) {
-            stop_stream();
-            dirty = true;
-        } else if restart_req && SHARED.running.load(Ordering::Relaxed) {
-            // Auto-recover from Bluetooth/headphone audio route disconnect!
-            SHARED.stream_restart_req.store(false, Ordering::Relaxed);
-            thread::sleep(Duration::from_millis(120));
-            start_stream_with_ui(&mut ui);
-            dirty = true;
-        }
 
         let (update_changed, wait_ms) = ui.follow_update(visible);
         update_wait_ms = wait_ms;

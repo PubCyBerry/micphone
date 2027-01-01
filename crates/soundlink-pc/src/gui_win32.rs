@@ -3124,7 +3124,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == TIMER_UI_REFRESH {
                 let mut need_paint = false;
-                let mut hidden = false;
                 if let Ok(mut g) = UI.get().unwrap().lock() {
                     let fresh_conn = list_connected_sources();
                     let conn_changed = fresh_conn.len() != g.connected_cache.len()
@@ -3139,8 +3138,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if renamed { g.cfg.save(); }
                     let (pairing, notice) = { let mut l = links(); (l.pairing(), l.take_notice()) };
                     let paired = g.follow_pairing(pairing, notice);
-                    hidden = g.anim.hidden_to_tray;
-                    update::follow(g.cfg.auto_update, hidden && g.connected_cache.is_empty());
+                    update::follow(g.cfg.auto_update, g.anim.hidden_to_tray, !g.connected_cache.is_empty());
                     let updated = g.follow_update(hwnd, update::status(), update::take_failure());
                     if !g.anim.hidden_to_tray {
                         let active = g.step_animations();
@@ -3157,7 +3155,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
                 if need_paint { InvalidateRect(hwnd, null(), 0); }
-                if update::is_replaced() && update::start_new_version(hidden).is_ok() {
+                if update::is_replaced() {
                     DestroyWindow(hwnd);
                 }
             }

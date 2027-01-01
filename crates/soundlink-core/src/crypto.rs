@@ -98,8 +98,8 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     hash.finish()
 }
 
-/// HMAC-SHA-256 with a key of at most 64 bytes.
-pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+/// HMAC-SHA-256.
+pub fn hmac(key: &Key, parts: &[&[u8]]) -> [u8; 32] {
     let pad = |with: u8| {
         let mut block = [with; 64];
         block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
@@ -107,7 +107,6 @@ pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         hash.update(&block);
         hash
     };
-    debug_assert!(key.len() <= 64);
     let mut inner = pad(0x36);
     parts.iter().for_each(|p| inner.update(p));
     let mut outer = pad(0x5c);
@@ -376,7 +375,10 @@ mod tests {
         let long = hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
         assert_eq!(sha256(&[b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"]), long);
         let mac = hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-        assert_eq!(hmac(b"Jefe", &[b"what do ya want ", b"for nothing?"]), mac);
+        // HMAC fills a shorter key up with zeros.
+        let mut key = [0; 32];
+        key[..4].copy_from_slice(b"Jefe");
+        assert_eq!(hmac(&key, &[b"what do ya want ", b"for nothing?"]), mac);
     }
 
     #[test]

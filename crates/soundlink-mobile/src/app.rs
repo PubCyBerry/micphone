@@ -22,10 +22,11 @@ use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 use soundlink_core::icons::{transport_icon, Icon};
 use soundlink_core::motion::{
     selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, PULSE_RATE,
+    TOAST_ACTION_HOLD,
 };
 use soundlink_core::crypto::Key;
 use soundlink_core::protocol::{is_device_name_char, DEFAULT_UDP_PORT, MAX_DEVICE_NAME_BYTES};
-use soundlink_core::update::Status;
+use soundlink_core::update::{Named, Status, Version, ISSUES_URL, NOTES_URL};
 
 #[cfg(test)]
 use soundlink_uicheck as seen;
@@ -202,6 +203,11 @@ enum TouchAction {
     /// Whether the PC that asks may connect.
     AnswerPairing(bool),
     ForgetPcs,
+    ForgetPc(Ipv4Addr),
+    /// The button on the toast.
+    TakeOffer,
+    OpenPage(&'static str),
+    ResetOptions,
     /// Checks for a new version or installs the one that was found.
     Update,
     ToggleAutoUpdate,
@@ -259,6 +265,96 @@ struct MobileMotion {
     pairing: Spring,
 }
 
+/// Everything that a reset puts back. The name of the phone and the registered PCs are not part of it.
+#[derive(Clone, Debug, PartialEq)]
+struct Options {
+    lang_pref: LangPref,
+    theme: ThemeMode,
+    pin_input: String,
+    stream_cfg: StreamConfig,
+    denoise_level: u8,
+    keyboard_suppress: bool,
+    gain_pct: i32,
+    gate_peak: i32,
+    dtx_enabled: bool,
+    auto_start_on_launch: bool,
+    auto_accept_pc: bool,
+    use_wakelock: bool,
+    auto_update: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            lang_pref: LangPref::Auto,
+            theme: ThemeMode::Auto,
+            pin_input: String::new(),
+            stream_cfg: StreamConfig::default(),
+            denoise_level: 0,
+            keyboard_suppress: false,
+            gain_pct: 100,
+            gate_peak: 180,
+            dtx_enabled: true,
+            auto_start_on_launch: false,
+            auto_accept_pc: true,
+            use_wakelock: true,
+            auto_update: false,
+        }
+    }
+}
+
+impl Options {
+    fn pin_u32(&self) -> u32 {
+        self.pin_input.trim().parse::<u32>().unwrap_or(0)
+    }
+
+    /// Hands the options to the engine. A running microphone takes a new format only after a restart.
+    fn apply(&self) {
+        link::ACCEPT_INVITES.store(self.auto_accept_pc, Ordering::Relaxed);
+        set_gain_and_gate_internal(self.gain_pct, self.gate_peak);
+        set_dtx_enabled_internal(self.dtx_enabled);
+        set_uncompressed_internal(self.stream_cfg.uncompressed);
+        set_denoise_internal(self.denoise_level, self.keyboard_suppress);
+        set_pin_internal(self.pin_u32());
+    }
+}
+
+impl MobileMotion {
+    /// Every control that shows an option, with its position.
+    fn controls(&mut self, options: &Options) -> [(&mut Spring, f32); 13] {
+        let switch = |on: bool| on as u8 as f32;
+        let lang = match options.lang_pref {
+            LangPref::Auto => 0.0,
+            LangPref::Ko => 1.0,
+            LangPref::En => 2.0,
+        };
+        [
+            (&mut self.mode_pill, options.theme as u8 as f32),
+            (&mut self.lang_pill, lang),
+            (&mut self.sr_pill, sr_index(options.stream_cfg.sample_rate)),
+            (&mut self.buf_pill, fms_index(options.stream_cfg.frame_ms)),
+            (&mut self.denoise_pill, options.denoise_level as f32),
+            (&mut self.sw_uncomp, switch(options.stream_cfg.uncompressed)),
+            (&mut self.sw_kb, switch(options.keyboard_suppress)),
+            (&mut self.sw_dsp, switch(options.stream_cfg.voice_dsp)),
+            (&mut self.sw_dtx, switch(options.dtx_enabled)),
+            (&mut self.sw_autostart, switch(options.auto_start_on_launch)),
+            (&mut self.sw_autoaccept, switch(options.auto_accept_pc)),
+            (&mut self.sw_wakelock, switch(options.use_wakelock)),
+            (&mut self.sw_update, switch(options.auto_update)),
+        ]
+    }
+}
+
+/// What the button on the toast does.
+enum Offer {
+    /// Brings deleted PCs back.
+    Pcs { saved: Vec<SavedPc>, active: Vec<(Ipv4Addr, u16)> },
+    Options(Box<Options>),
+    /// Opens the page of the Android settings with the permissions of the app.
+    AppSettings,
+}
+
 #[derive(Clone)]
 struct SavedPc {
     ip: Ipv4Addr,
@@ -274,14 +370,14 @@ struct PcEntry {
     port: u16,
     name: String,
     online: bool,
+    saved: bool,
     /// Shown instead of the address.
     note: Option<&'static str>,
 }
 
 struct AppUiModel {
     os_lang: Lang,
-    lang_pref: LangPref,
-    theme: ThemeMode,
+    options: Options,
     os_dark: bool,
     /// Name shown on other devices. Empty means `default_name`.
     device_name: String,
@@ -305,7 +401,6 @@ struct AppUiModel {
     last_content_y0: i32,
     last_bbar_y0: i32,
 
-    pin_input: String,
     saved_pcs: Vec<SavedPc>,
     /// Chosen PCs. All of them are registered.
     active_pcs: Vec<(Ipv4Addr, u16)>,
@@ -317,15 +412,9 @@ struct AppUiModel {
     /// The microphone was waiting for the PC to be registered.
     start_when_paired: bool,
 
-    stream_cfg: StreamConfig,
-    denoise_level: u8,
-    keyboard_suppress: bool,
-    gain_pct: i32,
-    gate_peak: i32,
-    dtx_enabled: bool,
-    auto_start_on_launch: bool,
-    auto_accept_pc: bool,
-    use_wakelock: bool,
+    mic_allowed: bool,
+    /// The user has asked for the microphone, and Android asks for the permission now.
+    start_when_allowed: bool,
     battery_ok: bool,
 
     phone_ips: Vec<(&'static str, Ipv4Addr)>,
@@ -338,7 +427,6 @@ struct AppUiModel {
     notifications_asked: bool,
     notifications_allowed: bool,
     update: Status,
-    auto_update: bool,
     /// Latest version the user has been told about.
     told_version: String,
     /// The user closed the notification. Opening the app or starting the microphone brings it back.
@@ -346,6 +434,7 @@ struct AppUiModel {
     service_retry: Instant,
     connected_since_ms: i64,
     toast_msg: String,
+    offer: Option<Offer>,
     anim: MobileMotion,
 }
 
@@ -404,7 +493,7 @@ fn fms_index(fms: u32) -> f32 {
 impl AppUiModel {
     #[inline]
     fn lang(&self) -> Lang {
-        self.lang_pref.resolve(self.os_lang)
+        self.options.lang_pref.resolve(self.os_lang)
     }
 
     #[inline]
@@ -419,8 +508,8 @@ impl AppUiModel {
 
     /// Crossfades to the palette of the current mode and matches the system bars to it.
     fn refresh_palette(&mut self) {
-        self.anim.theme.set(self.theme.colors(self.os_dark));
-        LIGHT_BARS.store(!self.theme.is_dark(self.os_dark), Ordering::Relaxed);
+        self.anim.theme.set(self.options.theme.colors(self.os_dark));
+        LIGHT_BARS.store(!self.options.theme.is_dark(self.os_dark), Ordering::Relaxed);
         run_on_main(MainTask::SystemBars);
     }
 
@@ -436,7 +525,7 @@ impl AppUiModel {
         let text = match field {
             Field::Name if self.device_name.is_empty() => self.default_name.clone(),
             Field::Name => self.device_name.clone(),
-            Field::Pin => self.pin_input.clone(),
+            Field::Pin => self.options.pin_input.clone(),
             Field::Address => String::new(),
         };
         let caret = text.encode_utf16().count();
@@ -479,10 +568,10 @@ impl AppUiModel {
                 }
             }
             Field::Pin => {
-                if edit.text != self.pin_input {
-                    self.pin_input = edit.text;
-                    set_pin_internal(self.pin_u32());
-                    self.show_toast(if self.pin_u32() > 0 { tr.mob_toast_pin_saved } else { tr.mob_toast_pin_off });
+                if edit.text != self.options.pin_input {
+                    self.options.pin_input = edit.text;
+                    set_pin_internal(self.options.pin_u32());
+                    self.show_toast(if self.options.pin_u32() > 0 { tr.mob_toast_pin_saved } else { tr.mob_toast_pin_off });
                 }
             }
             Field::Address => match parse_ip_port(&edit.text) {
@@ -497,9 +586,61 @@ impl AppUiModel {
         self.save();
     }
 
+    /// Leaves the field because `touched` was touched. What the field reports must not take away an offer that the
+    /// user is about to take.
+    fn leave_edit(&mut self, touched: Option<TouchAction>) {
+        if matches!(touched, Some(TouchAction::BeginEdit(_))) {
+            return;
+        }
+        let offer = self.offer.take_if(|_| touched == Some(TouchAction::TakeOffer));
+        self.finish_edit();
+        self.offer = offer.or(self.offer.take());
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
+        self.offer = None;
         self.anim.toast.show();
+    }
+
+    /// Shows a message with a button.
+    fn show_offer(&mut self, msg: &str, offer: Offer) {
+        self.toast_msg = msg.into();
+        self.offer = Some(offer);
+        self.anim.toast.show_for(TOAST_ACTION_HOLD);
+    }
+
+    /// Saves the options and moves their controls along.
+    fn save_options(&mut self) {
+        for (control, value) in self.anim.controls(&self.options) {
+            control.set_target(value);
+        }
+        self.save();
+    }
+
+    /// Takes the PCs for which `gone` holds off the list until the user undoes it.
+    fn forget_pcs(&mut self, gone: impl Fn(Ipv4Addr) -> bool, msg: &str) {
+        let before = Offer::Pcs { saved: self.saved_pcs.clone(), active: self.active_pcs.clone() };
+        self.saved_pcs.retain(|pc| !gone(pc.ip));
+        self.active_pcs.retain(|(ip, _)| !gone(*ip));
+        self.share_known_keys();
+        self.save();
+        self.show_offer(msg, before);
+    }
+
+    /// Puts deleted PCs back where they were. One that has been registered again meanwhile stays as it is.
+    fn restore_pcs(&mut self, saved: Vec<SavedPc>, active: Vec<(Ipv4Addr, u16)>) {
+        for (at, pc) in saved.into_iter().enumerate() {
+            if !self.saved_pcs.iter().any(|known| known.ip == pc.ip) {
+                self.saved_pcs.insert(at.min(self.saved_pcs.len()), pc);
+            }
+        }
+        // Another one may have been chosen in their place. While streaming, it stays with the PCs that get the sound.
+        if !SHARED.running.load(Ordering::Relaxed) {
+            self.active_pcs = active;
+        }
+        self.share_known_keys();
+        self.save();
     }
 
     fn upsert_saved_pc(&mut self, ip: Ipv4Addr, port: u16, name: &str) {
@@ -623,7 +764,8 @@ impl AppUiModel {
                     _ if outdated => Some(self.tr().pc_badge_outdated),
                     _ => None,
                 };
-                out.push(PcEntry { ip, port, name: self.pc_name(ip).unwrap_or_default(), online, note });
+                let saved = self.saved_pcs.iter().any(|pc| pc.ip == ip);
+                out.push(PcEntry { ip, port, name: self.pc_name(ip).unwrap_or_default(), online, saved, note });
             }
         }
         out.truncate(MAX_PC_ROWS);
@@ -632,32 +774,19 @@ impl AppUiModel {
 
     fn load(data_dir: PathBuf, os: SystemInfo) -> Self {
         let config_file = data_dir.join(SETTINGS_FILE);
-        let mut lang_pref = LangPref::Auto;
-        let mut theme = ThemeMode::Auto;
+        let mut options = Options::default();
         let mut device_name = String::new();
-        let mut pin_input = String::new();
         let mut active_pcs: Vec<(Ipv4Addr, u16)> = Vec::new();
         let mut saved_pcs: Vec<SavedPc> = Vec::new();
-
-        let mut stream_cfg = StreamConfig::default();
-        let mut denoise_level = 0u8;
-        let mut keyboard_suppress = false;
-        let mut gain_pct = 100i32;
-        let mut gate_peak = 180i32;
-        let mut dtx_enabled = true;
-        let mut auto_start_on_launch = false;
-        let mut auto_accept_pc = true;
-        let mut use_wakelock = true;
         let mut notifications_asked = false;
-        let mut auto_update = false;
         let mut told_version = String::new();
 
         if let Ok(txt) = std::fs::read_to_string(&config_file) {
             for line in txt.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k {
-                        "lang" => lang_pref = LangPref::from_str(v),
-                        "theme" => theme = ThemeMode::from_str(v),
+                        "lang" => options.lang_pref = LangPref::from_str(v),
+                        "theme" => options.theme = ThemeMode::from_str(v),
                         "device_name" => device_name = clean_device_name(v),
                         "addr" => {
                             for part in v.split(',') {
@@ -684,53 +813,43 @@ impl AppUiModel {
                                 }
                             }
                         }
-                        "pin" => pin_input = v.to_string(),
-                        "sr" => stream_cfg.sample_rate = v.parse().unwrap_or(48_000),
-                        "uncomp" => stream_cfg.uncompressed = v == "1",
-                        "fms" => stream_cfg.frame_ms = v.parse().unwrap_or(10),
+                        "pin" => options.pin_input = v.to_string(),
+                        "sr" => options.stream_cfg.sample_rate = v.parse().unwrap_or(48_000),
+                        "uncomp" => options.stream_cfg.uncompressed = v == "1",
+                        "fms" => options.stream_cfg.frame_ms = v.parse().unwrap_or(10),
                         "mode" => {
                             // Backward-compatible migration from v0.4.0 presets
                             match v.parse::<i32>().unwrap_or(1) {
-                                0 => { stream_cfg.sample_rate = 24_000; stream_cfg.uncompressed = false; stream_cfg.frame_ms = 20; }
-                                2 => { stream_cfg.sample_rate = 48_000; stream_cfg.uncompressed = true; stream_cfg.frame_ms = 5; }
+                                0 => { options.stream_cfg.sample_rate = 24_000; options.stream_cfg.uncompressed = false; options.stream_cfg.frame_ms = 20; }
+                                2 => { options.stream_cfg.sample_rate = 48_000; options.stream_cfg.uncompressed = true; options.stream_cfg.frame_ms = 5; }
                                 _ => {}
                             }
                         }
-                        "denoise" => denoise_level = v.parse::<u8>().unwrap_or(0).min(2),
-                        "kb" => keyboard_suppress = v == "1",
-                        "gain" => gain_pct = v.parse().unwrap_or(100).clamp(25, 300),
-                        "gate" => gate_peak = v.parse().unwrap_or(180).clamp(0, 1500),
-                        "dsp" => stream_cfg.voice_dsp = v == "1",
-                        "dtx" => dtx_enabled = v == "1",
-                        "autostart" => auto_start_on_launch = v == "1",
-                        "auto" => auto_accept_pc = v == "1",
-                        "wakelock" => use_wakelock = v == "1",
+                        "denoise" => options.denoise_level = v.parse::<u8>().unwrap_or(0).min(2),
+                        "kb" => options.keyboard_suppress = v == "1",
+                        "gain" => options.gain_pct = v.parse().unwrap_or(100).clamp(25, 300),
+                        "gate" => options.gate_peak = v.parse().unwrap_or(180).clamp(0, 1500),
+                        "dsp" => options.stream_cfg.voice_dsp = v == "1",
+                        "dtx" => options.dtx_enabled = v == "1",
+                        "autostart" => options.auto_start_on_launch = v == "1",
+                        "auto" => options.auto_accept_pc = v == "1",
+                        "wakelock" => options.use_wakelock = v == "1",
                         "notify_asked" => notifications_asked = v == "1",
-                        "auto_update" => auto_update = v == "1",
+                        "auto_update" => options.auto_update = v == "1",
                         "told_version" => told_version = v.to_string(),
                         _ => {}
                     }
                 }
             }
         }
-        stream_cfg = stream_cfg.sanitized();
+        options.stream_cfg = options.stream_cfg.sanitized();
         // PCs chosen in 0.8 and earlier have no key yet.
         active_pcs.retain(|(ip, _)| saved_pcs.iter().any(|pc| pc.ip == *ip && pc.key.is_some()));
-        link::ACCEPT_INVITES.store(auto_accept_pc, Ordering::Relaxed);
-        set_gain_and_gate_internal(gain_pct, gate_peak);
-        set_dtx_enabled_internal(dtx_enabled);
-        set_uncompressed_internal(stream_cfg.uncompressed);
-        set_denoise_internal(denoise_level, keyboard_suppress);
+        options.apply();
 
-        let lp = match lang_pref {
-            LangPref::Auto => 0.0,
-            LangPref::Ko => 1.0,
-            LangPref::En => 2.0,
-        };
-        let switch = |on: bool| Spring::control(on as u8 as f32);
-        let anim = MobileMotion {
+        let mut anim = MobileMotion {
             last_tick: Instant::now(),
-            theme: ThemeFade::new(theme.colors(os.dark)),
+            theme: ThemeFade::new(options.theme.colors(os.dark)),
             page: PageMotion::settled(),
             stage: Exchange::new(LinkState::Idle),
             chip: Exchange::new(LinkState::Idle),
@@ -744,30 +863,32 @@ impl AppUiModel {
             meter: LevelMeter::default(),
             pulse_phase: 0.0,
             tab_pill: Spring::nav(0.0),
-            mode_pill: Spring::control(theme as u8 as f32),
-            lang_pill: Spring::control(lp),
-            sr_pill: Spring::control(sr_index(stream_cfg.sample_rate)),
-            buf_pill: Spring::control(fms_index(stream_cfg.frame_ms)),
-            denoise_pill: Spring::control(denoise_level as f32),
-            sw_uncomp: switch(stream_cfg.uncompressed),
-            sw_kb: switch(keyboard_suppress),
-            sw_dsp: switch(stream_cfg.voice_dsp),
-            sw_dtx: switch(dtx_enabled),
-            sw_autostart: switch(auto_start_on_launch),
-            sw_autoaccept: switch(auto_accept_pc),
-            sw_wakelock: switch(use_wakelock),
-            sw_battery: switch(false),
-            sw_update: switch(auto_update),
+            mode_pill: Spring::control(0.0),
+            lang_pill: Spring::control(0.0),
+            sr_pill: Spring::control(0.0),
+            buf_pill: Spring::control(0.0),
+            denoise_pill: Spring::control(0.0),
+            sw_uncomp: Spring::control(0.0),
+            sw_kb: Spring::control(0.0),
+            sw_dsp: Spring::control(0.0),
+            sw_dtx: Spring::control(0.0),
+            sw_autostart: Spring::control(0.0),
+            sw_autoaccept: Spring::control(0.0),
+            sw_wakelock: Spring::control(0.0),
+            sw_battery: Spring::control(0.0),
+            sw_update: Spring::control(0.0),
             update: Exchange::new(Status::Unknown),
             update_fill: Spring::control(0.0),
             help: [Spring::nav(0.0); HELP_CARDS],
             pairing: Spring::nav(0.0),
         };
+        for (control, value) in anim.controls(&options) {
+            control.snap(value);
+        }
 
         let ui = Self {
             os_lang: os.lang,
-            lang_pref,
-            theme,
+            options,
             os_dark: os.dark,
             device_name,
             default_name: os.device_name,
@@ -787,22 +908,14 @@ impl AppUiModel {
             last_win_w: 1080,
             last_content_y0: 260,
             last_bbar_y0: 2000,
-            pin_input,
             saved_pcs,
             active_pcs,
             discovered_pcs: Vec::new(),
             prompt: None,
             asking: None,
             start_when_paired: false,
-            stream_cfg,
-            denoise_level,
-            keyboard_suppress,
-            gain_pct,
-            gate_peak,
-            dtx_enabled,
-            auto_start_on_launch,
-            auto_accept_pc,
-            use_wakelock,
+            mic_allowed: false,
+            start_when_allowed: false,
             battery_ok: false,
             phone_ips: Vec::with_capacity(4),
             zones: Vec::with_capacity(64),
@@ -814,15 +927,14 @@ impl AppUiModel {
             notifications_asked,
             notifications_allowed: false,
             update: Status::Unknown,
-            auto_update,
             told_version,
             service_closed: false,
             service_retry: Instant::now(),
             connected_since_ms: 0,
             toast_msg: String::new(),
+            offer: None,
             anim,
         };
-        set_pin_internal(ui.pin_u32());
         ui.share_known_keys();
         ui
     }
@@ -835,32 +947,28 @@ impl AppUiModel {
         let data = format!(
             "device_name={}\nlang={}\ntheme={}\naddr={}\nsaved_pcs={}\npin={}\nsr={}\nuncomp={}\nfms={}\ndenoise={}\nkb={}\ngain={}\ngate={}\ndsp={}\ndtx={}\nautostart={}\nauto={}\nwakelock={}\nnotify_asked={}\nauto_update={}\ntold_version={}\n",
             self.device_name,
-            self.lang_pref.as_str(),
-            self.theme.as_str(),
+            self.options.lang_pref.as_str(),
+            self.options.theme.as_str(),
             active_str.join(","),
             saved_str.join(","),
-            self.pin_input,
-            self.stream_cfg.sample_rate,
-            if self.stream_cfg.uncompressed { 1 } else { 0 },
-            self.stream_cfg.frame_ms,
-            self.denoise_level,
-            if self.keyboard_suppress { 1 } else { 0 },
-            self.gain_pct,
-            self.gate_peak,
-            if self.stream_cfg.voice_dsp { 1 } else { 0 },
-            if self.dtx_enabled { 1 } else { 0 },
-            if self.auto_start_on_launch { 1 } else { 0 },
-            if self.auto_accept_pc { 1 } else { 0 },
-            if self.use_wakelock { 1 } else { 0 },
+            self.options.pin_input,
+            self.options.stream_cfg.sample_rate,
+            if self.options.stream_cfg.uncompressed { 1 } else { 0 },
+            self.options.stream_cfg.frame_ms,
+            self.options.denoise_level,
+            if self.options.keyboard_suppress { 1 } else { 0 },
+            self.options.gain_pct,
+            self.options.gate_peak,
+            if self.options.stream_cfg.voice_dsp { 1 } else { 0 },
+            if self.options.dtx_enabled { 1 } else { 0 },
+            if self.options.auto_start_on_launch { 1 } else { 0 },
+            if self.options.auto_accept_pc { 1 } else { 0 },
+            if self.options.use_wakelock { 1 } else { 0 },
             self.notifications_asked as u8,
-            self.auto_update as u8,
+            self.options.auto_update as u8,
             self.told_version
         );
         let _ = std::fs::write(&self.config_file, data);
-    }
-
-    fn pin_u32(&self) -> u32 {
-        self.pin_input.trim().parse::<u32>().unwrap_or(0)
     }
 
     fn step_animations(&mut self) -> bool {
@@ -887,6 +995,9 @@ impl AppUiModel {
         moving |= a.grip.step(held, dt);
         moving |= a.focus.step(edit.map(|e| e.field), dt);
         moving |= a.toast.step(dt);
+        if a.toast.position() == 0.0 {
+            self.offer = None;
+        }
         for spring in [
             &mut a.chip_w,
             &mut a.keyboard,
@@ -962,6 +1073,8 @@ const COL_R: i32 = CARD_R - space::CARD_PAD;
 const COL_2: i32 = COL_L + 30;
 const ROW_H: i32 = 48;
 const SEG_W: i32 = 168;
+/// A single button in the control column.
+const BUTTON_W: i32 = 112;
 const SLIDER_KNOB_R: i32 = 9;
 /// Line height of the descriptions below the rows.
 const HELP_LINE: i32 = 17;
@@ -1132,28 +1245,46 @@ impl Painter<'_, '_> {
     }
 
     /// Button whose icon and label are centered together and fade together.
-    fn button(&mut self, rc: UiRect, look: Look, opacity: f32, icon: Icon, label: &str, size: i32, act: TouchAction) {
+    fn button(&mut self, rc: UiRect, look: Look, opacity: f32, icon: impl Into<Option<Icon>>, label: &str, size: i32, act: TouchAction) {
         self.fill(rc, look.fill, look.border, radius::SM);
         #[cfg(test)]
         seen::button(rc);
-        let inner = rc.inset(self.dp(3));
+        let (inner, icon) = (rc.inset(self.dp(3)), icon.into());
         self.group(inner, look.fill, opacity, |p| p.icon_label(rc, icon, label, size, look.ink));
         self.zone(rc, act);
     }
 
-    fn icon_label(&mut self, rc: UiRect, icon: Icon, label: &str, size: i32, color: Rgb) {
+    fn icon_label(&mut self, rc: UiRect, icon: Option<Icon>, label: &str, size: i32, color: Rgb) {
         let text_w = if label.is_empty() { 0 } else { self.text_width(label, size, true) };
-        let icon_w = self.dp(icon_size::BUTTON);
-        let gap = if text_w > 0 { self.dp(6) } else { 0 };
+        let icon_w = if icon.is_some() { self.dp(icon_size::BUTTON) } else { 0 };
+        let gap = if icon.is_some() && text_w > 0 { self.dp(6) } else { 0 };
         let x = (rc.x0 + rc.x1 - icon_w - gap - text_w) / 2;
-        self.icon(UiRect::new(x, rc.y0, x + icon_w, rc.y1), icon_size::BUTTON, icon, color);
+        if let Some(icon) = icon {
+            self.icon(UiRect::new(x, rc.y0, x + icon_w, rc.y1), icon_size::BUTTON, icon, color);
+        }
         if text_w > 0 {
             let x = x + icon_w + gap;
             self.text(UiRect::new(x, rc.y0, x + text_w, rc.y1), label, size, true, color, Align::Left);
         }
     }
 
-    /// Button that also shows its result. A download fills it from the left.
+    /// Installed version and what is known about newer ones, with the button that looks for them.
+    fn update_row(&mut self, y: i32) {
+        let (tr, th, stage) = (self.tr, self.th, self.ui.anim.update);
+        self.row(y, true, Topic { icon: Icon::Download, label: "", about: "" }, 1.0, BUTTON_W, None);
+        let right = COL_R - BUTTON_W - 6;
+        let rc = self.rc(COL_2, y + 5, right, y + 26);
+        self.text(rc, &Named(tr.version, Version::current()).to_string(), FS_BODY, true, th.text_primary, Align::Left);
+        let (shown, opacity) = stage.content(|s| s);
+        let rc = self.rc(COL_2, y + 25, right, y + 43);
+        self.group(rc, th.surface, opacity, |p| {
+            p.text(rc, &shown.line(tr).to_string(), FS_SUB, false, shown.color(&th), Align::Left);
+        });
+        let rc = self.rc(COL_R - BUTTON_W, y + 7, COL_R, y + ROW_H - 7);
+        self.update_button(rc);
+    }
+
+    /// Button that also shows its progress. A download fills it from the left.
     fn update_button(&mut self, rc: UiRect) {
         let (th, act, stage) = (self.th, TouchAction::Update, self.ui.anim.update);
         let (from, to, t) = stage.parts();
@@ -1178,7 +1309,7 @@ impl Painter<'_, '_> {
         let (phase, opacity) = stage.content(|s| s);
         let shown = if phase == self.ui.update.phase() { self.ui.update } else { phase };
         self.group(inner.inset(self.dp(1)), backdrop, opacity, |p| {
-            p.icon_label(rc, shown.icon(), &shown.label(p.tr).to_string(), FS_SUB, look.ink);
+            p.icon_label(rc, Some(shown.icon()), &shown.label(p.tr).to_string(), FS_SUB, look.ink);
         });
         self.zone(rc, act);
     }
@@ -1400,7 +1531,21 @@ impl Painter<'_, '_> {
         seen::layer();
         self.fill(rc, self.th.accent_soft, self.th.accent_border, radius::SM);
         let msg = self.ui.toast_msg.clone();
-        self.text(rc, &msg, FS_SUB, true, self.th.text_primary, Align::Center);
+        let (icon, label) = match self.ui.offer {
+            None => return self.text(rc, &msg, FS_SUB, true, self.th.text_primary, Align::Center),
+            Some(Offer::AppSettings) => (Icon::Sliders, self.tr.tab_settings),
+            Some(_) => (Icon::Undo, self.tr.btn_undo),
+        };
+        let act = TouchAction::TakeOffer;
+        let w = self.text_width(label, FS_SUB, true) + self.dp(icon_size::BUTTON + 6 + 20);
+        let (edge, pad) = (self.dp(4), self.dp(space::CARD_PAD));
+        let button = UiRect::new(rc.x1 - edge - w, rc.y0 + edge, rc.x1 - edge, rc.y1 - edge);
+        let text = UiRect::new(rc.x0 + pad, rc.y0, button.x0 - self.dp(8), rc.y1);
+        self.text(text, &msg, FS_SUB, true, self.th.text_primary, Align::Left);
+        self.button(button, self.look(Tone::Neutral, act), 1.0, icon, label, FS_SUB, act);
+        // Fingers need more room than the button has.
+        let reach = self.dp(10);
+        self.zone(UiRect::new(button.x0 - reach, rc.y0 - reach, rc.x1, rc.y1 + reach), act);
     }
 
     fn bottom_bar(&mut self) {
@@ -1622,7 +1767,7 @@ impl Painter<'_, '_> {
         let rc = self.rc(COL_L, 192, 176, 232);
         self.button(rc, look, opacity, icon, label, FS_BODY, act);
 
-        let cfg = self.ui.stream_cfg;
+        let cfg = self.ui.options.stream_cfg;
         let ((icon, label, act), opacity) = stage.content(|s| match s {
             LinkState::Idle => {
                 let format = format!("{} kHz | {} ms", cfg.sample_rate / 1000, cfg.frame_ms);
@@ -1660,18 +1805,27 @@ impl Painter<'_, '_> {
         self.pc_icon(y, idle.lerp(chosen(th.accent, th.live), on));
 
         let ip = pc.ip.to_string();
-        let (title, sub) = match (pc.name.is_empty(), pc.online) {
-            (named, _) if pc.note.is_some() => (if named { &ip } else { &pc.name }.as_str(), pc.note.unwrap_or("")),
-            (false, _) => (pc.name.as_str(), ip.as_str()),
-            (true, true) => (ip.as_str(), self.tr.pc_badge_ready),
-            (true, false) => (ip.as_str(), self.tr.pc_badge_saved),
+        let state = match pc.note {
+            Some(note) => note,
+            None if !pc.saved => self.tr.pc_badge_new,
+            None if pc.online => self.tr.pc_badge_ready,
+            None => self.tr.pc_badge_saved,
         };
-        let rc = self.rc(COL_L + 42, y + 6, COL_R - 48, y + 28);
+        let (title, sub) = match pc.name.is_empty() {
+            true => (ip.as_str(), state),
+            false if pc.note.is_some() || !pc.saved => (pc.name.as_str(), state),
+            false => (pc.name.as_str(), ip.as_str()),
+        };
+        // A PC that gets sound has to be stopped first.
+        let on_air = on * stage.amount(|s| s != LinkState::Idle);
+        let removable = pc.saved && pc.note.is_none() && on_air < 0.5;
+        let right = COL_R - if removable { 88 } else { 48 };
+        let rc = self.rc(COL_L + 42, y + 6, right, y + 28);
         self.text(rc, title, FS_BODY, true, th.text_primary, Align::Left);
         let sub_color = th.text_secondary.lerp(chosen(th.accent_text, th.live_text), on);
         let rc = self.rc(COL_L + 42, y + 28, COL_L + 56, y + 46);
         self.icon(rc, icon_size::SUB, transport_icon(transport_kind(pc.ip).unwrap_or("Wi-Fi")), sub_color);
-        let rc = self.rc(COL_L + 61, y + 28, COL_R - 48, y + 46);
+        let rc = self.rc(COL_L + 61, y + 28, right, y + 46);
         self.text(rc, sub, FS_SUB, false, sub_color, Align::Left);
 
         let rc = self.pc_control(y);
@@ -1681,6 +1835,14 @@ impl Painter<'_, '_> {
         let (icon, ink) = if check { (Icon::Check, chosen(th.accent_on, th.live_on)) } else { (Icon::Plus, th.text_primary) };
         let inner = rc.inset(self.dp(3));
         self.group(inner, fill, opacity, |p| p.icon(rc, icon_size::BUTTON, icon, ink));
+        if removable {
+            let act = TouchAction::ForgetPc(pc.ip);
+            let rc = self.rc(COL_R - 80, y + 10, COL_R - 48, y + PC_H - 10);
+            let look = self.mix(Tone::Neutral, Tone::Danger, self.ui.anim.press.get(act), act);
+            self.group(rc, th.well, 1.0 - on_air, |p| p.button(rc, look, 1.0, Icon::Trash, "", FS_BODY, act));
+            let rc = self.rc(COL_R - 84, y, COL_R - 44, y + PC_H);
+            self.zone(rc, act);
+        }
     }
 
     fn audio_tab(&mut self) -> i32 {
@@ -1743,12 +1905,12 @@ impl Painter<'_, '_> {
             topic(Icon::Gate, tr.mob_noise_gate, tr.about_gate),
         ];
         let help = self.help_card(y, y + 208, tr.mob_input_level, HelpCard::Input, &topics);
-        let gain = self.ui.gain_pct;
+        let gain = self.ui.options.gain_pct;
         self.ui.vol_rect = self.slider_row(
             y + 44, true, topics[0], &format!("{gain}%"), 1.0, (gain - 25) as f32 / 275.0, DragSlider::Volume,
         );
         self.about(y + 124, &topics[0], help);
-        let gate = self.ui.gate_peak;
+        let gate = self.ui.options.gate_peak;
         let value = if gate == 0 { tr.label_off.to_string() } else { format!("{}%", (gate * 100 + 750) / 1500) };
         self.ui.gate_rect = self.slider_row(
             y + 124, false, topics[1], &value, (gate as f32 / 75.0).min(1.0), gate as f32 / 1500.0, DragSlider::Gate,
@@ -1767,7 +1929,7 @@ impl Painter<'_, '_> {
     }
 
     fn settings_tab(&mut self) -> i32 {
-        let (tr, th) = (self.tr, self.th);
+        let tr = self.tr;
         let topic = |icon, label, about| Topic { icon, label, about };
 
         let topics = [
@@ -1775,8 +1937,9 @@ impl Painter<'_, '_> {
             topic(Icon::AutoStart, tr.mob_auto_start, tr.about_auto_start),
             topic(Icon::Monitor, tr.mob_allow_pc, tr.about_allow_pc),
             topic(Icon::ScreenOff, tr.mob_screen_off, tr.about_screen_off),
+            topic(Icon::Undo, tr.reset_title, tr.about_reset_phone),
         ];
-        let help = self.help_card(0, 340, tr.mob_preferences, HelpCard::General, &topics);
+        let help = self.help_card(0, 388, tr.mob_preferences, HelpCard::General, &topics);
         self.row(44, true, topics[0], 1.0, SEG_W, Some(TouchAction::BeginEdit(Field::Name)));
         let rc = self.rc(COL_R - SEG_W, 51, COL_R, 85);
         let (name, default_name) = (self.ui.device_name.clone(), self.ui.default_name.clone());
@@ -1789,7 +1952,7 @@ impl Painter<'_, '_> {
             (a.sw_autoaccept.value, TouchAction::ToggleAutoAccept),
             (a.sw_wakelock.value, TouchAction::ToggleWakeLock),
         ];
-        self.toggle_rows(92, &topics[1..], &toggles, help);
+        self.toggle_rows(92, &topics[1..4], &toggles, help);
         self.row(236, false, topic(Icon::Theme, tr.theme_section, ""), 1.0, SEG_W, None);
         let pill = self.ui.anim.mode_pill.value;
         self.segmented(236, pill, [
@@ -1804,48 +1967,59 @@ impl Painter<'_, '_> {
             (tr.lang_ko, TouchAction::SetLangPref(LangPref::Ko)),
             (tr.lang_en, TouchAction::SetLangPref(LangPref::En)),
         ]);
+        self.row(332, false, topics[4], 1.0, BUTTON_W, None);
+        let act = TouchAction::ResetOptions;
+        let (rc, look) = (self.rc(COL_R - BUTTON_W, 339, COL_R, 373), self.look(Tone::Neutral, act));
+        self.button(rc, look, 1.0, None, tr.reset_button, FS_SUB, act);
+        self.about(380, &topics[4], help);
 
-        let y = 340 + space::CARD_GAP;
+        let y = 388 + space::CARD_GAP;
         let topics = [
             topic(Icon::PinLock, tr.pc_pin_opt, tr.about_pin),
             topic(Icon::Battery, tr.mob_battery, tr.about_battery),
             topic(Icon::Shield, tr.mob_known_pcs, tr.about_known_pcs),
         ];
         let help = self.help_card(y, y + 196, tr.mob_sec_bg, HelpCard::Security, &topics);
-        let pin_on = (self.ui.pin_u32() > 0) as u8 as f32;
+        let pin_on = (self.ui.options.pin_u32() > 0) as u8 as f32;
         let on = pin_on.max(self.ui.anim.focus.get(Field::Pin));
         self.row(y + 44, true, topics[0], on, SEG_W, Some(TouchAction::BeginEdit(Field::Pin)));
-        let pin = self.ui.pin_input.clone();
+        let pin = self.ui.options.pin_input.clone();
         let rc = self.rc(COL_R - SEG_W, y + 51, COL_R, y + 85);
         self.field(rc, Field::Pin, &pin, tr.label_off, FS_SUB);
         self.about(y + 92, &topics[0], help);
         let battery = [(self.ui.anim.sw_battery.value, TouchAction::RequestBatteryUnrestricted)];
         self.toggle_rows(y + 92, &topics[1..2], &battery, help);
-        let known = self.ui.saved_pcs.iter().filter(|pc| pc.key.is_some()).count();
-        let (label, on) = (format!("{} ({known})", tr.mob_forget), (known > 0) as u8 as f32);
-        self.row(y + 140, false, topics[2], on, 112, None);
+        let known = self.ui.saved_pcs.len();
+        let (label, on) = (format!("{} ({known})", tr.btn_delete_all), (known > 0) as u8 as f32);
+        self.row(y + 140, false, topics[2], on, BUTTON_W, None);
         let act = TouchAction::ForgetPcs;
-        let (rc, look) = (self.rc(COL_R - 112, y + 147, COL_R, y + 181), self.look(Tone::Neutral, act));
-        self.button(rc, look, 0.4 + 0.6 * on, Icon::Close, &label, FS_SUB, act);
+        let (rc, look) = (self.rc(COL_R - BUTTON_W, y + 147, COL_R, y + 181), self.look(Tone::Neutral, act));
+        self.button(rc, look, 0.4 + 0.6 * on, None, &label, FS_SUB, act);
         self.about(y + 188, &topics[2], help);
 
         let y = y + 196 + space::CARD_GAP;
         let topics = [
-            topic(Icon::Download, tr.update_new, tr.about_update),
+            topic(Icon::Download, "", tr.about_update),
             topic(Icon::Refresh, tr.update_auto, tr.about_auto_phone),
+            topic(Icon::Link, "GitHub", tr.about_links),
         ];
-        let help = self.help_card(y, y + 148, tr.update_title, HelpCard::Update, &topics);
-        self.row(y + 44, true, topics[0], 1.0, SEG_W, None);
-        let rc = self.rc(COL_R - SEG_W, y + 51, COL_R, y + 85);
-        self.update_button(rc);
+        let help = self.help_card(y, y + 196, tr.update_title, HelpCard::Update, &topics);
+        self.update_row(y + 44);
         self.about(y + 92, &topics[0], help);
         let auto = [(self.ui.anim.sw_update.value, TouchAction::ToggleAutoUpdate)];
-        self.toggle_rows(y + 92, &topics[1..], &auto, help);
-
-        let y = y + 148;
-        let rc = self.rc(COL_L, y + 10, COL_R, y + 32);
-        self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), FS_SUB, false, th.text_tertiary, Align::Center);
-        y + 32
+        self.toggle_rows(y + 92, &topics[1..2], &auto, help);
+        self.row(y + 140, false, topics[2], 1.0, SEG_W, None);
+        let middle = COL_R - SEG_W / 2;
+        for (x0, x1, label, url) in [
+            (COL_R - SEG_W, middle - space::CONTROL_GAP / 2, tr.link_notes, NOTES_URL),
+            (middle + space::CONTROL_GAP / 2, COL_R, tr.link_report, ISSUES_URL),
+        ] {
+            let act = TouchAction::OpenPage(url);
+            let (rc, look) = (self.rc(x0, y + 147, x1, y + 181), self.look(Tone::Neutral, act));
+            self.button(rc, look, 1.0, None, label, FS_SUB, act);
+        }
+        self.about(y + 188, &topics[2], help);
+        y + 196
     }
 }
 

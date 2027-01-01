@@ -12,10 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use soundlink_core::crypto::sha256;
-use soundlink_core::update::{Release, Status, Task, Updates, DOWNLOAD_URL, LATEST_URL, MAX_BYTES, USER_AGENT};
+use soundlink_core::update::{
+    Release, Status, Task, Updates, DOWNLOAD_URL, LATEST_URL, MAX_BYTES, MIN_CHECK_MS, USER_AGENT,
+};
 
 const FILE: &str = "soundlink-pc.exe";
 /// Tells the new version that it replaces one that is about to end.
@@ -26,7 +28,6 @@ static UPDATES: Mutex<Updates> = Mutex::new(Updates::new(60));
 /// Neither a phone nor an open window needs the app.
 static UNUSED: AtomicBool = AtomicBool::new(false);
 static IN_TRAY: AtomicBool = AtomicBool::new(false);
-static FAILED: AtomicBool = AtomicBool::new(false);
 static REPLACED: AtomicBool = AtomicBool::new(false);
 
 fn updates() -> MutexGuard<'static, Updates> {
@@ -56,11 +57,6 @@ pub fn press() {
     run(task, true);
 }
 
-/// Whether a step the user asked for has failed since the last call.
-pub fn take_failure() -> bool {
-    FAILED.swap(false, Ordering::Relaxed)
-}
-
 /// Whether the new version has started and waits for this one to end.
 pub fn is_replaced() -> bool {
     REPLACED.load(Ordering::Relaxed)
@@ -69,21 +65,19 @@ pub fn is_replaced() -> bool {
 fn run(task: Option<Task>, asked: bool) {
     let Some(task) = task else { return };
     let spawned = thread::Builder::new().name("soundlink-update".into()).spawn(move || {
-        let told = match task {
+        match task {
             Task::Check => {
+                let begun = Instant::now();
                 let answer = fetch(LATEST_URL, 1 << 20, |_| ()).ok();
                 let newest = answer.and_then(|json| Release::parse(&String::from_utf8_lossy(&json), FILE));
-                updates().checked(newest, now())
+                thread::sleep(Duration::from_millis(MIN_CHECK_MS).saturating_sub(begun.elapsed()));
+                updates().checked(newest, now());
             }
             Task::Install(release) => match install(&release, asked) {
-                Ok(()) => {
-                    REPLACED.store(true, Ordering::Relaxed);
-                    false
-                }
+                Ok(()) => REPLACED.store(true, Ordering::Relaxed),
                 Err(_) => updates().failed(now()),
             },
-        };
-        FAILED.fetch_or(told, Ordering::Relaxed);
+        }
     });
     if spawned.is_err() {
         updates().failed(now());

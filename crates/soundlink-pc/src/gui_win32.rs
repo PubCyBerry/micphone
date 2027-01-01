@@ -12,6 +12,7 @@
 #[cfg(test)]
 mod layout_test;
 mod osd;
+mod text_edit;
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -29,27 +30,29 @@ use soundlink_core::icons::{
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 use soundlink_core::motion::{
     selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, FADE_RATE, PULSE_RATE,
+    TOAST_ACTION_HOLD,
 };
 use soundlink_core::protocol::{is_device_name_char, MAX_DEVICE_NAME_BYTES};
-use soundlink_core::update::{Named, Status, Version};
+use soundlink_core::update::{Named, Status, Version, ISSUES_URL, NOTES_URL};
 
 #[cfg(test)]
 use soundlink_uicheck as seen;
 
 use crate::config::{
-    detect_windows_ui_lang, normalize_device_name, set_windows_startup, windows_prefers_dark, AppConfig,
+    detect_windows_ui_lang, normalize_device_name, set_windows_startup, windows_prefers_dark, AppConfig, SavedPeer,
 };
 use crate::link::{links, Notice, Pairing};
 use crate::net::{
-    disconnect_all_sources, disconnect_source_by_ip, list_connected_sources,
-    list_discovered_phones, seed_saved_peers, send_connect_invite, set_interface_broadcasts, set_pin,
+    disconnect_all_sources, disconnect_source_by_ip, is_port_taken, list_connected_sources,
+    list_discovered_phones, move_to_port, send_connect_invite, set_interface_broadcasts, set_pin, set_saved_peers,
     set_local_name, set_target_buffer_ms, toggle_source_mute, total_dropped_packets, ConnectedSourceInfo,
     DiscoveredPhone, STATE,
 };
 use crate::net_if::{query_local_network, HostNetworkInfo};
 use crate::shortcut::{modifier_of, modifiers_label, Shortcut, VK_BACK, VK_DELETE, VK_ESCAPE};
 use crate::update;
-use crate::wasapi::{probe_virtual_loopback, WasapiEndpoint};
+use crate::wasapi::{enumerate_output_devices, follow_outputs, play_on, probe_virtual_loopback, WasapiEndpoint};
+use text_edit::{Cursor, Limits};
 
 type HWND = *mut c_void;
 type HMENU = *mut c_void;
@@ -70,6 +73,7 @@ const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WIN_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
@@ -97,6 +101,7 @@ const MAPVK_VSC_TO_VK: u32 = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 const HOTKEY_MUTE: i32 = 1;
 const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
@@ -116,6 +121,9 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_DEVICECHANGE: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_SETICON: u32 = 0x0080;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
@@ -156,6 +164,7 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const TPM_LEFTALIGN: u32 = 0x0000;
 const TPM_RETURNCMD: u32 = 0x0100;
 const MF_STRING: u32 = 0x0000;
+const MF_SEPARATOR: u32 = 0x0800;
 
 const TRANSPARENT: i32 = 1;
 const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
@@ -174,13 +183,20 @@ const DT_END_ELLIPSIS: u32 = 0x8000;
 const IDI_APPLICATION: *const u16 = 32512 as *const u16;
 const IDC_HAND: *const u16 = 32649 as *const u16;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
+const IDC_IBEAM: *const u16 = 32513 as *const u16;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
 
 const ID_TRAY_SHOW: usize = 201;
 const ID_TRAY_MUTE: usize = 202;
 const ID_TRAY_QUIT: usize = 203;
+const ID_TRAY_SETTINGS: usize = 204;
+const ID_TRAY_DISCONNECT: usize = 205;
 const TIMER_UI_REFRESH: usize = 1;
+/// Runs once, a moment after Windows has reported the last of several changes.
+const TIMER_OUTPUTS: usize = 2;
+const OUTPUTS_SETTLE_MS: u32 = 400;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const TIMER_FAST_MS: u32 = 10;
 const TIMER_IDLE_MS: u32 = 400;
 
@@ -203,6 +219,9 @@ const HELP_W: i32 = 336;
 const HELP_LINE: i32 = 16;
 const SLIDER_KNOB_R: i32 = 8;
 const HEADER_H: i32 = 60;
+/// Messages slide into the band below the cards.
+const TOAST_Y: i32 = BASE_H - 34;
+const TOAST_H: i32 = 30;
 /// Rows of the device list. The first one takes an address, the others are devices.
 const ENTRY_Y: i32 = 396;
 const ENTRY_H: i32 = 48;
@@ -245,6 +264,14 @@ impl RECT {
     const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
         Self { left, top, right, bottom }
     }
+}
+
+#[repr(C)]
+struct MONITORINFO {
+    size: u32,
+    monitor: RECT,
+    work: RECT,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -381,6 +408,7 @@ extern "system" {
     fn AppendMenuW(hMenu: HMENU, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
     fn TrackPopupMenu(hMenu: HMENU, uFlags: u32, x: i32, y: i32, nReserved: i32, hWnd: HWND, prcRect: *const RECT) -> i32;
     fn DestroyMenu(hMenu: HMENU) -> i32;
+    fn SetMenuDefaultItem(hMenu: HMENU, uItem: u32, fByPos: u32) -> i32;
     fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     fn OpenClipboard(hWndNewOwner: HWND) -> i32;
     fn EmptyClipboard() -> i32;
@@ -396,6 +424,9 @@ extern "system" {
     fn DestroyIcon(hIcon: HICON) -> i32;
     fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
     fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
+    fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> i32;
+    fn MonitorFromWindow(hwnd: HWND, dwFlags: u32) -> *mut c_void;
+    fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> i32;
     fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
 }
 
@@ -417,6 +448,8 @@ extern "system" {
     fn DeleteObject(ho: HGDIOBJ) -> i32;
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    fn SelectClipRgn(hdc: HDC, hrgn: *mut c_void) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn AddFontMemResourceEx(pFileView: *const c_void, cjSize: u32, pvReserved: *mut c_void, pNumFonts: *mut u32) -> *mut c_void;
     fn GetGlyphIndicesW(hdc: HDC, lpstr: *const u16, c: i32, pgi: *mut u16, fl: u32) -> u32;
@@ -481,6 +514,10 @@ impl Imm {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NOTIFYICONDATAW) -> i32;
+    fn ShellExecuteW(
+        hwnd: HWND, lpOperation: *const u16, lpFile: *const u16, lpParameters: *const u16, lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> isize;
 }
 
 // ============================================================================
@@ -905,6 +942,11 @@ enum HitAction {
     FocusField(TextField),
     ConnectManualIp,
     ConnectPeer(Ipv4Addr),
+    ForgetPhone(Ipv4Addr),
+    /// Shows other devices of a list that is longer than its card.
+    TurnPage(i32),
+    /// Takes back what the toast reports.
+    Undo,
     RefreshDevices,
     SetBufferPreset(u32),
     SetDenoiseLevel(u8),
@@ -918,6 +960,8 @@ enum HitAction {
     /// Checks for a new version or installs the one that was found.
     Update,
     ToggleAutoUpdate,
+    OpenPage(&'static str),
+    ResetOptions,
     ToggleAutoReconnect,
     SetTheme(ThemeMode),
     SetLangPref(LangPref),
@@ -941,6 +985,12 @@ enum HelpCard {
 }
 
 const HELP_CARDS: usize = 7;
+
+/// What the button on the toast brings back.
+enum Undo {
+    Phone { at: usize, peer: SavedPeer, was_last: bool },
+    Options(Box<AppConfig>),
+}
 
 /// What a card with a help button shows right now: its controls or their descriptions.
 #[derive(Clone, Copy)]
@@ -1005,15 +1055,9 @@ struct MotionState {
 
 impl MotionState {
     fn new(cfg: &AppConfig, os_dark: bool) -> Self {
-        let lp = match cfg.lang {
-            LangPref::Auto => 0.0,
-            LangPref::Ko => 1.0,
-            LangPref::En => 2.0,
-        };
-        let switch = |on: bool| Spring::control(on as u8 as f32);
         let device = STATE.selected_device_idx.load(Ordering::Relaxed);
         let preset = BUFFER_PRESETS.iter().position(|&ms| ms == cfg.target_buffer_ms);
-        Self {
+        let mut motion = Self {
             last_tick: Instant::now(),
             theme: ThemeFade::new(cfg.theme.colors(os_dark)),
             page: PageMotion::settled(),
@@ -1030,26 +1074,26 @@ impl MotionState {
             toast: ToastMotion::hidden(),
             meter: LevelMeter::default(),
             tab_pill: Spring::nav(0.0),
-            mode_pill: Spring::control(cfg.theme as u8 as f32),
-            lang_pill: Spring::control(lp),
-            denoise_pill: Spring::control(cfg.denoise_level.min(2) as f32),
+            mode_pill: Spring::control(0.0),
+            lang_pill: Spring::control(0.0),
+            denoise_pill: Spring::control(0.0),
             output_pill: Spring::control(0.0),
             preset_pill: Spring::control(preset.unwrap_or(1) as f32),
             preset_shown: preset.is_some() as u8 as f32,
-            sw_kb_suppress: switch(cfg.keyboard_suppress),
-            sw_limiter: switch(cfg.soft_limiter),
-            sw_ac3: switch(cfg.use_iaudioclient3),
-            sw_boot: switch(cfg.start_on_boot),
-            sw_min: switch(cfg.start_minimized),
-            sw_tray_close: switch(cfg.minimize_to_tray_on_close),
-            sw_reconnect: switch(cfg.auto_reconnect),
-            sw_update: switch(cfg.auto_update),
+            sw_kb_suppress: Spring::control(0.0),
+            sw_limiter: Spring::control(0.0),
+            sw_ac3: Spring::control(0.0),
+            sw_boot: Spring::control(0.0),
+            sw_min: Spring::control(0.0),
+            sw_tray_close: Spring::control(0.0),
+            sw_reconnect: Spring::control(0.0),
+            sw_update: Spring::control(0.0),
             update: Exchange::new(Status::Unknown),
             update_fill: Spring::control(0.0),
             help: [Spring::control(0.0); HELP_CARDS],
-            vol_anim: Spring::control(cfg.gain_pct as f32 / 300.0),
-            buf_anim: Spring::control(cfg.target_buffer_ms.saturating_sub(5) as f32 / 145.0),
-            gate_anim: Spring::control(cfg.noise_gate_permille as f32 / 150.0),
+            vol_anim: Spring::control(0.0),
+            buf_anim: Spring::control(0.0),
+            gate_anim: Spring::control(0.0),
             refresh_spin: 0.0,
             copied_ip: None,
             copied_hold_sec: 0.0,
@@ -1058,7 +1102,37 @@ impl MotionState {
             fast_timer: false,
             hidden_to_tray: false,
             last_tray_sig: u32::MAX,
+        };
+        for (control, value) in motion.controls(cfg) {
+            control.snap(value);
         }
+        motion
+    }
+
+    /// Every control that shows an option, with its position.
+    fn controls(&mut self, cfg: &AppConfig) -> [(&mut Spring, f32); 14] {
+        let switch = |on: bool| on as u8 as f32;
+        let lang = match cfg.lang {
+            LangPref::Auto => 0.0,
+            LangPref::Ko => 1.0,
+            LangPref::En => 2.0,
+        };
+        [
+            (&mut self.mode_pill, cfg.theme as u8 as f32),
+            (&mut self.lang_pill, lang),
+            (&mut self.denoise_pill, cfg.denoise_level.min(2) as f32),
+            (&mut self.sw_kb_suppress, switch(cfg.keyboard_suppress)),
+            (&mut self.sw_limiter, switch(cfg.soft_limiter)),
+            (&mut self.sw_ac3, switch(cfg.use_iaudioclient3)),
+            (&mut self.sw_boot, switch(cfg.start_on_boot)),
+            (&mut self.sw_min, switch(cfg.start_minimized)),
+            (&mut self.sw_tray_close, switch(cfg.minimize_to_tray_on_close)),
+            (&mut self.sw_reconnect, switch(cfg.auto_reconnect)),
+            (&mut self.sw_update, switch(cfg.auto_update)),
+            (&mut self.vol_anim, cfg.gain_pct as f32 / 300.0),
+            (&mut self.buf_anim, cfg.target_buffer_ms.saturating_sub(5) as f32 / 145.0),
+            (&mut self.gate_anim, cfg.noise_gate_permille as f32 / 150.0),
+        ]
     }
 }
 
@@ -1071,6 +1145,8 @@ struct DeviceEntry {
     connected: bool,
     muted: bool,
     ready: bool,
+    /// Saved on this computer and not in use.
+    removable: bool,
 }
 
 struct UiState {
@@ -1093,6 +1169,15 @@ struct UiState {
     port_input: String,
     pin_input: String,
     name_input: String,
+    /// Caret and selection of the focused field.
+    cursor: Cursor,
+    /// Where the mouse has been pressed on the focused field and where it has dragged to since. The next frame
+    /// knows the text there.
+    field_press: Option<i32>,
+    field_drag: Option<i32>,
+    selecting: bool,
+    /// How far the text of the focused field has moved to the left.
+    field_scroll: i32,
     /// Text the IME is still composing in the focused field.
     composition: String,
     /// Where the focused field draws its caret, for placing the IME candidate window.
@@ -1103,10 +1188,14 @@ struct UiState {
     held_mods: u32,
     /// Another program already has the shortcut.
     shortcut_taken: bool,
+    port_taken: bool,
+    /// First group of devices on the list that is shown.
+    entry_page: usize,
     vol_rect: Rect,
     buf_rect: Rect,
     gate_rect: Rect,
     toast_msg: String,
+    undo: Option<Undo>,
     update: Status,
     /// Invite that has not led to a connection yet.
     pairing: Option<(Ipv4Addr, Pairing)>,
@@ -1115,6 +1204,8 @@ struct UiState {
     probe_status: String,
     probe_ok: bool,
     last_recorded_clients: Vec<u32>,
+    /// Id of the device that plays whenever it is there.
+    chosen_output: String,
     anim: MotionState,
 }
 
@@ -1124,7 +1215,7 @@ const fn scale_dpi(logical: i32, dpi: i32) -> i32 {
 }
 
 impl UiState {
-    fn new(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>) -> Self {
+    fn new(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, chosen_output: String) -> Self {
         let os_dark = windows_prefers_dark();
         Self {
             dpi: 96,
@@ -1145,22 +1236,31 @@ impl UiState {
             port_input: cfg.port.to_string(),
             pin_input: if cfg.pin > 0 { cfg.pin.to_string() } else { String::new() },
             name_input: cfg.device_name.clone(),
+            cursor: Cursor::default(),
+            field_press: None,
+            field_drag: None,
+            selecting: false,
+            field_scroll: 0,
             composition: String::new(),
             caret_pos: POINT { x: 0, y: 0 },
             drop_ime_result: false,
             high_surrogate: 0,
             held_mods: 0,
             shortcut_taken: false,
+            port_taken: false,
+            entry_page: 0,
             vol_rect: Rect::new(0, 0, 0, 0),
             buf_rect: Rect::new(0, 0, 0, 0),
             gate_rect: Rect::new(0, 0, 0, 0),
             toast_msg: String::new(),
+            undo: None,
             update: Status::Unknown,
             pairing: None,
             link_line: String::new(),
             probe_status: String::new(),
             probe_ok: false,
             last_recorded_clients: Vec::new(),
+            chosen_output,
             anim: MotionState::new(&cfg, os_dark),
             cfg,
         }
@@ -1209,7 +1309,104 @@ impl UiState {
         self.anim.theme.set(self.cfg.theme.colors(self.os_dark));
     }
 
-    /// Connected devices first, then the ones that can be connected.
+    /// Saves the options and moves their controls along.
+    fn save_options(&mut self) {
+        for (control, value) in self.anim.controls(&self.cfg) {
+            control.set_target(value);
+        }
+        self.cfg.save();
+    }
+
+    /// Text, caret and limits of the focused field.
+    fn field(&mut self) -> Option<(&mut String, &mut Cursor, Limits)> {
+        let digits = |max_bytes| Limits { allowed: |c| c.is_ascii_digit(), max_bytes };
+        let (text, limits) = match self.focus {
+            TextField::ConnectIp => {
+                (&mut self.ip_input, Limits { allowed: |c| c.is_ascii_digit() || c == '.' || c == ':', max_bytes: 21 })
+            }
+            TextField::UdpPort => (&mut self.port_input, digits(5)),
+            TextField::SecurityPin => (&mut self.pin_input, digits(8)),
+            TextField::DeviceName => {
+                (&mut self.name_input, Limits { allowed: is_device_name_char, max_bytes: MAX_DEVICE_NAME_BYTES })
+            }
+            TextField::Shortcut | TextField::None => return None,
+        };
+        Some((text, &mut self.cursor, limits))
+    }
+
+    fn focus_field(&mut self, field: TextField) {
+        if self.focus != field {
+            self.focus = field;
+            self.field_scroll = 0;
+            self.cursor = Cursor::default();
+        }
+        self.anim.caret_phase = 0.0;
+    }
+
+    fn choose_output(&mut self, index: usize) {
+        let Some(device) = self.devices.get(index) else { return };
+        STATE.selected_device_idx.store(index, Ordering::Relaxed);
+        play_on(&device.id);
+        self.chosen_output = device.id.clone();
+        self.cfg.preferred_device_id = device.id.clone();
+        self.cfg.save();
+    }
+
+    /// Takes the devices that Windows has now. Returns whether anything changed.
+    fn take_outputs(&mut self, now: Vec<WasapiEndpoint>) -> bool {
+        let playing = STATE.selected_device_idx.load(Ordering::Relaxed);
+        let (devices, index) = follow_outputs(&self.devices, playing, now, &self.chosen_output);
+        if devices == self.devices && index == playing {
+            return false;
+        }
+        let usable = |d: &&WasapiEndpoint| d.connected;
+        let before = self.devices.get(playing).filter(usable).map(|d| &d.id);
+        if let Some(device) = devices.get(index).filter(usable).filter(|d| Some(&d.id) != before) {
+            play_on(&device.id);
+        }
+        self.devices = devices;
+        STATE.selected_device_idx.store(index, Ordering::Relaxed);
+        true
+    }
+
+    /// Takes a saved phone off the list until the user undoes it.
+    fn forget_phone(&mut self, ip: Ipv4Addr) {
+        let Some(at) = self.cfg.saved_peers.iter().position(|p| p.ip == ip) else { return };
+        let peer = self.cfg.saved_peers[at].clone();
+        let was_last = self.cfg.last_phone_ip == ip.to_string();
+        self.cfg.forget_peers(|saved| saved == ip);
+        self.cfg.save();
+        self.share_saved_phones();
+        // It is saved again when it connects.
+        self.last_recorded_clients.retain(|known| *known != u32::from(ip));
+        self.show_undo(self.tr().toast_forgot_phone, Undo::Phone { at, peer, was_last });
+    }
+
+    fn remember_phone(&mut self, at: usize, peer: SavedPeer, was_last: bool) {
+        if was_last {
+            self.cfg.last_phone_ip = peer.ip.to_string();
+        }
+        if !self.cfg.saved_peers.iter().any(|p| p.ip == peer.ip) {
+            self.cfg.saved_peers.insert(at.min(self.cfg.saved_peers.len()), peer);
+        }
+        self.cfg.save();
+        self.share_saved_phones();
+    }
+
+    fn share_saved_phones(&mut self) {
+        set_saved_peers(&self.cfg.saved_peers);
+        self.phones_cache = list_discovered_phones();
+    }
+
+    /// The part of the device list that fits on its card, the number of this part and of all parts.
+    fn shown_entries(&self) -> (Vec<DeviceEntry>, usize, usize) {
+        let entries = self.device_entries();
+        let pages = entries.len().div_ceil(MAX_ENTRIES).max(1);
+        let page = self.entry_page.min(pages - 1);
+        (entries.into_iter().skip(page * MAX_ENTRIES).take(MAX_ENTRIES).collect(), page, pages)
+    }
+
+    /// Connected devices first, then the ones that can be connected, the last used one at the top.
     fn device_entries(&self) -> Vec<DeviceEntry> {
         let tr = self.tr();
         let connected = self.connected_cache.iter().map(|c| DeviceEntry {
@@ -1220,15 +1417,20 @@ impl UiState {
             connected: true,
             muted: c.muted,
             ready: true,
+            removable: false,
         });
         let available = self.phones_cache.iter().filter(|p| !self.connected_cache.iter().any(|c| c.ip == p.ip));
-        let available = available.map(|p| DeviceEntry {
+        let mut available: Vec<_> = available.collect();
+        let rank = |ip| self.cfg.saved_peers.iter().position(|p| p.ip == ip).unwrap_or(usize::MAX);
+        available.sort_by_key(|p| (!p.app_ready, rank(p.ip)));
+        let available = available.into_iter().map(|p| DeviceEntry {
             ip: p.ip,
             name: p.name.clone(),
             transport: p.transport,
             status: match self.pairing {
                 Some((ip, Pairing::Waiting(code))) if ip == p.ip => format!("{} {}", tr.pair_code, code_text(code)),
                 _ if p.outdated => tr.pc_badge_outdated.into(),
+                _ if p.app_ready && !p.saved => tr.pc_badge_new.into(),
                 _ if p.app_ready => tr.pc_badge_ready.into(),
                 _ if p.saved => tr.pc_badge_saved.into(),
                 _ => tr.pc_badge_recent.into(),
@@ -1236,8 +1438,9 @@ impl UiState {
             connected: false,
             muted: false,
             ready: p.app_ready,
+            removable: p.saved && self.pairing.is_none_or(|(ip, _)| ip != p.ip),
         });
-        connected.chain(available).take(MAX_ENTRIES).collect()
+        connected.chain(available).collect()
     }
 
     fn update_link_line(&mut self) {
@@ -1254,7 +1457,15 @@ impl UiState {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
+        self.undo = None;
         self.anim.toast.show();
+    }
+
+    /// Reports a change that the button on the toast takes back.
+    fn show_undo(&mut self, msg: &str, undo: Undo) {
+        self.toast_msg = msg.into();
+        self.undo = Some(undo);
+        self.anim.toast.show_for(TOAST_ACTION_HOLD);
     }
 
     /// Shows the progress of an invite. The code stays on the window, or on the screen while the window is
@@ -1281,14 +1492,11 @@ impl UiState {
 
     /// Shows where the search for a new version is, and tells once about each version. An automatic update
     /// behind a closed window tells when it is done. Returns whether anything changed.
-    unsafe fn follow_update(&mut self, hwnd: HWND, status: Status, failed: bool) -> bool {
+    unsafe fn follow_update(&mut self, hwnd: HWND, status: Status) -> bool {
         let tr = self.tr();
         let changed = core::mem::replace(&mut self.update, status) != status;
-        if failed {
-            self.show_toast(tr.toast_update_failed);
-        }
         let hidden = self.anim.hidden_to_tray;
-        let Status::Available(release) = status else { return changed || failed };
+        let Status::Available(release) = status else { return changed };
         let version = release.version.to_string();
         if self.cfg.told_version != version && !(self.cfg.auto_update && hidden) {
             self.cfg.told_version = version;
@@ -1296,7 +1504,7 @@ impl UiState {
             let found = Named(tr.update_found, release.version).to_string();
             if hidden { show_balloon(hwnd, &found, tr.update_where) } else { self.show_toast(found) }
         }
-        changed || failed
+        changed
     }
 
     fn step_animations(&mut self) -> bool {
@@ -1314,7 +1522,7 @@ impl UiState {
         let is_virtual = self.devices.get(device).is_some_and(|d| d.is_virtual);
         let target_ms = STATE.target_buffer_ms.load(Ordering::Relaxed);
         let preset = BUFFER_PRESETS.iter().position(|&ms| ms == target_ms);
-        let entries = self.device_entries();
+        let (entries, ..) = self.shown_entries();
         let dragging = (self.dragging != DragSlider::None).then_some(self.dragging);
         let focus = (self.focus != TextField::None).then_some(self.focus);
 
@@ -1340,6 +1548,9 @@ impl UiState {
         active |= a.focus.step(focus, dt);
         active |= a.copied.step(a.copied_ip, dt) | a.copied_ip.is_some();
         active |= a.toast.step(dt);
+        if a.toast.position() == 0.0 {
+            self.undo = None;
+        }
         let (shown, moving) = approach(a.preset_shown, preset.is_some() as u8 as f32, FADE_RATE, dt);
         a.preset_shown = shown;
         active |= moving;
@@ -1518,6 +1729,31 @@ unsafe fn query_window_dpi(hwnd: HWND) -> i32 {
         }
     }
     96
+}
+
+/// Desktop without the taskbar on the monitor of `hwnd`.
+unsafe fn work_area(hwnd: HWND) -> RECT {
+    let mut info: MONITORINFO = core::mem::zeroed();
+    info.size = core::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+    info.work
+}
+
+/// Where a window of `size` goes: where it was, moved as little as needed to be fully visible, or the middle.
+fn place_in(work: &RECT, size: (i32, i32), was: Option<(i32, i32)>) -> (i32, i32) {
+    let place = |low: i32, high: i32, size: i32, was: Option<i32>| {
+        was.unwrap_or((low + high - size) / 2).min(high - size).max(low)
+    };
+    (
+        place(work.left, work.right, size.0, was.map(|(x, _)| x)),
+        place(work.top, work.bottom, size.1, was.map(|(_, y)| y)),
+    )
+}
+
+/// Opens `url` in the browser. Windows can send messages meanwhile, so the caller must not hold the state.
+unsafe fn open_page(hwnd: HWND, url: &str) {
+    AllowSetForegroundWindow(ASFW_ANY);
+    ShellExecuteW(hwnd, wide("open").as_ptr(), wide(url).as_ptr(), null(), null(), SW_SHOW);
 }
 
 /// The client area covers the whole window, so the window has the size of the layout.
@@ -1742,7 +1978,26 @@ impl Painter<'_, '_> {
         self.zone(rc, act);
     }
 
-    /// Button that also shows its result. A download fills it from the left.
+    /// Installed version and what is known about newer ones, with the button that looks for them.
+    unsafe fn update_row(&mut self, y: i32, side: Side) {
+        let (tr, th, stage) = (self.tr, self.th, self.ui.anim.update);
+        self.row(y, true, Topic { icon: Icon::Download, label: "", about: tr.about_update }, 1.0, SEG_W, None, side);
+        let right = COL_R - 8 - if side.help { HELP_W } else { SEG_W };
+        let rc = self.rc(COL_L + 32, y + 4, right, y + 4 + HELP_LINE);
+        self.text(rc, &Named(tr.version, Version::current()).to_string(), Font::Bold, th.text_primary, DT_LEFT);
+        let (shown, opacity) = stage.content(|s| s);
+        let rc = self.rc(COL_L + 32, y + 4 + HELP_LINE, right, y + 4 + HELP_LINE * 2);
+        self.group(rc, th.surface, opacity, |p| {
+            p.text(rc, &shown.line(tr).to_string(), Font::Sub, shown.color(&th), DT_LEFT);
+        });
+        let rc = self.rc(COL_R - HELP_W, y + 4, COL_R, y + ROW_H - 4);
+        self.side(side, rc, tr.about_update, |p| {
+            let rc = p.rc(COL_R - SEG_W, y + 4, COL_R, y + ROW_H - 4);
+            p.update_button(rc);
+        });
+    }
+
+    /// Button that also shows its progress. A download fills it from the left.
     unsafe fn update_button(&mut self, rc: Rect) {
         let (th, act, stage) = (self.th, HitAction::Update, self.ui.anim.update);
         let (from, to, t) = stage.parts();
@@ -1837,6 +2092,20 @@ impl Painter<'_, '_> {
         });
     }
 
+    /// Buttons that share the control column of the row at `y`.
+    unsafe fn button_row<const N: usize>(&mut self, y: i32, topic: Topic, side: Side, buttons: [(&str, HitAction); N]) {
+        self.row(y, false, topic, 1.0, SEG_W, None, side);
+        let rc = self.rc(COL_R - HELP_W, y + 4, COL_R, y + ROW_H - 4);
+        self.side(side, rc, topic.about, |p| {
+            let w = (SEG_W - (N as i32 - 1) * space::CONTROL_GAP) / N as i32;
+            for (i, (label, act)) in buttons.into_iter().enumerate() {
+                let x = COL_R - SEG_W + i as i32 * (w + space::CONTROL_GAP);
+                let rc = p.rc(x, y + 4, x + w, y + ROW_H - 4);
+                p.button(rc, p.look(Tone::Neutral, act), 1.0, None, label, act);
+            }
+        });
+    }
+
     /// Text field filling the control column of the row at `y`. The whole row leads to the field.
     unsafe fn field_row(&mut self, y: i32, first: bool, topic: Topic, on: f32, side: Side, which: TextField, value: &str, placeholder: &str) {
         self.row(y, first, topic, on, SEG_W, Some(HitAction::FocusField(which)), side);
@@ -1918,33 +2187,69 @@ impl Painter<'_, '_> {
         self.field_in(rc, inner, which, value, placeholder);
     }
 
-    /// Text field with its text in `inner`. Long text moves left so that the caret stays visible.
+    /// Text field with its text in `inner`.
     unsafe fn field_in(&mut self, rc: Rect, inner: Rect, which: TextField, value: &str, placeholder: &str) {
         let th = self.th;
         let border = th.border.lerp(th.border_hover, self.ui.anim.hover.get(HitAction::FocusField(which)));
         self.fill(rc, th.well, border.lerp(th.accent, self.ui.anim.focus.get(which)), radius::SM);
-        let mut shown = value.to_string();
         if self.ui.focus == which {
-            shown += &self.ui.composition;
-            let caret_w = self.s(1).max(1);
-            let mut width = self.text_width(&shown, Font::Body);
-            while width > inner.w() - caret_w * 2 {
-                shown.remove(0);
-                width = self.text_width(&shown, Font::Body);
-            }
-            let caret_x = inner.x0 + width + caret_w;
-            if self.ui.anim.caret_phase < 0.55 {
-                let (mid, half) = ((rc.y0 + rc.y1) / 2, self.s(8));
-                self.cv.fill_rect_solid(Rect::new(caret_x, mid - half, caret_x + caret_w, mid + half), th.accent);
-            }
-            self.ui.caret_pos = POINT { x: caret_x, y: rc.y0 };
-        }
-        if shown.is_empty() {
+            self.focused_text(rc, inner, which, value, placeholder);
+        } else if value.is_empty() {
             self.text(inner, placeholder, Font::Body, th.text_tertiary, DT_LEFT);
         } else {
-            self.text(inner, &shown, Font::Body, th.text_primary, DT_LEFT);
+            self.text(inner, value, Font::Body, th.text_primary, DT_LEFT);
         }
         self.zone(Rect { x1: inner.x1 + self.s(10), ..rc }, HitAction::FocusField(which));
+    }
+
+    /// Text with its caret and selection. Long text moves so that the caret stays visible.
+    unsafe fn focused_text(&mut self, rc: Rect, inner: Rect, which: TextField, value: &str, placeholder: &str) {
+        let th = self.th;
+        let width = |p: &Self, text: &str| p.text_width(text, Font::Body);
+        if which == TextField::Shortcut {
+            self.ui.cursor.move_to(value.len(), false);
+        } else {
+            for (x, drag) in [(self.ui.field_press.take(), false), (self.ui.field_drag.take(), true)] {
+                let Some(x) = x else { continue };
+                let x = x - inner.x0 + self.ui.field_scroll;
+                let ends = value.char_indices().map(|(at, _)| at).chain([value.len()]);
+                let nearest = ends.min_by_key(|at| (width(self, &value[..*at]) - x).abs());
+                self.ui.cursor.move_to(nearest.unwrap_or(0), drag);
+            }
+        }
+        let cursor = self.ui.cursor;
+        let mut shown = value.to_string();
+        shown.insert_str(cursor.caret, &self.ui.composition);
+
+        let caret_w = self.s(1).max(1);
+        let room = inner.w() - caret_w * 2;
+        let (caret, full) = (width(self, &shown[..cursor.caret + self.ui.composition.len()]), width(self, &shown));
+        let scroll = self.ui.field_scroll.clamp(caret - room, caret).min(full - room).max(0);
+        self.ui.field_scroll = scroll;
+        let (x0, mid) = (inner.x0 - scroll, (rc.y0 + rc.y1) / 2);
+
+        // Shapes go to the bitmap at once and text when GDI likes, so the text has to come last.
+        let selection = cursor.selection();
+        if !selection.is_empty() {
+            let (from, to) = (x0 + width(self, &shown[..selection.start]), x0 + width(self, &shown[..selection.end]));
+            let (from, to, half) = (from.max(inner.x0), to.min(inner.x1), self.s(10));
+            self.cv.fill_rect_solid(Rect::new(from, mid - half, to, mid + half), th.accent_border);
+        }
+        let caret_x = x0 + caret + caret_w;
+        if self.ui.anim.caret_phase < 0.55 {
+            let half = self.s(8);
+            self.cv.fill_rect_solid(Rect::new(caret_x, mid - half, caret_x + caret_w, mid + half), th.accent);
+        }
+        self.ui.caret_pos = POINT { x: caret_x, y: rc.y0 };
+        if shown.is_empty() {
+            return self.text(inner, placeholder, Font::Body, th.text_tertiary, DT_LEFT);
+        }
+        #[cfg(test)]
+        seen::text(inner, &shown, full.min(inner.w()), self.s(Font::Body.px()), seen::Align::Left);
+        IntersectClipRect(self.hdc, inner.x0, rc.y0, inner.x1, rc.y1);
+        let line = Rect::new(x0, rc.y0, x0 + full + caret_w, rc.y1);
+        draw_str(self.hdc, Font::Body, th.text_primary, line, &shown, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        SelectClipRgn(self.hdc, null_mut());
     }
 }
 
@@ -1962,7 +2267,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
         if !ui.last_recorded_clients.contains(&ip_u32) && !ui.net_info.is_own(src.ip) {
             ui.last_recorded_clients.push(ip_u32);
             ui.cfg.remember_peer(src.ip, &src.name);
-            seed_saved_peers(&ui.cfg.saved_peers);
+            set_saved_peers(&ui.cfg.saved_peers);
         }
     }
 
@@ -1973,7 +2278,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
 
     let mut p = Painter { hdc, cv, tr: ui.tr(), ui, th, dpi, dx: 0, dy: 0 };
     p.header();
-    let rc = p.rc(0, HEADER_H, BASE_W, BASE_H - 34);
+    let rc = p.rc(0, HEADER_H, BASE_W, TOAST_Y);
     p.dx = (page.shift() * p.unit()).round() as i32;
     p.group(rc, th.canvas, page.opacity(), |p| match p.ui.tab {
         Tab::Player => p.player_tab(),
@@ -1982,7 +2287,7 @@ unsafe fn render_frame(hdc: HDC, cv: &mut DibCanvas<'_>) {
         Tab::Settings => p.settings_tab(),
     });
     p.dx = 0;
-    p.footer();
+    p.toast();
 }
 
 impl Painter<'_, '_> {
@@ -2026,23 +2331,29 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// Version, and the toast that slides out from behind the bottom edge of the window.
-    unsafe fn footer(&mut self) {
+    /// Message that slides out from behind the bottom edge of the window, with a button to take the change back.
+    unsafe fn toast(&mut self) {
         let th = self.th;
-        let rc = self.rc(CARD_L, BASE_H - 30, CARD_R, BASE_H - 8);
-        self.text(rc, concat!("Soundlink v", env!("CARGO_PKG_VERSION")), Font::Sub, th.text_tertiary, DT_CENTER);
-
         let t = self.ui.anim.toast.position();
-        if t > 0.0 {
-            let slide = ((1.0 - t) * self.s(48) as f32).round() as i32;
-            let rc = self.rc(CARD_L, BASE_H - 46, CARD_R, BASE_H - 12).offset(0, slide);
-            #[cfg(test)]
-            seen::layer();
-            GdiFlush();
-            self.fill(rc, th.accent_soft, th.accent_border, radius::SM);
-            let msg = self.ui.toast_msg.clone();
-            self.text(rc, &msg, Font::Bold, th.text_primary, DT_CENTER);
+        if t == 0.0 {
+            return;
         }
+        let slide = ((1.0 - t) * self.s(BASE_H - TOAST_Y) as f32).round() as i32;
+        let rc = self.rc(CARD_L, TOAST_Y, CARD_R, TOAST_Y + TOAST_H).offset(0, slide);
+        #[cfg(test)]
+        seen::layer();
+        GdiFlush();
+        self.fill(rc, th.accent_soft, th.accent_border, radius::SM);
+        let msg = self.ui.toast_msg.clone();
+        if self.ui.undo.is_none() {
+            return self.text(rc, &msg, Font::Bold, th.text_primary, DT_CENTER);
+        }
+        let act = HitAction::Undo;
+        let w = self.text_width(self.tr.btn_undo, Font::Bold) + self.s(icon_size::BUTTON + 6 + 24);
+        let (edge, pad) = (self.s(4), self.s(space::CARD_PAD));
+        let button = Rect::new(rc.x1 - edge - w, rc.y0 + edge, rc.x1 - edge, rc.y1 - edge);
+        self.text(Rect { x0: rc.x0 + pad, x1: button.x0 - pad, ..rc }, &msg, Font::Bold, th.text_primary, DT_LEFT);
+        self.button(button, self.look(Tone::Neutral, act), 1.0, Some(Icon::Undo), self.tr.btn_undo, act);
     }
 
     unsafe fn player_tab(&mut self) {
@@ -2083,6 +2394,16 @@ impl Painter<'_, '_> {
         self.cv.draw_icon(cx, cy, size, Icon::Refresh, look.ink, self.ui.anim.refresh_spin);
         self.zone(rc, HitAction::RefreshDevices);
 
+        let (entries, page, pages) = self.ui.shown_entries();
+        if pages > 1 {
+            for (x, delta, icon) in [(COL_R - 112, -1, Icon::Previous), (COL_R - 72, 1, Icon::Next)] {
+                let rc = self.rc(x, 360, x + 32, 388);
+                self.icon_button(rc, Tone::Neutral, icon, HitAction::TurnPage(delta));
+            }
+            let rc = self.rc(COL_R - 176, 360, COL_R - 120, 388);
+            self.text(rc, &format!("{} / {pages}", page + 1), Font::Sub, th.text_secondary, DT_RIGHT);
+        }
+
         let ip_input = self.ui.ip_input.clone();
         let rc = self.rc(COL_L, ENTRY_Y, COL_R, ENTRY_Y + ENTRY_H);
         let inner = self.rc(COL_2, ENTRY_Y, COL_R - 98, ENTRY_Y + ENTRY_H);
@@ -2092,7 +2413,7 @@ impl Painter<'_, '_> {
         let act = HitAction::ConnectManualIp;
         self.button(rc, self.look(Tone::Primary, act), 1.0, None, tr.btn_connect, act);
 
-        for entry in self.ui.device_entries() {
+        for entry in entries {
             let Some((row, opacity, on)) = self.ui.anim.entries.row(entry.ip) else { continue };
             let muted = self.ui.anim.muted_entries.row(entry.ip).map_or(0.0, |(_, _, on)| on);
             let top = self.dy;
@@ -2130,11 +2451,12 @@ impl Painter<'_, '_> {
         let name = shown.map_or(tr.pc_no_device, |d| d.name.as_str());
         self.group(rc, th.well, opacity, |p| p.text(rc, name, Font::Body, th.text_primary, DT_LEFT));
 
-        let status = match shown.and_then(|d| d.paired_mic_name.as_ref()) {
-            Some(mic) => format!("{} {mic}", tr.pc_active_mic_prefix),
-            None => tr.pc_monitor_hint.to_string(),
+        let status = match shown {
+            Some(WasapiEndpoint { connected: false, .. }) => tr.pc_output_missing.to_string(),
+            Some(WasapiEndpoint { paired_mic_name: Some(mic), .. }) => format!("{} {mic}", tr.pc_active_mic_prefix),
+            _ => tr.pc_monitor_hint.to_string(),
         };
-        let ready = device.amount(|i| devices.get(i).is_some_and(|d| d.is_virtual));
+        let ready = device.amount(|i| devices.get(i).is_some_and(|d| d.is_virtual && d.connected));
         let rc = self.rc(COL_L, 162, COL_L + 32, 180);
         self.dot(rc, 3.0, th.warn.lerp(th.accent, ready));
         let rc = self.rc(COL_2, 162, COL_R, 180);
@@ -2213,17 +2535,18 @@ impl Painter<'_, '_> {
         self.fill(rc, th.well, th.border.lerp(state(th.live_border, th.warn_border), on), radius::SM);
         let idle = if entry.ready { th.accent } else { th.text_tertiary };
         self.entry_icon(y, idle.lerp(state(th.live, th.warn), on));
-        let rc = self.rc(COL_2, y + 5, COL_R - 96, y + 25);
+        let controls_x = COL_R - if entry.removable { 128 } else { 88 };
+        let rc = self.rc(COL_2, y + 5, controls_x - 8, y + 25);
         self.text(rc, &peer_title(&entry.name, entry.ip), Font::Bold, th.text_primary, DT_LEFT);
         let idle = if entry.ready { th.accent_text } else { th.text_secondary };
         let sub_color = idle.lerp(state(th.live_text, th.warn), on);
         let rc = self.rc(COL_2, y + 25, COL_2 + 14, y + 43);
         self.icon(rc, icon_size::SUB, transport_icon(entry.transport), sub_color);
-        let rc = self.rc(COL_2 + 20, y + 25, COL_R - 96, y + 43);
+        let rc = self.rc(COL_2 + 20, y + 25, controls_x - 8, y + 43);
         self.text(rc, &entry.status, Font::Sub, sub_color, DT_LEFT);
 
         // The controls of the new state fade in while the colors move over.
-        let rc = self.entry_controls(y);
+        let rc = self.rc(controls_x, y + 8, COL_R - 8, y + ENTRY_H - 8);
         self.group(rc, th.well, if entry.connected { on } else { 1.0 - on }, |p| {
             if entry.connected {
                 let rc = p.rc(COL_R - 80, y + 8, COL_R - 48, y + 40);
@@ -2234,8 +2557,14 @@ impl Painter<'_, '_> {
                 let rc = p.rc(COL_R - 40, y + 8, COL_R - 8, y + 40);
                 p.icon_button(rc, Tone::Danger, Icon::Stop, HitAction::DisconnectSource(entry.ip));
             } else {
-                let act = HitAction::ConnectPeer(entry.ip);
+                let (act, rc) = (HitAction::ConnectPeer(entry.ip), p.entry_controls(y));
                 p.button(rc, p.look(Tone::Primary, act), 1.0, None, tr.btn_connect, act);
+                if entry.removable {
+                    let act = HitAction::ForgetPhone(entry.ip);
+                    let rc = p.rc(controls_x, y + 8, controls_x + 32, y + 40);
+                    let look = p.mix(Tone::Neutral, Tone::Danger, p.ui.anim.hover.get(act), act);
+                    p.button(rc, look, 1.0, Some(Icon::Trash), "", act);
+                }
             }
         });
     }
@@ -2329,7 +2658,7 @@ impl Painter<'_, '_> {
         let tr = self.tr;
 
         // General
-        let side = self.help_card(74, 406, tr.pc_general, HelpCard::General);
+        let side = self.help_card(74, 446, tr.pc_general, HelpCard::General);
         let topic = |icon, label, about| Topic { icon, label, about };
         let rc = self.rc(COL_R - 32, 86, COL_R, 114);
         self.icon_button(rc, Tone::Danger, Icon::Power, HitAction::QuitApp);
@@ -2371,16 +2700,18 @@ impl Painter<'_, '_> {
             (tr.lang_en, HitAction::SetLangPref(LangPref::En)),
         ]);
 
-        let side = self.help_card(418, 550, tr.update_title, HelpCard::Update);
-        self.row(462, true, topic(Icon::Download, tr.update_new, tr.about_update), 1.0, SEG_W, None, side);
-        let rc = self.rc(COL_R - HELP_W, 466, COL_R, 498);
-        self.side(side, rc, tr.about_update, |p| {
-            let rc = p.rc(COL_R - SEG_W, 466, COL_R, 498);
-            p.update_button(rc);
-        });
+        self.button_row(398, topic(Icon::Undo, tr.reset_title, tr.about_reset_pc), side, [(tr.reset_button, HitAction::ResetOptions)]);
+
+        // About and updates
+        let side = self.help_card(458, 630, tr.update_title, HelpCard::Update);
+        self.update_row(502, side);
         let pos = self.ui.anim.sw_update.value;
         let auto = topic(Icon::Refresh, tr.update_auto, tr.about_auto_pc);
-        self.toggle_row(502, false, auto, pos, HitAction::ToggleAutoUpdate, side);
+        self.toggle_row(542, false, auto, pos, HitAction::ToggleAutoUpdate, side);
+        self.button_row(582, topic(Icon::Link, "GitHub", tr.about_links), side, [
+            (tr.link_notes, HitAction::OpenPage(NOTES_URL)),
+            (tr.link_report, HitAction::OpenPage(ISSUES_URL)),
+        ]);
     }
 
     unsafe fn network_tab(&mut self) {
@@ -2391,7 +2722,10 @@ impl Painter<'_, '_> {
         let pos = self.ui.anim.sw_reconnect.value;
         let reconnect = topic(Icon::Reconnect, tr.pc_auto_reconn, tr.about_reconnect);
         self.toggle_row(118, true, reconnect, pos, HitAction::ToggleAutoReconnect, side);
-        let (port, pin) = (self.ui.port_input.clone(), self.ui.pin_input.clone());
+        let (mut port, pin) = (self.ui.port_input.clone(), self.ui.pin_input.clone());
+        if self.ui.port_taken && self.ui.focus != TextField::UdpPort {
+            port = format!("{port} | {}", tr.pc_shortcut_taken);
+        }
         self.field_row(158, false, topic(Icon::Hash, tr.pc_port, tr.about_port), 1.0, side, TextField::UdpPort, &port, "48765");
         let on = !pin.is_empty() as u8 as f32;
         self.field_row(198, false, topic(Icon::PinLock, tr.pc_pin_opt, tr.about_pin), on, side, TextField::SecurityPin, &pin, tr.label_off);
@@ -2470,9 +2804,13 @@ fn commit_text_field(ui: &mut UiState) {
         TextField::UdpPort => {
             let port = ui.port_input.parse::<u16>().unwrap_or(0);
             if port > 0 && port != ui.cfg.port {
-                ui.cfg.port = port;
-                ui.cfg.save();
-                ui.show_toast(tr.toast_saved_port_restart);
+                if move_to_port(port) {
+                    ui.cfg.port = port;
+                    ui.cfg.save();
+                    ui.show_toast(tr.toast_saved_port);
+                } else {
+                    ui.show_toast(tr.toast_port_taken.replace("{}", &port.to_string()));
+                }
             }
         }
         TextField::SecurityPin => {
@@ -2485,7 +2823,8 @@ fn commit_text_field(ui: &mut UiState) {
             }
         }
         TextField::DeviceName => {
-            let typed = format!("{}{}", ui.name_input, core::mem::take(&mut ui.composition));
+            let mut typed = core::mem::take(&mut ui.name_input);
+            typed.insert_str(ui.cursor.caret, &core::mem::take(&mut ui.composition));
             let name = normalize_device_name(&typed);
             let name = if name == ui.net_info.hostname { String::new() } else { name };
             if ui.cfg.device_name != name {
@@ -2508,11 +2847,81 @@ fn connect_manual_ip(ui: &mut UiState) {
         return;
     };
     ui.cfg.remember_peer(ip, "");
-    seed_saved_peers(&ui.cfg.saved_peers);
-    ui.phones_cache = list_discovered_phones();
+    ui.share_saved_phones();
     ui.ip_input.clear();
     send_connect_invite(ip, false);
     ui.show_toast(format!("{} ({ip})", tr.toast_invited));
+}
+
+/// Puts the options of `options` in the place of the current ones.
+unsafe fn apply_options(hwnd: HWND, ui: &mut UiState, options: &AppConfig) {
+    let before = core::mem::replace(&mut ui.cfg, AppConfig::default());
+    ui.cfg = before.with_options(options);
+    let cfg = &mut ui.cfg;
+    if cfg.port != before.port && !move_to_port(cfg.port) {
+        cfg.port = before.port;
+    }
+    let startup = |cfg: &AppConfig| (cfg.start_on_boot, cfg.start_minimized);
+    if startup(cfg) != startup(&before) && set_windows_startup(cfg.start_on_boot, cfg.start_minimized).is_err() {
+        cfg.start_on_boot = before.start_on_boot;
+    }
+    if cfg.pin != before.pin {
+        set_pin(cfg.pin);
+    }
+    cfg.apply_sound();
+    if cfg.use_iaudioclient3 != before.use_iaudioclient3 {
+        STATE.device_switch_seq.fetch_add(1, Ordering::Release);
+    }
+    if cfg.lang != before.lang {
+        ui.anim.page.relabel();
+    }
+    ui.refresh_palette();
+    apply_window_theme(hwnd, ui.anim.theme.target(), ui.cfg.theme.is_dark(ui.os_dark));
+    register_shortcut(hwnd, ui);
+    ui.reset_fields();
+    ui.save_options();
+}
+
+/// Handles a key for the caret, the selection or the clipboard. Returns whether the field changed.
+unsafe fn take_edit_key(hwnd: HWND, key: usize) -> bool {
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    let held = |key| GetKeyState(key) < 0;
+    // AltGr arrives as Ctrl and Alt, and types a letter.
+    let command = u8::try_from(key).ok().filter(|_| held(VK_CONTROL) && !held(VK_MENU));
+    let state = || UI.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+    if state().field().is_none() {
+        return false;
+    }
+    // The clipboard waits for other programs, and Windows can call this window meanwhile. So the state is free then.
+    let pasted = command.filter(|c| *c == b'V').and_then(|_| paste_from_clipboard(hwnd));
+    let mut copied = None;
+    {
+        let mut ui = state();
+        let Some((text, cursor, limits)) = ui.field() else { return false };
+        match command {
+            Some(b'A') => *cursor = Cursor::all(text),
+            Some(b'C' | b'X') if cursor.selection().is_empty() => return false,
+            Some(b'C') => copied = Some(text[cursor.selection()].to_string()),
+            Some(b'X') => {
+                copied = Some(text[cursor.selection()].to_string());
+                cursor.delete(text);
+            }
+            Some(b'V') => {
+                if !pasted.is_some_and(|pasted| cursor.insert(text, &pasted, limits)) {
+                    return false;
+                }
+            }
+            _ if cursor.key(text, key, held(VK_SHIFT)) => {}
+            _ => return false,
+        }
+        ui.anim.caret_phase = 0.0;
+    }
+    if let Some(text) = copied {
+        copy_to_clipboard(hwnd, &text);
+    }
+    true
 }
 
 /// Saves the focused field and leaves it. An IME composition in progress counts as typed text.
@@ -2588,7 +2997,12 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
     let prev_focus = ui.focus;
 
     if prev_focus != TextField::None && !matches!(action_opt, Some(HitAction::FocusField(f)) if f == prev_focus) {
+        // What the field reports must not take the button away from under the pointer.
+        let offer = ui.undo.take_if(|_| action_opt == Some(HitAction::Undo)).map(|undo| (ui.toast_msg.clone(), undo));
         leave_text_field(hwnd, &mut ui);
+        if let Some((msg, undo)) = offer {
+            ui.show_undo(&msg, undo);
+        }
     }
 
     match action_opt {
@@ -2602,16 +3016,23 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
             InvalidateRect(hwnd, null(), 0);
         }
         Some(HitAction::FocusField(f)) => {
-            ui.focus = f;
+            ui.focus_field(f);
+            if ui.composition.is_empty() {
+                ui.field_press = Some(x);
+                ui.field_drag = None;
+                ui.selecting = true;
+            } else {
+                PostMessageW(hwnd, WM_FINISH_IME, 0, 0);
+            }
             if f == TextField::Shortcut {
                 // The keys go to the field, not to the action they stand for.
                 UnregisterHotKey(hwnd, HOTKEY_MUTE);
                 ui.held_mods = 0;
             }
-            ui.anim.caret_phase = 0.0;
             ui.pressed_action = None;
             sync_timer_rate(hwnd, &mut ui, true);
             drop(ui);
+            SetCapture(hwnd);
             InvalidateRect(hwnd, null(), 0);
         }
         Some(act) => {
@@ -2633,6 +3054,7 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
 unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
     let (was_dragging, pressed_opt) = {
         let mut ui = UI.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+        ui.selecting = false;
         let wd = ui.dragging != DragSlider::None;
         if wd {
             ui.dragging = DragSlider::None;
@@ -2675,32 +3097,21 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             help.set_target(1.0 - help.target);
         }
         HitAction::SelectVirtualMicMode => {
-            if let Some((idx, id)) = ui.devices.iter().enumerate().find(|(_, d)| d.is_virtual).map(|(i, d)| (i, d.id.clone())) {
-                STATE.selected_device_idx.store(idx, Ordering::Relaxed);
-                STATE.device_switch_seq.fetch_add(1, Ordering::Release);
-                ui.cfg.preferred_device_id = id;
-                ui.cfg.save();
-            } else {
-                ui.show_toast(tr.toast_no_vmic);
+            match ui.devices.iter().position(|d| d.is_virtual) {
+                Some(index) => ui.choose_output(index),
+                None => ui.show_toast(tr.toast_no_vmic),
             }
         }
         HitAction::SelectSpeakerMode => {
-            if let Some((idx, id)) = ui.devices.iter().enumerate().find(|(_, d)| !d.is_virtual).map(|(i, d)| (i, d.id.clone())) {
-                STATE.selected_device_idx.store(idx, Ordering::Relaxed);
-                STATE.device_switch_seq.fetch_add(1, Ordering::Release);
-                ui.cfg.preferred_device_id = id;
-                ui.cfg.save();
+            if let Some(index) = ui.devices.iter().position(|d| !d.is_virtual) {
+                ui.choose_output(index);
             }
         }
         HitAction::CycleDevice(delta) => {
             let n = ui.devices.len();
             if n > 0 {
                 let cur = STATE.selected_device_idx.load(Ordering::Relaxed) as isize;
-                let next = (cur + delta as isize).rem_euclid(n as isize) as usize;
-                STATE.selected_device_idx.store(next, Ordering::Relaxed);
-                STATE.device_switch_seq.fetch_add(1, Ordering::Release);
-                ui.cfg.preferred_device_id = ui.devices[next].id.clone();
-                ui.cfg.save();
+                ui.choose_output((cur + delta as isize).rem_euclid(n as isize) as usize);
             }
         }
         HitAction::OpenSoundCpl => {
@@ -2733,10 +3144,38 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::ConnectPeer(ip) => {
             let name = ui.phones_cache.iter().find(|p| p.ip == ip).map(|p| p.name.clone()).unwrap_or_default();
             ui.cfg.remember_peer(ip, &name);
+            ui.share_saved_phones();
             send_connect_invite(ip, false);
             ui.show_toast(format!("{} ({ip})", tr.toast_invited));
         }
+        HitAction::ForgetPhone(ip) => ui.forget_phone(ip),
+        HitAction::TurnPage(delta) => {
+            let (_, page, pages) = ui.shown_entries();
+            ui.entry_page = (page as i32 + delta).rem_euclid(pages as i32) as usize;
+        }
+        HitAction::Undo => {
+            match ui.undo.take() {
+                Some(Undo::Phone { at, peer, was_last }) => ui.remember_phone(at, peer, was_last),
+                Some(Undo::Options(options)) => apply_options(hwnd, &mut ui, &options),
+                None => {}
+            }
+            ui.anim.toast.hide();
+        }
+        HitAction::ResetOptions => {
+            let before = ui.cfg.clone();
+            apply_options(hwnd, &mut ui, &AppConfig::default());
+            let done = ui.tr().toast_reset;
+            ui.show_undo(done, Undo::Options(Box::new(before)));
+        }
+        HitAction::OpenPage(url) => {
+            sync_timer_rate(hwnd, &mut ui, true);
+            drop(ui);
+            open_page(hwnd, url);
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
         HitAction::RefreshDevices => {
+            SetTimer(hwnd, TIMER_OUTPUTS, 1, null());
             let fresh = query_local_network();
             set_interface_broadcasts(&fresh.interfaces);
             ui.net_info = fresh;
@@ -2746,37 +3185,32 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::SetBufferPreset(ms) => {
             set_target_buffer_ms(ms);
             ui.cfg.target_buffer_ms = ms;
-            ui.anim.buf_anim.set_target(ms.saturating_sub(5) as f32 / 145.0);
-            ui.cfg.save();
+            ui.save_options();
         }
         HitAction::SetDenoiseLevel(lvl) => {
             let v = lvl.min(2);
             ui.cfg.denoise_level = v;
             STATE.denoise_level.store(v, Ordering::Relaxed);
-            ui.anim.denoise_pill.set_target(v as f32);
-            ui.cfg.save();
+            ui.save_options();
         }
         HitAction::ToggleKeyboardSuppress => {
             let next = !ui.cfg.keyboard_suppress;
             ui.cfg.keyboard_suppress = next;
             STATE.keyboard_suppress.store(next, Ordering::Relaxed);
-            ui.anim.sw_kb_suppress.set_target(next as u8 as f32);
-            ui.cfg.save();
+            ui.save_options();
         }
         HitAction::ToggleSoftLimiter => {
             let next = !ui.cfg.soft_limiter;
             ui.cfg.soft_limiter = next;
             STATE.soft_limiter.store(next, Ordering::Relaxed);
-            ui.anim.sw_limiter.set_target(next as u8 as f32);
-            ui.cfg.save();
+            ui.save_options();
         }
         HitAction::ToggleIAudioClient3 => {
             let next = !ui.cfg.use_iaudioclient3;
             ui.cfg.use_iaudioclient3 = next;
             STATE.use_iaudioclient3.store(next, Ordering::Relaxed);
             STATE.device_switch_seq.fetch_add(1, Ordering::Release);
-            ui.anim.sw_ac3.set_target(next as u8 as f32);
-            ui.cfg.save();
+            ui.save_options();
         }
         HitAction::RunLoopbackProbe => {
             let idx = STATE.selected_device_idx.load(Ordering::Relaxed).min(ui.devices.len().saturating_sub(1));
@@ -2805,8 +3239,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             match set_windows_startup(next, ui.cfg.start_minimized) {
                 Ok(()) => {
                     ui.cfg.start_on_boot = next;
-                    ui.anim.sw_boot.set_target(next as u8 as f32);
-                    ui.cfg.save();
+                    ui.save_options();
                 }
                 Err(e) => ui.show_toast(e),
             }
@@ -2814,56 +3247,47 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::ToggleStartMinimized => {
             let next = !ui.cfg.start_minimized;
             ui.cfg.start_minimized = next;
-            ui.anim.sw_min.set_target(next as u8 as f32);
             if ui.cfg.start_on_boot { let _ = set_windows_startup(true, next); }
-            ui.cfg.save();
+            ui.save_options();
         }
         HitAction::ToggleTrayOnClose => {
-            let next = !ui.cfg.minimize_to_tray_on_close;
-            ui.cfg.minimize_to_tray_on_close = next;
-            ui.anim.sw_tray_close.set_target(next as u8 as f32);
-            ui.cfg.save();
+            ui.cfg.minimize_to_tray_on_close ^= true;
+            ui.save_options();
         }
         HitAction::ToggleAutoReconnect => {
-            let next = !ui.cfg.auto_reconnect;
-            ui.cfg.auto_reconnect = next;
-            ui.anim.sw_reconnect.set_target(next as u8 as f32);
-            ui.cfg.save();
+            ui.cfg.auto_reconnect ^= true;
+            ui.save_options();
         }
         HitAction::SetTheme(mode) => {
             if ui.cfg.theme != mode {
                 ui.cfg.theme = mode;
-                ui.anim.mode_pill.set_target(mode as u8 as f32);
                 ui.refresh_palette();
-                ui.cfg.save();
+                ui.save_options();
                 apply_window_theme(hwnd, ui.anim.theme.target(), mode.is_dark(ui.os_dark));
             }
         }
         HitAction::SetLangPref(pref) => {
             if ui.cfg.lang != pref {
                 ui.cfg.lang = pref;
-                ui.anim.lang_pill.set_target(match pref {
-                    LangPref::Auto => 0.0,
-                    LangPref::Ko => 1.0,
-                    LangPref::En => 2.0,
-                });
                 ui.anim.page.relabel();
-                ui.cfg.save();
+                ui.save_options();
             }
         }
         HitAction::Update => update::press(),
         HitAction::ToggleAutoUpdate => {
-            let next = !ui.cfg.auto_update;
-            ui.cfg.auto_update = next;
-            ui.anim.sw_update.set_target(next as u8 as f32);
-            ui.cfg.save();
+            ui.cfg.auto_update ^= true;
+            ui.save_options();
         }
         HitAction::CopyAdapterIp(ip) => {
             let port = STATE.port.load(Ordering::Relaxed);
             let txt = format!("{ip}:{port}");
-            copy_to_clipboard(hwnd, &txt);
             ui.anim.copied_ip = Some(ip);
             ui.anim.copied_hold_sec = 1.6;
+            sync_timer_rate(hwnd, &mut ui, true);
+            drop(ui);
+            copy_to_clipboard(hwnd, &txt);
+            InvalidateRect(hwnd, null(), 0);
+            return;
         }
         // Same messages as the system menu and Alt+F4, so the tray setting applies to all of them.
         HitAction::MinimizeWindow | HitAction::CloseWindow => {
@@ -3018,6 +3442,14 @@ unsafe fn show_from_tray(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+unsafe fn show_settings(hwnd: HWND) {
+    if let Ok(mut g) = UI.get().unwrap().lock() {
+        g.tab = Tab::Settings;
+        g.anim.tab_pill.snap(Tab::Settings.index());
+    }
+    show_from_tray(hwnd);
+}
+
 unsafe fn hide_to_tray(hwnd: HWND) {
     // Keep a slow 1200ms background poll ONLY to refresh tray tooltip state cleanly; 0% paint CPU!
     set_hires_timer(false);
@@ -3121,6 +3553,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        // Sent once for every part of a device that comes or goes.
+        WM_DEVICECHANGE => {
+            if wparam == DBT_DEVNODES_CHANGED {
+                SetTimer(hwnd, TIMER_OUTPUTS, OUTPUTS_SETTLE_MS, null());
+            }
+            1
+        }
+        // Devices can also be turned on and off in the sound settings of Windows.
+        WM_SETFOCUS => {
+            SetTimer(hwnd, TIMER_OUTPUTS, OUTPUTS_SETTLE_MS, null());
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            let mut rc = RECT::new(0, 0, 0, 0);
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                if let Ok(mut g) = UI.get().unwrap().lock() {
+                    g.cfg.window = Some((rc.left, rc.top));
+                    g.cfg.save();
+                }
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_OUTPUTS => {
+            KillTimer(hwnd, TIMER_OUTPUTS);
+            let outputs = enumerate_output_devices();
+            if UI.get().unwrap().lock().is_ok_and(|mut g| g.take_outputs(outputs)) {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_TIMER => {
             if wparam == TIMER_UI_REFRESH {
                 let mut need_paint = false;
@@ -3139,12 +3601,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let (pairing, notice) = { let mut l = links(); (l.pairing(), l.take_notice()) };
                     let paired = g.follow_pairing(pairing, notice);
                     update::follow(g.cfg.auto_update, g.anim.hidden_to_tray, !g.connected_cache.is_empty());
-                    let updated = g.follow_update(hwnd, update::status(), update::take_failure());
+                    let updated = g.follow_update(hwnd, update::status());
+                    let port_taken = is_port_taken();
+                    if port_taken && !g.port_taken {
+                        let text = g.tr().toast_port_taken.replace("{}", &g.cfg.port.to_string());
+                        g.show_toast(text);
+                    }
+                    g.port_taken = port_taken;
                     if !g.anim.hidden_to_tray {
                         let active = g.step_animations();
                         if fresh_phones.len() != g.phones_cache.len()
                             || fresh_phones.iter().zip(g.phones_cache.iter()).any(|(a, b)| {
-                                (a.ip, a.app_ready, a.outdated, &a.name) != (b.ip, b.app_ready, b.outdated, &b.name)
+                                (a.ip, a.app_ready, a.saved, a.outdated, &a.name) != (b.ip, b.app_ready, b.saved, b.outdated, &b.name)
                             })
                         {
                             g.phones_cache = fresh_phones;
@@ -3188,12 +3656,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let mut over_zone = false;
+            let mut shape = IDC_ARROW;
             let mut redrawn = false;
             let mut need_track = false;
             if let Ok(mut g) = UI.get().unwrap().lock() {
                 let next_act = g.hit_zones.iter().find(|z| z.rect.contains(x, y)).map(|z| z.action);
-                over_zone = next_act.is_some();
+                shape = match next_act {
+                    Some(HitAction::FocusField(field)) if field != TextField::Shortcut => IDC_IBEAM,
+                    Some(_) => IDC_HAND,
+                    None => IDC_ARROW,
+                };
                 if g.hover_action != next_act {
                     g.hover_action = next_act;
                     sync_timer_rate(hwnd, &mut g, true);
@@ -3208,13 +3680,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     apply_slider_drag(&mut g, which, x);
                     redrawn = true;
                 }
+                if g.selecting && (wparam & 1) != 0 {
+                    g.field_drag = Some(x);
+                    redrawn = true;
+                }
             }
             if need_track {
                 let mut tme = TRACKMOUSEEVENT { cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 TrackMouseEvent(&mut tme);
             }
             if redrawn { InvalidateRect(hwnd, null(), 0); }
-            SetCursor(LoadCursorW(null_mut(), if over_zone { IDC_HAND } else { IDC_ARROW }));
+            SetCursor(LoadCursorW(null_mut(), shape));
             0
         }
         WM_MOUSELEAVE => {
@@ -3232,6 +3708,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CAPTURECHANGED => {
             if let Ok(mut g) = UI.get().unwrap().lock() {
                 g.pressed_action = None;
+                g.selecting = false;
                 if g.dragging != DragSlider::None {
                     g.dragging = DragSlider::None;
                     g.cfg.save();
@@ -3274,18 +3751,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         // Alt with a letter looks for a menu and beeps when there is none.
         WM_SYSCHAR if UI.get().unwrap().lock().is_ok_and(|g| g.focus == TextField::Shortcut) => 0,
         WM_KEYDOWN => {
-            if wparam == 0x56 && (GetKeyState(0x11) < 0) {
-                if let Some(pasted) = paste_from_clipboard(hwnd) {
-                    if let Ok(mut g) = UI.get().unwrap().lock() {
-                        if g.focus == TextField::DeviceName {
-                            let joined = format!("{}{pasted}", g.name_input);
-                            g.name_input = normalize_device_name(&joined);
-                        } else if g.focus == TextField::ConnectIp {
-                            g.ip_input = pasted.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ':').take(21).collect();
-                        }
-                    }
-                    InvalidateRect(hwnd, null(), 0);
-                }
+            if take_edit_key(hwnd, wparam) {
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -3297,13 +3764,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     g.anim.caret_phase = 0.0;
                     match ch_u32 {
                         8 => {
-                            match g.focus {
-                                TextField::ConnectIp => { g.ip_input.pop(); }
-                                TextField::UdpPort => { g.port_input.pop(); }
-                                TextField::SecurityPin => { g.pin_input.pop(); }
-                                TextField::DeviceName => { g.name_input.pop(); }
-                                TextField::Shortcut | TextField::None => {}
-                            }
+                            if let Some((text, cursor, _)) = g.field() { cursor.backspace(text); }
                             dirty = true;
                         }
                         13 => {
@@ -3324,15 +3785,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         _ => {
                             if let Some(c) = g.decode_utf16(ch_u32 as u16) {
-                                match g.focus {
-                                    TextField::DeviceName if is_device_name_char(c) && g.name_input.len() + c.len_utf8() <= MAX_DEVICE_NAME_BYTES => {
-                                        g.name_input.push(c);
-                                        dirty = true;
-                                    }
-                                    TextField::ConnectIp if (c.is_ascii_digit() || c == '.' || c == ':') && g.ip_input.len() < 21 => { g.ip_input.push(c); dirty = true; }
-                                    TextField::UdpPort if c.is_ascii_digit() && g.port_input.len() < 5 => { g.port_input.push(c); dirty = true; }
-                                    TextField::SecurityPin if c.is_ascii_digit() && g.pin_input.len() < 8 => { g.pin_input.push(c); dirty = true; }
-                                    _ => {}
+                                if let Some((text, cursor, limits)) = g.field() {
+                                    dirty = cursor.insert(text, c.encode_utf8(&mut [0; 4]), limits);
                                 }
                             }
                         }
@@ -3343,7 +3797,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, wparam, lparam & !ISC_SHOWUICOMPOSITIONWINDOW),
-        WM_IME_STARTCOMPOSITION => 0,
+        WM_IME_STARTCOMPOSITION => {
+            if let Ok(mut g) = UI.get().unwrap().lock() {
+                if let (TextField::DeviceName, Some((text, cursor, _))) = (g.focus, g.field()) { cursor.delete(text); }
+            }
+            0
+        }
         WM_IME_COMPOSITION => {
             let mut pass_on = true;
             if let Ok(mut g) = UI.get().unwrap().lock() {
@@ -3399,28 +3858,34 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 show_from_tray(hwnd);
             } else if ev == NIN_BALLOONUSERCLICK {
-                if let Ok(mut g) = UI.get().unwrap().lock() {
-                    g.tab = Tab::Settings;
-                    g.anim.tab_pill.snap(Tab::Settings.index());
-                }
-                show_from_tray(hwnd);
+                show_settings(hwnd);
             } else if ev == WM_RBUTTONUP {
                 let tr = UI.get().and_then(|m| m.lock().ok()).map(|g| g.tr()).unwrap_or(strings(Lang::En));
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 let menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, wide(tr.pc_tray_open).as_ptr());
+                // In bold, because a click on the icon does the same.
+                SetMenuDefaultItem(menu, ID_TRAY_SHOW as u32, 0);
+                AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, wide(tr.tab_settings).as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 let m_txt = if STATE.master_muted.load(Ordering::Relaxed) { tr.btn_unmute } else { tr.btn_mute };
                 let keys = UI.get().and_then(|m| m.lock().ok()).and_then(|g| g.cfg.mute_shortcut.filter(|_| !g.shortcut_taken));
                 // Windows puts what follows the tab in the column for shortcuts.
                 let m_txt = keys.map_or(m_txt.to_string(), |keys| format!("{m_txt}\t{keys}"));
                 AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, wide(&m_txt).as_ptr());
+                if !list_connected_sources().is_empty() {
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_DISCONNECT, wide(tr.pc_tray_disconnect).as_ptr());
+                }
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, wide(tr.btn_quit).as_ptr());
                 SetForegroundWindow(hwnd);
                 let cmd = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null()) as usize;
                 DestroyMenu(menu);
                 match cmd {
                     ID_TRAY_SHOW => show_from_tray(hwnd),
+                    ID_TRAY_SETTINGS => show_settings(hwnd),
+                    ID_TRAY_DISCONNECT => disconnect_all_sources(),
                     ID_TRAY_MUTE => {
                         if let Ok(mut g) = UI.get().unwrap().lock() { toggle_mute(hwnd, &mut g); }
                     }
@@ -3466,11 +3931,16 @@ pub fn focus_existing_instance() -> bool {
     }
 }
 
-pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, force_minimized: bool, updated: bool) {
+pub fn run_win32_gui(
+    cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<WasapiEndpoint>, chosen_output: String, force_minimized: bool,
+    updated: bool,
+) {
     // After an update the window comes back as it was.
     let start_min = force_minimized || cfg.start_minimized && !updated;
-    let ui = UiState::new(cfg, net_info, devices);
+    let ui = UiState::new(cfg, net_info, devices, chosen_output);
     let (init_colors, is_dark) = (ui.active_colors(), ui.cfg.theme.is_dark(ui.os_dark));
+    let was = ui.cfg.window;
+    let (x, y) = was.unwrap_or_default();
     let _ = UI.set(Mutex::new(ui));
 
     unsafe {
@@ -3498,8 +3968,8 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
             cls_name.as_ptr(),
             wide("Soundlink").as_ptr(),
             WIN_STYLE,
-            140,
-            100,
+            x,
+            y,
             BASE_W,
             BASE_H,
             null_mut(),
@@ -3513,6 +3983,8 @@ pub fn run_win32_gui(cfg: AppConfig, net_info: HostNetworkInfo, devices: Vec<Was
         create_dpi_fonts(actual_dpi);
         extend_window_shadow(hwnd);
         resize_client_to_dpi(hwnd, actual_dpi);
+        let (x, y) = place_in(&work_area(hwnd), (scale_dpi(BASE_W, actual_dpi), scale_dpi(BASE_H, actual_dpi)), was);
+        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         apply_window_theme(hwnd, init_colors, is_dark);
 
         if start_min { hide_to_tray(hwnd); } else { ShowWindow(hwnd, SW_SHOW); }

@@ -7,7 +7,9 @@ use super::mic_service::{create_channel, intent, jstr, new_object, pending_inten
 use super::*;
 
 use soundlink_core::crypto::sha256;
-use soundlink_core::update::{Named, Release, Task, Updates, Version, DOWNLOAD_URL, LATEST_URL, MAX_BYTES, USER_AGENT};
+use soundlink_core::update::{
+    Named, Release, Task, Updates, Version, DOWNLOAD_URL, LATEST_URL, MAX_BYTES, MIN_CHECK_MS, USER_AGENT,
+};
 
 const FILE: &str = "soundlink-mobile.apk";
 const RECEIVER_CLASS: &str = "com.soundlink.app.UpdateReceiver";
@@ -18,7 +20,6 @@ const CHUNK: usize = 64 << 10;
 /// Android freezes an app about ten seconds after it left the screen, unless its service runs.
 static UPDATES: Mutex<Updates> = Mutex::new(Updates::new(4));
 static VISIBLE: AtomicBool = AtomicBool::new(false);
-static FAILED: AtomicBool = AtomicBool::new(false);
 /// Session that Android has not finished yet, or 0.
 static SESSION: AtomicI32 = AtomicI32::new(0);
 /// Android wants the user to confirm every installation.
@@ -60,24 +61,24 @@ pub fn press() {
     run(task);
 }
 
-/// Whether a step the user asked for has failed since the last call.
-pub fn take_failure() -> bool {
-    FAILED.swap(false, Ordering::Relaxed)
-}
-
 fn run(task: Option<Task>) {
     let Some(task) = task else { return };
     let spawned = thread::Builder::new().name("soundlink-update".into()).spawn(move || unsafe {
-        let told = match task {
+        match task {
             Task::Check => {
+                let begun = Instant::now();
                 let answer = fetch(LATEST_URL, 1 << 20, |_| ());
                 let newest = answer.and_then(|json| Release::parse(&String::from_utf8_lossy(&json), FILE));
-                updates().checked(newest, now())
+                thread::sleep(Duration::from_millis(MIN_CHECK_MS).saturating_sub(begun.elapsed()));
+                updates().checked(newest, now());
             }
             // Android reports to `UpdateReceiver` how the installation ends.
-            Task::Install(release) => !download_and_install(&release) && updates().failed(now()),
-        };
-        FAILED.fetch_or(told, Ordering::Relaxed);
+            Task::Install(release) => {
+                if !download_and_install(&release) {
+                    updates().failed(now());
+                }
+            }
+        }
         detach_jni();
         wake_ui();
     });
@@ -355,10 +356,7 @@ unsafe fn take_result(env: *mut JNIEnv, context: jobject, result: jobject) {
         }
         SUCCESS => {}
         FAILURE_ABORTED => updates().declined(now()),
-        _ => {
-            let told = updates().failed(now());
-            FAILED.fetch_or(told, Ordering::Relaxed);
-        }
+        _ => updates().failed(now()),
     }
     wake_ui();
 }

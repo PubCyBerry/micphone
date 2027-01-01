@@ -7,9 +7,11 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use soundlink_core::design::ThemeMode;
 use soundlink_core::i18n::{Lang, LangPref};
+use crate::net::{set_target_buffer_ms, STATE};
 use crate::shortcut::Shortcut;
 use soundlink_core::protocol::{clip_device_name, is_device_name_char, DEFAULT_UDP_PORT};
 
@@ -47,6 +49,8 @@ pub struct AppConfig {
     pub mute_shortcut: Option<Shortcut>,
     pub last_phone_ip: String,
     pub saved_peers: Vec<SavedPeer>,
+    /// Top left corner of the window in pixels. `None` until it has been moved.
+    pub window: Option<(i32, i32)>,
 }
 
 impl Default for AppConfig {
@@ -74,6 +78,7 @@ impl Default for AppConfig {
             mute_shortcut: Some(Shortcut::DEFAULT),
             last_phone_ip: String::new(),
             saved_peers: Vec::new(),
+            window: None,
         }
     }
 }
@@ -193,6 +198,7 @@ impl AppConfig {
                     "saved_peers" => {
                         cfg.saved_peers = v.split(',').filter_map(parse_saved_peer).take(6).collect();
                     }
+                    "window" => cfg.window = v.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))),
                     _ => {}
                 }
             }
@@ -229,7 +235,8 @@ impl AppConfig {
              told_version={}\n\
              mute_shortcut={}\n\
              last_phone_ip={}\n\
-             saved_peers={}\n",
+             saved_peers={}\n\
+             window={}\n",
             self.device_name,
             self.lang.as_str(),
             self.theme.as_str(),
@@ -250,9 +257,35 @@ impl AppConfig {
             self.told_version,
             self.mute_shortcut.map_or("off".into(), |s| s.to_string()),
             self.last_phone_ip,
-            peers.join(",")
+            peers.join(","),
+            self.window.map_or(String::new(), |(x, y)| format!("{x},{y}"))
         );
         let _ = std::fs::write(p, body);
+    }
+
+    /// These settings with the options of `other`. What belongs to this computer and its devices stays.
+    pub fn with_options(&self, other: &Self) -> Self {
+        let kept = self.clone();
+        Self {
+            device_name: kept.device_name,
+            preferred_device_id: kept.preferred_device_id,
+            told_version: kept.told_version,
+            last_phone_ip: kept.last_phone_ip,
+            saved_peers: kept.saved_peers,
+            window: kept.window,
+            ..other.clone()
+        }
+    }
+
+    /// Hands the sound options to the audio engine.
+    pub fn apply_sound(&self) {
+        STATE.gain_pct.store(self.gain_pct, Ordering::Relaxed);
+        STATE.noise_gate_permille.store(self.noise_gate_permille, Ordering::Relaxed);
+        STATE.denoise_level.store(self.denoise_level, Ordering::Relaxed);
+        STATE.keyboard_suppress.store(self.keyboard_suppress, Ordering::Relaxed);
+        STATE.soft_limiter.store(self.soft_limiter, Ordering::Relaxed);
+        STATE.use_iaudioclient3.store(self.use_iaudioclient3, Ordering::Relaxed);
+        set_target_buffer_ms(self.target_buffer_ms);
     }
 
     pub fn effective_name<'a>(&'a self, hostname: &'a str) -> &'a str {
@@ -269,10 +302,10 @@ impl AppConfig {
         self.save();
     }
 
-    /// Drops saved devices whose address turned out to be this computer.
-    pub fn forget_peers(&mut self, is_own: impl Fn(Ipv4Addr) -> bool) {
-        self.saved_peers.retain(|p| !is_own(p.ip));
-        if self.last_phone_ip.parse().is_ok_and(is_own) {
+    /// Drops the saved devices whose address is one of `which`.
+    pub fn forget_peers(&mut self, which: impl Fn(Ipv4Addr) -> bool) {
+        self.saved_peers.retain(|p| !which(p.ip));
+        if self.last_phone_ip.parse().is_ok_and(which) {
             self.last_phone_ip.clear();
         }
     }
@@ -515,6 +548,30 @@ mod tests {
         cfg.forget_peers(|ip| own.contains(&ip));
         assert_eq!(cfg.saved_peers, [saved(phone)]);
         assert!(cfg.last_phone_ip.is_empty());
+    }
+
+    #[test]
+    fn a_reset_keeps_the_devices_and_nothing_else() {
+        let phone = SavedPeer { ip: Ipv4Addr::new(192, 168, 0, 47), name: "Pixel 10".into() };
+        let mine = AppConfig {
+            device_name: "Studio".into(),
+            preferred_device_id: "cable".into(),
+            last_phone_ip: "192.168.0.47".into(),
+            saved_peers: vec![phone.clone()],
+            window: Some((-900, 40)),
+            port: 50_000,
+            pin: 1234,
+            gain_pct: 250,
+            lang: LangPref::En,
+            mute_shortcut: None,
+            ..AppConfig::default()
+        };
+        let reset = mine.with_options(&AppConfig::default());
+        assert_eq!((reset.device_name.as_str(), reset.preferred_device_id.as_str()), ("Studio", "cable"));
+        assert_eq!((reset.saved_peers, reset.window), (vec![phone], Some((-900, 40))));
+        let default = AppConfig::default();
+        assert_eq!((reset.port, reset.pin, reset.gain_pct), (default.port, default.pin, default.gain_pct));
+        assert_eq!((reset.lang, reset.mute_shortcut), (default.lang, default.mute_shortcut));
     }
 
     #[test]

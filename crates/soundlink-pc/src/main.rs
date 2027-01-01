@@ -24,11 +24,11 @@ use config::AppConfig;
 use soundlink_core::asm_dsp::has_x86_64_avx2;
 use soundlink_core::protocol::DEFAULT_UDP_PORT;
 use net::{
-    list_connected_sources, run_udp_receiver, seed_saved_peers, send_connect_invite,
-    set_interface_broadcasts, set_local_name, set_target_buffer_ms, total_dropped_packets, STATE,
+    list_connected_sources, run_udp_receiver, send_connect_invite, set_saved_peers,
+    set_interface_broadcasts, set_local_name, total_dropped_packets, STATE,
 };
 use net_if::query_local_network;
-use wasapi::{enumerate_output_devices, probe_virtual_loopback, run_wasapi_render_loop};
+use wasapi::{enumerate_output_devices, play_on, probe_virtual_loopback, run_wasapi_render_loop};
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -367,7 +367,7 @@ fn main() {
     }
 
     let devices = enumerate_output_devices();
-    if devices.is_empty() {
+    if cli_mode && devices.is_empty() {
         eprintln!("No active WASAPI audio output devices available.");
         std::process::exit(1);
     }
@@ -398,49 +398,36 @@ fn main() {
         }
     }
 
+    // A device from the command line is the chosen one until the app ends.
+    let chosen_output = match devices.get(selected_idx).filter(|_| device_query.is_some()) {
+        Some(device) => device.id.clone(),
+        None => cfg.preferred_device_id.clone(),
+    };
+
     STATE.port.store(cfg.port, Ordering::Relaxed);
     STATE.pin.store(cfg.pin, Ordering::Relaxed);
-    STATE.gain_pct.store(cfg.gain_pct, Ordering::Relaxed);
-    STATE
-        .noise_gate_permille
-        .store(cfg.noise_gate_permille, Ordering::Relaxed);
-    STATE
-        .denoise_level
-        .store(cfg.denoise_level, Ordering::Relaxed);
-    STATE
-        .keyboard_suppress
-        .store(cfg.keyboard_suppress, Ordering::Relaxed);
-    STATE
-        .soft_limiter
-        .store(cfg.soft_limiter, Ordering::Relaxed);
-    STATE
-        .use_iaudioclient3
-        .store(cfg.use_iaudioclient3, Ordering::Relaxed);
+    cfg.apply_sound();
     STATE
         .selected_device_idx
         .store(selected_idx, Ordering::Relaxed);
-    set_target_buffer_ms(cfg.target_buffer_ms);
+    if let Some(device) = devices.get(selected_idx) {
+        play_on(&device.id);
+    }
 
     let net_info = query_local_network();
     set_interface_broadcasts(&net_info.interfaces);
     cfg.forget_peers(|ip| net_info.is_own(ip));
-    seed_saved_peers(&cfg.saved_peers);
+    set_saved_peers(&cfg.saved_peers);
     set_local_name(cfg.effective_name(&net_info.hostname));
 
-    let render_devices = devices.clone();
     let _audio_thread = thread::Builder::new()
         .name("soundlink-wasapi".into())
-        .spawn(move || run_wasapi_render_loop(render_devices))
+        .spawn(run_wasapi_render_loop)
         .expect("spawn wasapi thread");
 
     let _net_thread = thread::Builder::new()
         .name("soundlink-udp".into())
-        .spawn(move || {
-            if let Err(e) = run_udp_receiver() {
-                eprintln!("[ERROR] {e}");
-                STATE.running.store(false, Ordering::Release);
-            }
-        })
+        .spawn(run_udp_receiver)
         .expect("spawn udp thread");
 
     // Auto-reconnect last known phone IP if configured
@@ -493,6 +480,6 @@ fn main() {
             }
         }
     } else {
-        gui_win32::run_win32_gui(cfg, net_info, devices, force_tray, updated);
+        gui_win32::run_win32_gui(cfg, net_info, devices, chosen_output, force_tray, updated);
     }
 }

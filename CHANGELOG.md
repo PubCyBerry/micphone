@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.10.0](https://github.com/PubCyBerry/soundlink/compare/v0.9.1...v0.10.0) (2027-01-01)
+
+
+### Features
+
+* check for updates with a button that says so ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* delete saved devices one by one, with undo ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* delete saved devices, a clear update check, and the settings that were missing ([91d96e7](https://github.com/PubCyBerry/soundlink/commit/91d96e71283c53dca706d2282be460426fe82c08))
+* **mobile:** say what to do when the microphone is not allowed ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* open the release notes and the issue tracker from the settings ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* **pc:** change the port without a restart ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* **pc:** follow sound devices as they are plugged in and out ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* **pc:** open the window where it was ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* **pc:** select, copy and paste in text fields ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+* put all settings back to their defaults, with undo ([9f50cc0](https://github.com/PubCyBerry/soundlink/commit/9f50cc0cb6039fde30222d21f5bfc975c94122a9))
+
+
+### Bug Fixes
+
+* **mobile:** reconnect at once when a PC comes right back ([189d942](https://github.com/PubCyBerry/soundlink/commit/189d942fccfa72279849378c1a89935032c800d2))
+
 ## [0.9.1](https://github.com/PubCyBerry/soundlink/compare/v0.9.0...v0.9.1) (2027-01-01)
 
 

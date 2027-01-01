@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 pub const RING_CAPACITY: usize = 32768;
 const RING_MASK: usize = RING_CAPACITY - 1;
 const NOT_CAPTURED: u64 = u64::MAX;
+const NO_RESTART: usize = usize::MAX;
 
 /// How long the ring is watched before surplus sound is dropped: 30 s.
 const OBSERVED: usize = 30 * 48_000;
@@ -39,7 +40,8 @@ pub struct LockFreeJitterBuffer {
     max_samples: AtomicUsize,
     primed: AtomicBool,
     dtx_silent: AtomicBool,
-    muted: AtomicBool,
+    /// Position before which everything is to be dropped, until the consumer has done it.
+    restart_at: AtomicUsize,
 
     pub packets_received: AtomicU32,
     pub packets_lost: AtomicU32,
@@ -74,7 +76,7 @@ impl LockFreeJitterBuffer {
             max_samples: AtomicUsize::new(initial_target_samples + HEADROOM),
             primed: AtomicBool::new(false),
             dtx_silent: AtomicBool::new(false),
-            muted: AtomicBool::new(false),
+            restart_at: AtomicUsize::new(NO_RESTART),
             packets_received: AtomicU32::new(0),
             packets_lost: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
@@ -101,16 +103,6 @@ impl LockFreeJitterBuffer {
         self.target_samples.load(Ordering::Relaxed)
     }
 
-    #[inline]
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Relaxed)
-    }
-
     /// Notify buffer that transmitter entered DTX battery-saving silence mode.
     #[inline]
     pub fn mark_dtx_silence(&self) {
@@ -119,20 +111,37 @@ impl LockFreeJitterBuffer {
 
     #[inline]
     pub fn buffered_samples(&self) -> usize {
-        let w = self.write_pos.0.load(Ordering::Acquire);
-        let r = self.read_pos.0.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+        // In this order the write position cannot be behind.
+        let r = self.start();
+        self.write_pos.0.load(Ordering::Acquire).wrapping_sub(r)
     }
 
+    /// Where the next pop begins.
+    fn start(&self) -> usize {
+        let restart = self.restart_at.load(Ordering::Acquire);
+        let r = self.read_pos.0.load(Ordering::Acquire);
+        if restart == NO_RESTART { r } else { restart.max(r) }
+    }
+
+    /// Any thread may call this. The consumer alone moves `read_pos`, so it drops the old sound on its next pop.
     pub fn reset_counters_and_stream(&self) {
-        let w = self.write_pos.0.load(Ordering::Acquire);
-        self.read_pos.0.store(w, Ordering::Release);
-        self.primed.store(false, Ordering::Release);
         self.has_seq.store(false, Ordering::Relaxed);
         self.dtx_silent.store(false, Ordering::Relaxed);
         self.captured.store(NOT_CAPTURED, Ordering::Relaxed);
+        self.restart_at.store(self.write_pos.0.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    fn take_restart(&self) {
+        let at = self.restart_at.load(Ordering::Acquire);
+        if at == NO_RESTART {
+            return;
+        }
+        self.read_pos.0.store(self.start(), Ordering::Release);
+        self.primed.store(false, Ordering::Relaxed);
         self.extra.store(0, Ordering::Relaxed);
         self.watch_again();
+        // A newer request stays for the next pop.
+        let _ = self.restart_at.compare_exchange(at, NO_RESTART, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     /// When the next sample to be popped was captured, in microseconds.
@@ -141,7 +150,7 @@ impl LockFreeJitterBuffer {
         if mark == NOT_CAPTURED {
             return None;
         }
-        let behind = (mark as u32).wrapping_sub(self.read_pos.0.load(Ordering::Relaxed) as u32) as i32;
+        let behind = (mark as u32).wrapping_sub(self.start() as u32) as i32;
         Some(((mark >> 32) as u32).wrapping_sub((behind as i64 * 1000 / 48) as u32))
     }
 
@@ -163,13 +172,8 @@ impl LockFreeJitterBuffer {
         }
         self.last_seq.store(seq, Ordering::Relaxed);
 
-        if self.muted.load(Ordering::Relaxed) {
-            return;
-        }
-
         let mut w = self.write_pos.0.load(Ordering::Relaxed);
-        let r = self.read_pos.0.load(Ordering::Acquire);
-        let avail = w.wrapping_sub(r);
+        let avail = w.wrapping_sub(self.start());
         let n = samples.len().min(RING_CAPACITY - 1);
 
         // If network jitter burst pushes queue beyond max_samples, only write the tail that fits
@@ -206,17 +210,10 @@ impl LockFreeJitterBuffer {
         if out.is_empty() {
             return 0;
         }
+        self.take_restart();
         let w = self.write_pos.0.load(Ordering::Acquire);
         let mut r = self.read_pos.0.load(Ordering::Relaxed);
         let avail = w.wrapping_sub(r);
-
-        if self.muted.load(Ordering::Relaxed) {
-            // Drain queue quickly when muted so unmuting has zero stale audio
-            self.read_pos.0.store(w, Ordering::Release);
-            self.primed.store(false, Ordering::Relaxed);
-            out.fill(0);
-            return 0;
-        }
 
         let extra = self.extra.load(Ordering::Relaxed);
         let target = self.target_samples.load(Ordering::Relaxed);
@@ -415,5 +412,36 @@ mod tests {
         assert_eq!(RING.next_captured_us(), Some(1_000_000 - 15_000));
         RING.reset_counters_and_stream();
         assert_eq!(RING.next_captured_us(), None);
+    }
+
+    #[test]
+    fn a_restart_during_playback_never_brings_old_sound_back() {
+        static RING: LockFreeJitterBuffer = LockFreeJitterBuffer::new(240);
+        const FRAMES: i16 = 30_000;
+        let producer = std::thread::spawn(|| {
+            for n in 1..=FRAMES {
+                // Every frame consists of its number.
+                RING.push_frame(&[n; 240], n as u32, None);
+                if n % 7 == 0 {
+                    RING.reset_counters_and_stream();
+                }
+                if n % 3 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let (mut out, mut newest) = ([0i16; 240], 0);
+        while !producer.is_finished() {
+            assert!(RING.buffered_samples() <= RING_CAPACITY);
+            if RING.pop_into(&mut out) < out.len() {
+                continue;
+            }
+            for n in out {
+                assert!(n >= newest, "{n} after {newest}");
+                newest = n;
+            }
+        }
+        producer.join().unwrap();
+        assert!(newest > 0);
     }
 }

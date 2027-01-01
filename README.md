@@ -24,12 +24,12 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
 - **Private Connections**: A new PC has to be allowed on the phone, after both screens have shown the same six-digit code. From then on it connects by itself. Everything between the devices is encrypted, and an optional PIN also keeps unknown phones away from the PC.
-- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, and built-in loopback test.
+- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, and built-in loopback test. The window opens where you left it, sound devices appear as you plug them in, and one press puts all settings back to their defaults.
 - **Mute Shortcut**: `Ctrl+Alt+M` mutes and unmutes the PC output from any window, with a short message on screen and a gray tray icon while muted. Pick other keys or turn it off in Settings.
 - **Runs in the Background**: The microphone keeps streaming while the phone is locked or another app is open. A notification, also on the lock screen, shows the state and connection time and has buttons to mute, stop, and start.
-- **Updates**: Both apps ask GitHub once a day for a new version, tell you about it, and install it with one press. Automatic updates are optional and wait until the app is not in use.
+- **Updates**: Settings shows the installed version and has a button that checks for a new one. Both apps also check once a day, tell you about a new version, and install it with one press. Automatic updates are optional and wait until the app is not in use.
 - **Explained Options**: A `(?)` button on each card says in one or two sentences what its options do.
-- **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address.
+- **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address. The trash button deletes a saved device, and **Undo** brings it back.
 - **Fluid, Calm Interface (EN / 한국어)**: One white and cobalt design on both platforms with **light and dark modes** that follow the system, hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery), and automatic **English & 한국어** localization.
 
 ---
@@ -46,7 +46,7 @@ Soundlink streams crisp microphone audio between your Android devices and Window
    - The first update from inside the app needs your permission to install apps. Google Play Protect may also ask to check a version it has not seen before. Android closes the app to update it, so open it again afterwards.
 3. **Connect (Single or Multi-Device)**
    - Open Soundlink on both devices. On the same Wi-Fi or USB connection, devices appear automatically: tap **Connect** (or tap multiple PCs on Android to stream to several computers at once).
-   - The first time, a six-digit code appears on both screens. If it is the same, tap **Allow** on the phone.
+   - The first time, a six-digit code appears on both screens. If it is the same, tap **Allow** on the phone. A PC that you delete on the phone has to be allowed again.
    - Over VPN (such as Tailscale) or another subnet, enter the IP shown on screen once; Soundlink remembers it for quick reconnection.
    - Keep both devices up to date. Versions since 0.9 do not connect to 0.8 or older, and the device list says which side needs the update.
 

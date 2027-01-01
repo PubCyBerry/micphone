@@ -10,6 +10,7 @@
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 use soundlink_core::denoise::{DenoiseLevel, SpeechEnhancer};
 use soundlink_core::latency::smooth;
@@ -322,7 +323,7 @@ unsafe fn enter_mmcss_pro_audio() -> (*mut c_void, Option<FnAvRevertMmThreadChar
     (handle, Some(rev_fn))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasapiEndpoint {
     pub id: String,
     pub name: String,
@@ -330,6 +331,28 @@ pub struct WasapiEndpoint {
     pub virtual_kind: &'static str,
     pub paired_mic_id: Option<String>,
     pub paired_mic_name: Option<String>,
+    /// Cleared for a device that was unplugged while it was in use.
+    pub connected: bool,
+}
+
+/// The list after devices came or went, and which of them plays: the one the user chose when it is there,
+/// otherwise the one that played before. That one stays on the list when it is unplugged, because another
+/// one in its place could play the microphone out loud.
+pub fn follow_outputs(
+    before: &[WasapiEndpoint], playing: usize, mut now: Vec<WasapiEndpoint>, chosen: &str,
+) -> (Vec<WasapiEndpoint>, usize) {
+    let find = |now: &[WasapiEndpoint], id: &str| now.iter().position(|d| d.id == id);
+    let current = before.get(playing);
+    let known = find(&now, chosen).or_else(|| find(&now, &current?.id));
+    let index = match (known, current) {
+        (Some(index), _) => index,
+        (None, None) => 0,
+        (None, Some(gone)) => {
+            now.push(WasapiEndpoint { connected: false, ..gone.clone() });
+            now.len() - 1
+        }
+    };
+    (now, index)
 }
 
 const VIRTUAL_PATTERNS: &[(usize, &str, &str, &str)] = &[
@@ -461,6 +484,7 @@ pub fn enumerate_output_devices() -> Vec<WasapiEndpoint> {
                         virtual_kind: kind,
                         paired_mic_id: paired.map(|(cid, _)| cid.clone()),
                         paired_mic_name: paired.map(|(_, cname)| cname.clone()),
+                        connected: true,
                     },
                 ));
             } else {
@@ -473,6 +497,7 @@ pub fn enumerate_output_devices() -> Vec<WasapiEndpoint> {
                         virtual_kind: "",
                         paired_mic_id: None,
                         paired_mic_name: None,
+                        connected: true,
                     },
                 ));
             }
@@ -707,13 +732,19 @@ fn measure_delays(frames: usize) {
     }
 }
 
-/// Runs the real-time event-driven WASAPI output loop on an MMCSS "Pro Audio" thread.
-/// Automatically switches devices cleanly whenever `STATE.device_switch_seq` increments.
-pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
-    if devices.is_empty() {
-        return;
-    }
+/// Endpoint ID of the device that plays the sound. Empty while there is none.
+static OUTPUT: Mutex<String> = Mutex::new(String::new());
 
+/// Plays on the device with this endpoint ID from now on.
+pub fn play_on(id: &str) {
+    *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
+    STATE.device_switch_seq.fetch_add(1, Ordering::Release);
+}
+
+/// Runs the real-time event-driven WASAPI output loop on an MMCSS "Pro Audio" thread.
+/// Automatically switches devices cleanly whenever `STATE.device_switch_seq` increments, and waits for a
+/// device that is not connected.
+pub fn run_wasapi_render_loop() {
     unsafe {
         let hr_init = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
         let (mmcss, revert_mmcss) = enter_mmcss_pro_audio();
@@ -724,8 +755,11 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
 
         while STATE.running.load(Ordering::Relaxed) {
             let observed_seq = STATE.device_switch_seq.load(Ordering::Acquire);
-            let dev_idx = STATE.selected_device_idx.load(Ordering::Relaxed).min(devices.len() - 1);
-            let dev_id = &devices[dev_idx].id;
+            let dev_id = OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if dev_id.is_empty() {
+                Sleep(250);
+                continue;
+            }
 
             let mut enum_void: *mut c_void = null_mut();
             if CoCreateInstance(
@@ -741,7 +775,7 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                 continue;
             }
             let enumerator = enum_void as *mut IMMDeviceEnumerator;
-            let wide_id = to_wide_null(dev_id);
+            let wide_id = to_wide_null(&dev_id);
             let mut imm_dev: *mut IMMDevice = null_mut();
             let hr_dev = ((*(*enumerator).lpVtbl).GetDevice)(enumerator, wide_id.as_ptr(), &mut imm_dev);
             ((*(*enumerator).lpVtbl).Release)(enumerator);
@@ -1058,6 +1092,33 @@ mod tests {
             left = left.max(fill.frames);
         }
         empty
+    }
+
+    #[test]
+    fn the_sound_never_moves_to_another_device_by_itself() {
+        let device = |id: &str| WasapiEndpoint {
+            id: id.into(),
+            name: id.into(),
+            is_virtual: id == "cable",
+            virtual_kind: "",
+            paired_mic_id: None,
+            paired_mic_name: None,
+            connected: true,
+        };
+        let (cable, speakers, headset) = (device("cable"), device("speakers"), device("headset"));
+        let both = vec![cable.clone(), speakers.clone()];
+        // Another device in front of it only changes its position.
+        let more = vec![headset.clone(), cable.clone(), speakers.clone()];
+        assert_eq!(follow_outputs(&both, 0, more.clone(), ""), (more, 1));
+        // Unplugged, it stays on the list until it is back.
+        let (list, playing) = follow_outputs(&both, 0, vec![speakers.clone()], "cable");
+        assert_eq!((playing, list[1].id.as_str(), list[1].connected), (1, "cable", false));
+        assert_eq!(follow_outputs(&list, 1, vec![speakers.clone()], "cable"), (list.clone(), 1));
+        assert_eq!(follow_outputs(&list, 1, both.clone(), "cable"), (both.clone(), 0));
+        // The chosen device comes back after a start without it.
+        assert_eq!(follow_outputs(&[speakers.clone()], 0, both.clone(), "cable"), (both.clone(), 0));
+        assert_eq!(follow_outputs(&[], 0, both.clone(), ""), (both, 0));
+        assert_eq!(follow_outputs(&[], 0, Vec::new(), "cable"), (Vec::new(), 0));
     }
 
     #[test]

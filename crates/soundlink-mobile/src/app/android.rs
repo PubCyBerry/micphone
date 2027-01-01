@@ -841,14 +841,19 @@ unsafe fn os_is_battery_unrestricted() -> bool {
 
 /// Opens the page of the Android settings where `action` is decided for this app.
 unsafe fn os_open_settings(action: &str) {
+    os_open(action, "package:com.soundlink.app");
+}
+
+/// Starts the activity that handles `action` for `uri`.
+unsafe fn os_open(action: &str, uri: &str) {
     mic_service::with_activity(|env, activity| {
         let uri_class = jni_find_class(env, b"android/net/Uri\0");
         let parse = jni_get_static_method(env, uri_class, b"parse\0", b"(Ljava/lang/String;)Landroid/net/Uri;\0");
         if parse.is_null() {
             return;
         }
-        let package = [mic_service::jstr(env, "package:com.soundlink.app")];
-        let uri = jni_call_static_obj(env, uri_class, parse, package.as_ptr());
+        let text = [mic_service::jstr(env, uri)];
+        let uri = jni_call_static_obj(env, uri_class, parse, text.as_ptr());
         let args = [mic_service::jstr(env, action), jvalue { l: uri }];
         let sig = b"(Ljava/lang/String;Landroid/net/Uri;)V\0";
         let intent = mic_service::new_object(env, b"android/content/Intent\0", sig, &args);
@@ -1191,7 +1196,7 @@ impl AppUiModel {
     unsafe fn sync_service(&mut self, visible: bool) {
         let (running, on) = (SHARED.running.load(Ordering::Relaxed), mic_service::is_on());
         self.service_closed &= !running;
-        if !running && (self.service_closed || !(self.auto_accept_pc || on && !visible)) {
+        if !running && (self.service_closed || !(self.options.auto_accept_pc || on && !visible)) {
             if on {
                 mic_service::hide();
             }
@@ -1214,7 +1219,7 @@ impl AppUiModel {
         }
         let names = self.active_pcs.iter().map(|(ip, _)| self.pc_name(*ip).unwrap_or_else(|| ip.to_string()));
         let detail = match state {
-            LinkState::Idle if self.auto_accept_pc => self.tr().notify_waiting.to_string(),
+            LinkState::Idle if self.options.auto_accept_pc => self.tr().notify_waiting.to_string(),
             _ => names.collect::<Vec<_>>().join(", "),
         };
         mic_service::show(mic_service::Status {
@@ -1234,14 +1239,10 @@ impl AppUiModel {
     unsafe fn follow_update(&mut self, visible: bool) -> (bool, i32) {
         let tr = self.tr();
         let unused = !visible && !SHARED.running.load(Ordering::Relaxed);
-        let unattended = self.auto_update && unused && update::can_install_alone();
+        let unattended = self.options.auto_update && unused && update::can_install_alone();
         let wait_ms = update::follow(visible, unattended);
         let status = update::status();
-        let mut changed = core::mem::replace(&mut self.update, status) != status;
-        if update::take_failure() {
-            self.show_toast(tr.toast_update_failed);
-            changed = true;
-        }
+        let changed = core::mem::replace(&mut self.update, status) != status;
         if let Status::Available(release) = status {
             let version = release.version.to_string();
             if self.told_version != version && !unattended {
@@ -1284,14 +1285,14 @@ fn apply_mobile_slider(ui: &mut AppUiModel, which: DragSlider, x: i32) {
         DragSlider::Volume => {
             let span = ui.vol_rect.w().max(1);
             let rel = (x - ui.vol_rect.x0).clamp(0, span);
-            ui.gain_pct = 25 + ((rel * 275) / span);
-            set_gain_and_gate_internal(ui.gain_pct, ui.gate_peak);
+            ui.options.gain_pct = 25 + ((rel * 275) / span);
+            set_gain_and_gate_internal(ui.options.gain_pct, ui.options.gate_peak);
         }
         DragSlider::Gate => {
             let span = ui.gate_rect.w().max(1);
             let rel = (x - ui.gate_rect.x0).clamp(0, span);
-            ui.gate_peak = (rel * 1500) / span;
-            set_gain_and_gate_internal(ui.gain_pct, ui.gate_peak);
+            ui.options.gate_peak = (rel * 1500) / span;
+            set_gain_and_gate_internal(ui.options.gain_pct, ui.options.gate_peak);
         }
         DragSlider::None => {}
     }
@@ -1312,16 +1313,17 @@ unsafe fn start_stream_with_ui(ui: &mut AppUiModel) {
     }
     ui.start_when_paired = false;
     if !os_has_permission(MIC_PERMISSION) {
+        ui.start_when_allowed = true;
         os_request_permissions(&[MIC_PERMISSION]);
         return;
     }
-    if ui.use_wakelock {
+    if ui.options.use_wakelock {
         os_set_wakelock(true);
     }
-    set_dtx_enabled_internal(ui.dtx_enabled);
-    set_uncompressed_internal(ui.stream_cfg.uncompressed);
-    set_denoise_internal(ui.denoise_level, ui.keyboard_suppress);
-    if start_engine_multi(&ui.targets(), ui.stream_cfg).is_err() {
+    set_dtx_enabled_internal(ui.options.dtx_enabled);
+    set_uncompressed_internal(ui.options.stream_cfg.uncompressed);
+    set_denoise_internal(ui.options.denoise_level, ui.options.keyboard_suppress);
+    if start_engine_multi(&ui.targets(), ui.options.stream_cfg).is_err() {
         os_set_wakelock(false);
     }
 }
@@ -1353,6 +1355,23 @@ unsafe fn stop_stream() {
 unsafe fn restart_if_streaming(ui: &mut AppUiModel) {
     if SHARED.running.load(Ordering::Relaxed) && !ui.active_pcs.is_empty() {
         start_stream_with_ui(ui);
+    }
+}
+
+/// Puts `options` in the place of the current ones.
+unsafe fn apply_options(ui: &mut AppUiModel, options: Options) {
+    let before = core::mem::replace(&mut ui.options, options);
+    ui.options.apply();
+    if ui.options.lang_pref != before.lang_pref {
+        ui.anim.page.relabel();
+    }
+    ui.refresh_palette();
+    ui.save_options();
+    if ui.options.stream_cfg != before.stream_cfg {
+        restart_if_streaming(ui);
+    }
+    if SHARED.running.load(Ordering::Relaxed) {
+        os_set_wakelock(ui.options.use_wakelock);
     }
 }
 
@@ -1397,114 +1416,112 @@ unsafe fn execute_touch_action(act: TouchAction, ui: &mut AppUiModel) {
             } else {
                 ui.choose_pc(ip, port);
             }
-            ui.save();
+            ui.save_options();
         }
         TouchAction::SetSampleRate(sr) => {
-            if ui.stream_cfg.sample_rate != sr {
-                ui.stream_cfg.sample_rate = sr;
-                ui.anim.sr_pill.set_target(sr_index(sr));
-                ui.save();
+            if ui.options.stream_cfg.sample_rate != sr {
+                ui.options.stream_cfg.sample_rate = sr;
+                ui.save_options();
                 restart_if_streaming(ui);
             }
         }
         TouchAction::ToggleUncompressed => {
-            ui.stream_cfg.uncompressed = !ui.stream_cfg.uncompressed;
-            ui.anim.sw_uncomp.set_target(if ui.stream_cfg.uncompressed { 1.0 } else { 0.0 });
-            set_uncompressed_internal(ui.stream_cfg.uncompressed);
-            ui.save();
+            ui.options.stream_cfg.uncompressed = !ui.options.stream_cfg.uncompressed;
+            set_uncompressed_internal(ui.options.stream_cfg.uncompressed);
+            ui.save_options();
         }
         TouchAction::SetFrameMs(fms) => {
-            if ui.stream_cfg.frame_ms != fms {
-                ui.stream_cfg.frame_ms = fms;
-                ui.anim.buf_pill.set_target(fms_index(fms));
-                ui.save();
+            if ui.options.stream_cfg.frame_ms != fms {
+                ui.options.stream_cfg.frame_ms = fms;
+                ui.save_options();
                 restart_if_streaming(ui);
             }
         }
         TouchAction::SetDenoiseLevel(lvl) => {
             let v = lvl.min(2);
-            ui.denoise_level = v;
-            ui.anim.denoise_pill.set_target(v as f32);
-            set_denoise_internal(v, ui.keyboard_suppress);
-            ui.save();
+            ui.options.denoise_level = v;
+            set_denoise_internal(v, ui.options.keyboard_suppress);
+            ui.save_options();
         }
         TouchAction::ToggleKeyboardSuppress => {
-            ui.keyboard_suppress = !ui.keyboard_suppress;
-            ui.anim.sw_kb.set_target(if ui.keyboard_suppress { 1.0 } else { 0.0 });
-            set_denoise_internal(ui.denoise_level, ui.keyboard_suppress);
-            ui.save();
+            ui.options.keyboard_suppress = !ui.options.keyboard_suppress;
+            set_denoise_internal(ui.options.denoise_level, ui.options.keyboard_suppress);
+            ui.save_options();
         }
         TouchAction::ToggleVoiceDsp => {
-            ui.stream_cfg.voice_dsp = !ui.stream_cfg.voice_dsp;
-            ui.anim.sw_dsp.set_target(if ui.stream_cfg.voice_dsp { 1.0 } else { 0.0 });
-            ui.save();
+            ui.options.stream_cfg.voice_dsp = !ui.options.stream_cfg.voice_dsp;
+            ui.save_options();
             restart_if_streaming(ui);
         }
         TouchAction::ToggleDtxSleep => {
-            ui.dtx_enabled = !ui.dtx_enabled;
-            ui.anim.sw_dtx.set_target(if ui.dtx_enabled { 1.0 } else { 0.0 });
-            set_dtx_enabled_internal(ui.dtx_enabled);
-            ui.save();
+            ui.options.dtx_enabled = !ui.options.dtx_enabled;
+            set_dtx_enabled_internal(ui.options.dtx_enabled);
+            ui.save_options();
         }
         TouchAction::ToggleAutoStart => {
-            ui.auto_start_on_launch = !ui.auto_start_on_launch;
-            ui.anim.sw_autostart.set_target(if ui.auto_start_on_launch { 1.0 } else { 0.0 });
-            ui.save();
+            ui.options.auto_start_on_launch = !ui.options.auto_start_on_launch;
+            ui.save_options();
         }
         TouchAction::ToggleAutoAccept => {
-            ui.auto_accept_pc = !ui.auto_accept_pc;
-            ui.anim.sw_autoaccept.set_target(if ui.auto_accept_pc { 1.0 } else { 0.0 });
-            link::ACCEPT_INVITES.store(ui.auto_accept_pc, Ordering::Relaxed);
-            ui.save();
+            ui.options.auto_accept_pc = !ui.options.auto_accept_pc;
+            link::ACCEPT_INVITES.store(ui.options.auto_accept_pc, Ordering::Relaxed);
+            ui.save_options();
         }
         TouchAction::ToggleWakeLock => {
-            ui.use_wakelock = !ui.use_wakelock;
-            ui.anim.sw_wakelock.set_target(if ui.use_wakelock { 1.0 } else { 0.0 });
+            ui.options.use_wakelock = !ui.options.use_wakelock;
             if SHARED.running.load(Ordering::Relaxed) {
-                os_set_wakelock(ui.use_wakelock);
+                os_set_wakelock(ui.options.use_wakelock);
             }
-            ui.save();
+            ui.save_options();
         }
         TouchAction::AnswerPairing(allow) => answer_pairing(ui, allow),
         TouchAction::ForgetPcs => {
-            if ui.saved_pcs.iter().any(|pc| pc.key.is_some()) {
+            if !ui.saved_pcs.is_empty() {
                 stop_stream();
-                ui.saved_pcs.clear();
-                ui.active_pcs.clear();
-                ui.share_known_keys();
-                ui.save();
-                ui.show_toast(tr.mob_toast_forgot);
+                ui.forget_pcs(|_| true, tr.mob_toast_forgot);
             }
         }
+        TouchAction::ForgetPc(ip) => ui.forget_pcs(|known| known == ip, tr.mob_toast_forgot_one),
+        TouchAction::TakeOffer => {
+            match ui.offer.take() {
+                Some(Offer::Pcs { saved, active }) => ui.restore_pcs(saved, active),
+                Some(Offer::Options(options)) => apply_options(ui, *options),
+                Some(Offer::AppSettings) => {
+                    ui.start_when_allowed = true;
+                    os_open_settings("android.settings.APPLICATION_DETAILS_SETTINGS");
+                }
+                None => {}
+            }
+            ui.anim.toast.hide();
+        }
+        TouchAction::ResetOptions => {
+            let before = ui.options.clone();
+            apply_options(ui, Options::default());
+            ui.show_offer(ui.tr().toast_reset, Offer::Options(Box::new(before)));
+        }
+        TouchAction::OpenPage(url) => os_open("android.intent.action.VIEW", url),
         TouchAction::Update => update::press(),
         TouchAction::ToggleAutoUpdate => {
-            ui.auto_update = !ui.auto_update;
-            ui.anim.sw_update.set_target(ui.auto_update as u8 as f32);
-            ui.save();
-            if ui.auto_update && !update::is_allowed() {
+            ui.options.auto_update = !ui.options.auto_update;
+            ui.save_options();
+            if ui.options.auto_update && !update::is_allowed() {
                 os_open_settings("android.settings.MANAGE_UNKNOWN_APP_SOURCES");
             }
         }
         TouchAction::BeginEdit(field) => ui.begin_edit(field),
         TouchAction::EndEdit => ui.finish_edit(),
         TouchAction::SetTheme(mode) => {
-            if ui.theme != mode {
-                ui.theme = mode;
-                ui.anim.mode_pill.set_target(mode as u8 as f32);
+            if ui.options.theme != mode {
+                ui.options.theme = mode;
                 ui.refresh_palette();
-                ui.save();
+                ui.save_options();
             }
         }
         TouchAction::SetLangPref(pref) => {
-            if ui.lang_pref != pref {
-                ui.lang_pref = pref;
-                ui.anim.lang_pill.set_target(match pref {
-                    LangPref::Auto => 0.0,
-                    LangPref::Ko => 1.0,
-                    LangPref::En => 2.0,
-                });
+            if ui.options.lang_pref != pref {
+                ui.options.lang_pref = pref;
                 ui.anim.page.relabel();
-                ui.save();
+                ui.save_options();
             }
         }
         TouchAction::RequestBatteryUnrestricted => {
@@ -1551,7 +1568,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     let mut update_wait_ms = 0;
 
     loop {
-        if ui.auto_start_on_launch && !ui.did_auto_start {
+        if ui.options.auto_start_on_launch && !ui.did_auto_start && ui.mic_allowed {
             ui.did_auto_start = true;
             // PCs saved by 0.8 and earlier have to be registered once.
             let is_new = !ui.saved_pcs.is_empty() && ui.saved_pcs.iter().all(|pc| pc.key.is_none());
@@ -1662,6 +1679,15 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                     // Also after a permission dialog, which only pauses the activity.
                     x if x == AppCmd::Resumed as u8 => {
                         ui.notifications_allowed = os_has_permission(NOTIFICATION_PERMISSION);
+                        ui.mic_allowed = os_has_permission(MIC_PERMISSION);
+                        if core::mem::take(&mut ui.start_when_allowed) {
+                            if ui.mic_allowed {
+                                start_stream_with_ui(&mut ui);
+                            } else {
+                                ui.show_offer(ui.tr().mob_toast_mic, Offer::AppSettings);
+                            }
+                            dirty = true;
+                        }
                     }
                     x if x == AppCmd::Redraw as u8 => dirty = true,
                     x if x == AppCmd::ConfigChanged as u8 => {
@@ -1776,9 +1802,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                                 ui.dragging = DragSlider::None;
                                 ui.save();
                             } else if !ui.touch_scrolling {
-                                if !matches!(ui.pressed, Some(TouchAction::BeginEdit(_))) {
-                                    ui.finish_edit();
-                                }
+                                ui.leave_edit(ui.pressed);
                                 if let Some(act) = ui.pressed.take() {
                                     let still_in = ui.zones.iter().any(|(rc, a)| *a == act && rc.contains(tx, ty));
                                     if still_in {
@@ -1836,6 +1860,28 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             dirty = true;
         }
 
+        // Before the events: a PC that leaves may come right back, as after a change of its port.
+        // Keep active_pcs synced if a specific PC sent Bye while streaming.
+        if SHARED.running.load(Ordering::Relaxed) {
+            let live_t = link::targets();
+            if live_t != ui.active_pcs {
+                ui.active_pcs = live_t;
+                dirty = true;
+            }
+        }
+
+        let (_, _, remote_stop, restart_req, _, _, _) = read_telemetry_internal();
+        if remote_stop && SHARED.running.load(Ordering::Relaxed) {
+            stop_stream();
+            dirty = true;
+        } else if restart_req && SHARED.running.load(Ordering::Relaxed) {
+            // Auto-recover from Bluetooth/headphone audio route disconnect!
+            SHARED.stream_restart_req.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(120));
+            start_stream_with_ui(&mut ui);
+            dirty = true;
+        }
+
         for event in link::take_events() {
             let tr = ui.tr();
             match event {
@@ -1859,27 +1905,6 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
         }
         dirty |= ui.follow_pairing();
         mic_service::ask(ui.prompt.as_ref().filter(|_| !visible && ui.anim.pairing.target == 1.0), ui.lang());
-
-        // Keep active_pcs synced if a specific PC sent Bye while streaming
-        if SHARED.running.load(Ordering::Relaxed) {
-            let live_t = link::targets();
-            if live_t != ui.active_pcs {
-                ui.active_pcs = live_t;
-                dirty = true;
-            }
-        }
-
-        let (_, _, remote_stop, restart_req, _, _, _) = read_telemetry_internal();
-        if remote_stop && SHARED.running.load(Ordering::Relaxed) {
-            stop_stream();
-            dirty = true;
-        } else if restart_req && SHARED.running.load(Ordering::Relaxed) {
-            // Auto-recover from Bluetooth/headphone audio route disconnect!
-            SHARED.stream_restart_req.store(false, Ordering::Relaxed);
-            thread::sleep(Duration::from_millis(120));
-            start_stream_with_ui(&mut ui);
-            dirty = true;
-        }
 
         let (update_changed, wait_ms) = ui.follow_update(visible);
         update_wait_ms = wait_ms;

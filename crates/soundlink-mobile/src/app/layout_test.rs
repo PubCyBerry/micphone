@@ -18,7 +18,7 @@ fn newer() -> Release {
 
 type Scene = (&'static str, fn(&mut AppUiModel));
 
-const SCENES: [Scene; 17] = [
+const SCENES: [Scene; 20] = [
     ("connect-empty", |ui| {
         ui.saved_pcs.clear();
         ui.phone_ips.clear();
@@ -44,11 +44,12 @@ const SCENES: [Scene; 17] = [
     ("audio-help", |ui| {
         ui.tab = MobileTab::Audio;
         ui.show_help(&[HelpCard::Quality, HelpCard::Processing, HelpCard::Input]);
-        (ui.gain_pct, ui.gate_peak) = (300, 1500);
+        (ui.options.gain_pct, ui.options.gate_peak) = (300, 1500);
     }),
     ("settings", |ui| ui.tab = MobileTab::Settings),
     ("settings-help", |ui| {
         ui.tab = MobileTab::Settings;
+        ui.update = Status::Checking;
         ui.show_help(&[HelpCard::General, HelpCard::Security, HelpCard::Update]);
     }),
     ("settings-update", |ui| {
@@ -57,11 +58,22 @@ const SCENES: [Scene; 17] = [
     }),
     ("settings-name", |ui| {
         ui.tab = MobileTab::Settings;
-        ui.pin_input = "99999999".into();
+        ui.options.pin_input = "99999999".into();
         ui.update = Status::Downloading(newer(), 45);
         ui.type_into(Field::Name, LONG_NAME);
     }),
     ("toast-pin", |ui| ui.show_toast(ui.tr().mob_toast_pin_off)),
+    ("toast-undo", |ui| {
+        let gone = ui.saved_pcs[3].ip;
+        ui.forget_pcs(|ip| ip == gone, ui.tr().mob_toast_forgot_one);
+    }),
+    ("toast-reset", |ui| {
+        ui.tab = MobileTab::Settings;
+        ui.saved_pcs.clear();
+        ui.update = Status::Failed(Some(newer()));
+        ui.show_offer(ui.tr().toast_reset, Offer::Options(Box::default()));
+    }),
+    ("toast-permission", |ui| ui.show_offer(ui.tr().mob_toast_mic, Offer::AppSettings)),
     ("toast-other-pc", |ui| ui.show_toast(ui.tr().mob_toast_other_pc)),
     ("connect-pairing", |ui| ui.ask_about("Studio PC")),
     ("connect-pairing-long", |ui| {
@@ -95,7 +107,7 @@ impl AppUiModel {
         let font = Some(TtfFont::from_external(glyph));
         let os = SystemInfo { lang: Lang::En, dark: false, device_name: "Pixel 10".into(), font };
         let mut ui = Self::load(std::env::temp_dir().join("soundlink-no-settings"), os);
-        (ui.lang_pref, ui.theme) = (lang, theme);
+        (ui.options.lang_pref, ui.options.theme) = (lang, theme);
         ui.anim.theme = ThemeFade::new(theme.colors(false));
         ui.anim.mode_pill = Spring::control(theme as u8 as f32);
         ui.anim.lang_pill = Spring::control(if lang == LangPref::Ko { 1.0 } else { 2.0 });
@@ -146,6 +158,88 @@ fn reset_state() {
         flag.store(false, Ordering::Relaxed);
     }
     SHARED.delay_tenths_ms.store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn deleted_pcs_come_back_where_they_were() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    reset_state();
+    let mut ui = AppUiModel::fixture(LangPref::En, ThemeMode::Light);
+    let ip = |n| Ipv4Addr::new(192, 168, 0, n);
+    let listed = |ui: &AppUiModel| ui.saved_pcs.iter().map(|pc| pc.ip.octets()[3]).collect::<Vec<_>>();
+    ui.activate_pc(ip(10), DEFAULT_UDP_PORT);
+    assert_eq!((listed(&ui), ui.targets().len()), (vec![10, 11, 12, 13], 1));
+
+    ui.forget_pcs(|gone| gone == ip(10), "");
+    assert_eq!((listed(&ui), ui.targets().len()), (vec![11, 12, 13], 0));
+    let Some(Offer::Pcs { saved, active }) = ui.offer.take() else { panic!("nothing to undo") };
+    ui.restore_pcs(saved, active);
+    assert_eq!((listed(&ui), ui.targets().len()), (vec![10, 11, 12, 13], 1));
+    assert_eq!(ui.key_of(ip(10)), Some([1; 32]), "it stays registered");
+
+    // The user has registered one of them again before the undo.
+    ui.forget_pcs(|_| true, "");
+    assert!(listed(&ui).is_empty() && ui.active_pcs.is_empty());
+    ui.register_pc(&Target { ip: ip(10), port: DEFAULT_UDP_PORT, key: [2; 32] }, "Studio PC");
+    let Some(Offer::Pcs { saved, active }) = ui.offer.take() else { panic!("nothing to undo") };
+    ui.restore_pcs(saved, active);
+    assert_eq!((listed(&ui), ui.targets().len()), (vec![10, 11, 12, 13], 1));
+    assert_eq!(ui.key_of(ip(10)), Some([2; 32]));
+
+    // Without a chosen PC, the app chooses one that it sees.
+    ui.forget_pcs(|gone| gone == ip(10), "");
+    ui.activate_pc(ip(13), DEFAULT_UDP_PORT);
+    // The user comes from a field that reports its change.
+    ui.begin_edit(Field::Name);
+    ui.edit.as_mut().unwrap().text = "Kitchen phone".into();
+    ui.leave_edit(Some(TouchAction::TakeOffer));
+    let Some(Offer::Pcs { saved, active }) = ui.offer.take() else { panic!("nothing to undo") };
+    ui.restore_pcs(saved, active);
+    assert_eq!(ui.active_pcs, [(ip(10), DEFAULT_UDP_PORT)]);
+    assert_eq!(ui.device_name, "Kitchen phone");
+}
+
+#[test]
+fn settings_survive_a_restart_and_a_reset_keeps_the_pcs() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join("soundlink-test-mobile-settings");
+    std::fs::create_dir_all(&dir).unwrap();
+    let load = || {
+        let os = SystemInfo { lang: Lang::En, dark: false, device_name: "Pixel 10".into(), font: None };
+        AppUiModel::load(dir.clone(), os)
+    };
+    let mut ui = load();
+    ui.upsert_saved_pc(Ipv4Addr::new(192, 168, 0, 10), DEFAULT_UDP_PORT, "Studio PC");
+    ui.device_name = "Phone".into();
+    ui.options = Options {
+        lang_pref: LangPref::Ko,
+        theme: ThemeMode::Dark,
+        pin_input: "1234".into(),
+        stream_cfg: StreamConfig { sample_rate: 16_000, uncompressed: false, frame_ms: 20, voice_dsp: false },
+        denoise_level: 2,
+        keyboard_suppress: true,
+        gain_pct: 250,
+        gate_peak: 900,
+        dtx_enabled: false,
+        auto_start_on_launch: true,
+        auto_accept_pc: false,
+        use_wakelock: false,
+        auto_update: true,
+    };
+    ui.save_options();
+    let mut again = load();
+    assert_eq!(again.options, ui.options);
+    for (control, value) in again.anim.controls(&again.options.clone()) {
+        assert_eq!(control.value, value);
+    }
+
+    again.options = Options::default();
+    again.save_options();
+    let after = load();
+    assert_eq!(after.options, Options::default());
+    assert_eq!((after.saved_pcs.len(), after.device_name.as_str()), (1, "Phone"));
+    Options::default().apply();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

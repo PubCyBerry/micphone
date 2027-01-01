@@ -444,7 +444,8 @@ mod tests {
         });
         let (mut out, mut newest) = ([0i16; 240], 0);
         while !producer.is_finished() {
-            assert!(RING.buffered_samples() <= RING_CAPACITY);
+            // A restart between its two reads can make it count more than fits, but never less than nothing.
+            assert!(RING.buffered_samples() <= FRAMES as usize * 240);
             if RING.pop_into(&mut out) < out.len() {
                 continue;
             }

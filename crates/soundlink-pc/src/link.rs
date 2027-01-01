@@ -51,6 +51,12 @@ struct Invite {
     quiet: bool,
 }
 
+impl Invite {
+    fn new(ip: Ipv4Addr, quiet: bool, now: u64) -> Self {
+        Self { ip, reveal: random_key(), hello: None, state: Pairing::Asked, sent: 0, since_ms: now, quiet }
+    }
+}
+
 /// What to do with a packet that should be encrypted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Opened {
@@ -65,12 +71,14 @@ pub struct Links {
     live: Vec<(Ipv4Addr, Session)>,
     pending: Vec<Pending>,
     invite: Option<Invite>,
+    /// Phones to ask once `invite` is done.
+    waiting: Vec<Ipv4Addr>,
     notice: Option<Notice>,
 }
 
 impl Links {
     fn new(me: Identity) -> Self {
-        Self { me, live: Vec::new(), pending: Vec::new(), invite: None, notice: None }
+        Self { me, live: Vec::new(), pending: Vec::new(), invite: None, waiting: Vec::new(), notice: None }
     }
 
     /// Answers a `Hello` with the payload of a `Welcome`. A repeated `Hello` gets the same answer.
@@ -161,8 +169,13 @@ impl Links {
     /// Starts to ask the phone at `ip` to connect.
     pub fn invite(&mut self, ip: Ipv4Addr, quiet: bool, now: u64) {
         self.notice = None;
-        self.invite =
-            Some(Invite { ip, reveal: random_key(), hello: None, state: Pairing::Asked, sent: 0, since_ms: now, quiet });
+        self.waiting.retain(|waiting| *waiting != ip);
+        self.invite = Some(Invite::new(ip, quiet, now));
+    }
+
+    /// Asks phones that were connected a moment ago, one after another.
+    pub fn invite_again(&mut self, phones: Vec<Ipv4Addr>) {
+        self.waiting = phones;
     }
 
     /// Reacts to a phone that wants to be invited. It cannot push aside an invite in progress.
@@ -177,6 +190,11 @@ impl Links {
 
     /// Address and commitment of an invite that is due.
     pub fn next_invite(&mut self, now: u64) -> Option<(Ipv4Addr, Key)> {
+        if self.invite.is_none() && !self.waiting.is_empty() {
+            let ip = self.waiting.remove(0);
+            // It may have come back by itself.
+            self.invite = (!self.live.iter().any(|(at, _)| *at == ip)).then(|| Invite::new(ip, true, now));
+        }
         let invite = self.invite.as_mut()?;
         let age = now.saturating_sub(invite.since_ms);
         if invite.state != Pairing::Asked {
@@ -346,5 +364,23 @@ mod tests {
             assert_eq!(sent, INVITE_TRIES as usize);
             assert_eq!((pc.pairing(), pc.take_notice()), (None, (!quiet).then_some(Notice::NoAnswer)));
         }
+    }
+
+    #[test]
+    fn phones_are_invited_again_one_after_another() {
+        let mut pc = pc();
+        pc.invite_again(vec![PHONE, OTHER]);
+        let asked: Vec<_> = (0..200).filter_map(|n| pc.next_invite(n * 100)).map(|(ip, _)| ip).collect();
+        let tries = INVITE_TRIES as usize;
+        assert_eq!(asked, [vec![PHONE; tries], vec![OTHER; tries]].concat(), "one that is gone does not stop the next");
+        assert_eq!((pc.pairing(), pc.take_notice()), (None, None));
+
+        pc.invite_again(vec![PHONE, OTHER]);
+        pc.invite(OTHER, false, 30_000);
+        assert_eq!(pc.next_invite(30_000).unwrap().0, OTHER);
+        pc.invite = None;
+        assert_eq!(pc.next_invite(30_100).unwrap().0, PHONE);
+        pc.invite = None;
+        assert_eq!(pc.next_invite(30_200), None, "the user has asked that one already");
     }
 }

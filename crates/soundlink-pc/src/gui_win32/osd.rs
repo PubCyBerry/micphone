@@ -10,7 +10,6 @@ const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const WS_POPUP: u32 = 0x8000_0000;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const ULW_ALPHA: u32 = 2;
-const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const TIMER_OSD: usize = 1;
 
 const HEIGHT: i32 = 44;
@@ -33,22 +32,12 @@ struct BLENDFUNCTION {
     format: u8,
 }
 
-#[repr(C)]
-struct MONITORINFO {
-    size: u32,
-    monitor: RECT,
-    work: RECT,
-    flags: u32,
-}
-
 #[link(name = "user32")]
 extern "system" {
     fn UpdateLayeredWindow(
         hwnd: HWND, hdcDst: HDC, pptDst: *const POINT, psize: *const SIZE, hdcSrc: HDC,
         pptSrc: *const POINT, crKey: u32, pblend: *const BLENDFUNCTION, dwFlags: u32,
     ) -> i32;
-    fn MonitorFromWindow(hwnd: HWND, dwFlags: u32) -> *mut c_void;
-    fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> i32;
 }
 
 struct Osd {
@@ -119,13 +108,11 @@ fn round_off(px: &mut [u32], w: i32, h: i32) {
 }
 
 unsafe fn place(osd: &mut Osd, w: i32, h: i32, dpi: i32) {
-    let mut info: MONITORINFO = core::mem::zeroed();
-    info.size = core::mem::size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), &mut info);
+    let work = work_area(GetForegroundWindow());
     let shown = osd.motion.position();
     let at = POINT {
-        x: (info.work.left + info.work.right - w) / 2,
-        y: info.work.bottom - scale_dpi(LIFT, dpi) - h + (scale_dpi(SLIDE, dpi) as f32 * (1.0 - shown)).round() as i32,
+        x: (work.left + work.right - w) / 2,
+        y: work.bottom - scale_dpi(LIFT, dpi) - h + (scale_dpi(SLIDE, dpi) as f32 * (1.0 - shown)).round() as i32,
     };
     let blend = BLENDFUNCTION { op: 0, flags: 0, alpha: (shown * 255.0) as u8, format: 1 };
     UpdateLayeredWindow(osd.hwnd, null_mut(), &at, &SIZE { cx: w, cy: h }, osd.buffer.mem_dc, &POINT { x: 0, y: 0 }, 0, &blend, ULW_ALPHA);

@@ -14,6 +14,8 @@ pub const RELABEL_START: f32 = 0.25;
 pub const THEME_RATE: f32 = 4.5;
 pub const EXCHANGE_RATE: f32 = 4.5;
 pub const TOAST_HOLD: f32 = 2.0;
+/// Long enough to read the message and to reach its button.
+pub const TOAST_ACTION_HOLD: f32 = 6.0;
 pub const PRESS_RISE: f32 = 28.0;
 pub const PRESS_FALL: f32 = 14.0;
 pub const FADE_RATE: f32 = 14.0;
@@ -290,7 +292,11 @@ impl ToastMotion {
     }
 
     pub fn show(&mut self) {
-        self.hold = TOAST_HOLD;
+        self.show_for(TOAST_HOLD);
+    }
+
+    pub fn show_for(&mut self, seconds: f32) {
+        self.hold = seconds;
         self.position.set_target(1.0);
     }
 

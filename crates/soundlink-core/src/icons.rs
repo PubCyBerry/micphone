@@ -62,6 +62,11 @@ pub enum Icon {
     Shield,
     Help,
     Hash,
+    Trash,
+    /// Turns back: undo and defaults.
+    Undo,
+    /// Opens in the browser.
+    Link,
 }
 
 #[inline]
@@ -328,6 +333,15 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
             .min(line((15.4, 5.2), (13.8, 18.8)))
             .min(line((5.8, 9.6), (18.6, 9.6)))
             .min(line((5.4, 14.4), (18.2, 14.4))),
+        Icon::Trash => line((5.4, 7.2), (18.6, 7.2))
+            .min(path(&[(9.4, 7.2), (9.4, 4.9), (14.6, 4.9), (14.6, 7.2)]))
+            .min(path(&[(7.0, 7.2), (7.7, 19.1), (16.3, 19.1), (17.0, 7.2)]))
+            .min(line((10.3, 10.8), (10.3, 15.4)))
+            .min(line((13.7, 10.8), (13.7, 15.4))),
+        Icon::Undo => icon_sdf(Icon::Refresh, 24.0 - x, y),
+        Icon::Link => path(&[(10.2, 6.4), (5.8, 6.4), (5.8, 18.2), (17.6, 18.2), (17.6, 13.8)])
+            .min(line((11.2, 12.8), (18.2, 5.8)))
+            .min(path(&[(13.4, 5.4), (18.6, 5.4), (18.6, 10.6)])),
         Icon::Shield => path(&[
             (12.0, 4.4),
             (18.2, 6.9),
@@ -379,7 +393,7 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 42] = [
+    const ALL: [Icon; 45] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
         Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::Minimize, Icon::Close,
@@ -387,7 +401,7 @@ mod tests {
         Icon::Reconnect, Icon::Refresh, Icon::Download, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
         Icon::Previous, Icon::Next, Icon::Wifi,
-        Icon::Usb, Icon::Shield, Icon::Help, Icon::Hash,
+        Icon::Usb, Icon::Shield, Icon::Help, Icon::Hash, Icon::Trash, Icon::Undo, Icon::Link,
     ];
 
     #[test]

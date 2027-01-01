@@ -5,6 +5,7 @@
 use core::fmt;
 
 use crate::components::Tone;
+use crate::design::{Rgb, ThemeColors};
 use crate::i18n::Strings;
 use crate::icons::Icon;
 
@@ -12,8 +13,13 @@ use crate::icons::Icon;
 pub const LATEST_URL: &str = "https://api.github.com/repos/PubCyBerry/soundlink/releases/latest";
 /// Folder of the released files, followed by the tag and the name of the file.
 pub const DOWNLOAD_URL: &str = "https://github.com/PubCyBerry/soundlink/releases/download";
+/// Pages that the apps open in the browser.
+pub const NOTES_URL: &str = "https://github.com/PubCyBerry/soundlink/releases";
+pub const ISSUES_URL: &str = "https://github.com/PubCyBerry/soundlink/issues";
 /// GitHub refuses requests without a `User-Agent`.
 pub const USER_AGENT: &str = "Soundlink";
+/// A search takes at least this long, so that whoever presses the button sees that it does something.
+pub const MIN_CHECK_MS: u64 = 800;
 const CHECK_EVERY_SECS: u64 = 24 * 3600;
 const RETRY_AFTER_SECS: u64 = 3600;
 /// Upper bound for everything that is downloaded.
@@ -134,20 +140,28 @@ impl Status {
         }
     }
 
+    /// Icon of the button, which shows what a press does.
     pub fn icon(self) -> Icon {
         match self {
-            Self::Unknown | Self::Checking | Self::Failed(_) => Icon::Refresh,
-            Self::Latest => Icon::Check,
             Self::Available(_) | Self::Downloading(..) | Self::Installing(_) => Icon::Download,
+            _ => Icon::Refresh,
         }
     }
 
     pub fn tone(self) -> Tone {
         match self {
             Self::Available(_) => Tone::Primary,
-            Self::Latest => Tone::Live,
-            Self::Failed(_) => Tone::Danger,
             _ => Tone::Neutral,
+        }
+    }
+
+    /// Color of the line next to the button.
+    pub fn color(self, th: &ThemeColors) -> Rgb {
+        match self {
+            Self::Latest => th.live_text,
+            Self::Available(_) => th.accent_text,
+            Self::Failed(_) => th.warn,
+            _ => th.text_secondary,
         }
     }
 
@@ -164,9 +178,32 @@ impl Status {
         }
     }
 
-    /// Text of the button that shows this status.
+    /// Text of the button.
     pub fn label(self, tr: &'static Strings) -> Label {
         Label(self, tr)
+    }
+
+    /// Text next to the button: what is known about newer versions.
+    pub fn line(self, tr: &'static Strings) -> Line {
+        Line(self, tr)
+    }
+}
+
+pub struct Line(Status, &'static Strings);
+
+impl fmt::Display for Line {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Self(status, tr) = self;
+        match status {
+            Status::Unknown => f.write_str(tr.update_unchecked),
+            Status::Checking => f.write_str(tr.update_looking),
+            Status::Latest => f.write_str(tr.update_latest),
+            Status::Available(release) => Named(tr.update_ready, release.version).fmt(f),
+            Status::Downloading(release, _) => Named(tr.update_getting, release.version).fmt(f),
+            Status::Installing(release) => Named(tr.update_replacing, release.version).fmt(f),
+            Status::Failed(None) => f.write_str(tr.update_no_answer),
+            Status::Failed(Some(_)) => f.write_str(tr.update_not_installed),
+        }
     }
 }
 
@@ -176,10 +213,9 @@ impl fmt::Display for Label {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self(status, tr) = self;
         match status {
-            Status::Unknown => f.write_str(tr.update_check),
+            Status::Unknown | Status::Latest => f.write_str(tr.update_check),
             Status::Checking => f.write_str(tr.update_checking),
-            Status::Latest => f.write_str(tr.update_latest),
-            Status::Available(release) => Named(tr.update_install, release.version).fmt(f),
+            Status::Available(_) => f.write_str(tr.update_install),
             Status::Downloading(_, percent) => write!(f, "{percent}%"),
             Status::Installing(_) => f.write_str(tr.update_installing),
             Status::Failed(_) => f.write_str(tr.update_retry),
@@ -269,8 +305,8 @@ impl Updates {
         (self.before, self.status, self.asked) = (self.status, status, asked);
     }
 
-    /// Takes what GitHub answered, `None` when it did not. Returns whether to tell the user about a failure.
-    pub fn checked(&mut self, newest: Option<Release>, now: u64) -> bool {
+    /// Takes what GitHub answered, `None` when it did not.
+    pub fn checked(&mut self, newest: Option<Release>, now: u64) {
         self.check_at = now + if newest.is_some() { CHECK_EVERY_SECS } else { RETRY_AFTER_SECS };
         self.install_at = self.install_at.max(now + self.settle);
         self.status = match newest {
@@ -279,7 +315,6 @@ impl Updates {
             None if self.asked => Status::Failed(None),
             None => self.before,
         };
-        newest.is_none() && self.asked
     }
 
     /// Takes the number of bytes that have arrived and tells whether there is something new to show.
@@ -296,11 +331,10 @@ impl Updates {
         }
     }
 
-    /// Goes back after a failed download or installation. Returns whether to tell the user.
-    pub fn failed(&mut self, now: u64) -> bool {
+    /// Goes back after a failed download or installation.
+    pub fn failed(&mut self, now: u64) {
         self.install_at = now + RETRY_AFTER_SECS;
         self.status = if self.asked { Status::Failed(self.before.ready()) } else { self.before };
-        self.asked
     }
 
     /// Goes back after the user has declined the installation.
@@ -383,22 +417,22 @@ mod tests {
     fn a_failure_shows_only_to_who_asked() {
         let mut updates = Updates::new(60);
         assert_eq!(updates.due(0, false), Some(Task::Check));
-        assert!(!updates.checked(None, 0));
+        updates.checked(None, 0);
         assert_eq!(updates.status, Status::Unknown);
         // The user presses the button while the hourly retry runs.
         assert_eq!((updates.due(HOUR, false), updates.press()), (Some(Task::Check), None));
-        assert!(updates.checked(None, HOUR));
+        updates.checked(None, HOUR);
         assert_eq!(updates.status, Status::Failed(None));
 
         assert_eq!(updates.press(), Some(Task::Check));
-        assert!(!updates.checked(Some(NEWER), 0));
+        updates.checked(Some(NEWER), 0);
         assert_eq!(updates.status, Status::Available(NEWER));
         assert_eq!(updates.due(DAY, false), Some(Task::Check));
         updates.checked(None, DAY);
         assert_eq!(updates.status, Status::Available(NEWER), "a failed check does not hide a known release");
 
         assert_eq!((updates.press(), updates.press()), (Some(Task::Install(NEWER)), None));
-        assert!(updates.failed(DAY));
+        updates.failed(DAY);
         assert_eq!(updates.status, Status::Failed(Some(NEWER)));
         assert_eq!(updates.press(), Some(Task::Install(NEWER)), "the failed download starts again");
     }
@@ -413,7 +447,7 @@ mod tests {
         assert_eq!(updates.due(50, false), None);
         assert_eq!(updates.due(70, true), None, "the app was in use 20 seconds ago");
         assert_eq!(updates.due(110, true), Some(Task::Install(NEWER)));
-        assert!(!updates.failed(110), "nobody asked for it");
+        updates.failed(110);
         assert_eq!(updates.status, Status::Available(NEWER));
         assert_eq!(updates.due(200, true), None, "a failed installation does not repeat at once");
         assert_eq!(updates.due(110 + HOUR, true), Some(Task::Install(NEWER)));
@@ -449,9 +483,13 @@ mod tests {
     }
 
     #[test]
-    fn labels_name_the_version() {
-        let status = Status::Available(release([1, 2, 3]));
-        assert_eq!(status.label(strings(Lang::Ko)).to_string(), "1.2.3 설치");
-        assert_eq!(status.label(strings(Lang::En)).to_string(), "Install 1.2.3");
+    fn the_button_tells_what_it_does_and_the_line_what_is_known() {
+        let (ko, found) = (strings(Lang::Ko), release([1, 2, 3]));
+        let shown = |status: Status| (status.line(ko).to_string(), status.label(ko).to_string());
+        assert_eq!(shown(Status::Latest), ("최신 버전입니다".into(), "업데이트 확인".into()));
+        assert_eq!(shown(Status::Latest).1, shown(Status::Unknown).1, "a check can always be repeated");
+        assert_eq!(shown(Status::Available(found)), ("새 버전 1.2.3".into(), "설치".into()));
+        assert_eq!(shown(Status::Downloading(found, 45)), ("1.2.3 받는 중".into(), "45%".into()));
+        assert_ne!(shown(Status::Failed(None)).0, shown(Status::Failed(Some(found))).0);
     }
 }

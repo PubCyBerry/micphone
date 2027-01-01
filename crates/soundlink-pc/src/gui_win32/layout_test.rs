@@ -20,7 +20,7 @@ fn newer() -> Release {
 /// Puts the window into one situation.
 type Scene = (&'static str, fn(&mut UiState));
 
-const SCENES: [Scene; 18] = [
+const SCENES: [Scene; 22] = [
     ("player-empty", |ui| {
         ui.devices.clear();
         ui.phones_cache.clear();
@@ -38,6 +38,12 @@ const SCENES: [Scene; 18] = [
         SOURCES[0].ring.packets_lost.store(99_999, Ordering::Relaxed);
         ui.focus = TextField::ConnectIp;
         ui.ip_input = "192.168.100.100".into();
+    }),
+    ("player-many", |ui| {
+        let phone = ui.phones_cache[0].clone();
+        ui.phones_cache.extend((40..47).map(|n| DiscoveredPhone { ip: Ipv4Addr::new(192, 168, 0, n), saved: true, ..phone.clone() }));
+        ui.entry_page = 1;
+        ui.devices[0].connected = false;
     }),
     ("player-help", |ui| ui.show_help(&[HelpCard::Output])),
     ("audio", |ui| ui.tab = Tab::Audio),
@@ -73,10 +79,18 @@ const SCENES: [Scene; 18] = [
         ui.tab = Tab::Settings;
         ui.show_help(&[HelpCard::General, HelpCard::Update]);
     }),
+    ("settings-edit", |ui| {
+        ui.tab = Tab::Settings;
+        ui.name_input = LONG_NAME.into();
+        ui.focus_field(TextField::DeviceName);
+        ui.field().map(|(text, cursor, _)| *cursor = Cursor::all(text));
+        ui.update = Status::Checking;
+    }),
     ("network", |ui| ui.tab = Tab::Network),
     ("network-values", |ui| {
         ui.tab = Tab::Network;
         ui.port_input = "65535".into();
+        ui.port_taken = true;
         ui.pin_input = "99999999".into();
         ui.net_info.interfaces.clear();
     }),
@@ -93,6 +107,17 @@ const SCENES: [Scene; 18] = [
         ui.tab = Tab::Settings;
         ui.update = Status::Failed(None);
         ui.show_toast(ui.tr().toast_no_sound_settings);
+    }),
+    ("toast-undo", |ui| {
+        let gone = ui.phones_cache.remove(1);
+        let peer = SavedPeer { ip: gone.ip, name: gone.name };
+        ui.show_undo(ui.tr().toast_forgot_phone, Undo::Phone { at: 0, peer, was_last: true });
+    }),
+    ("toast-reset", |ui| {
+        ui.tab = Tab::Settings;
+        ui.update = Status::Failed(Some(newer()));
+        let before = ui.cfg.clone();
+        ui.show_undo(ui.tr().toast_reset, Undo::Options(Box::new(before)));
     }),
     ("toast-invite", |ui| ui.show_toast(format!("{} (100.100.100.100)", ui.tr().toast_invited))),
 ];
@@ -129,12 +154,13 @@ impl UiState {
             virtual_kind: "",
             paired_mic_id: None,
             paired_mic_name: mic.map(String::from),
+            connected: true,
         };
         let devices = vec![
             device("CABLE Input (VB-Audio Virtual Cable)", Some("CABLE Output (VB-Audio Virtual Cable)")),
             device("Speakers (High Definition Audio)", None),
         ];
-        let mut ui = Self::new(cfg, net_info, devices);
+        let mut ui = Self::new(cfg, net_info, devices, String::new());
         ui.phones_cache = [peer(30, "Galaxy Tab"), peer(31, ""), peer(32, LONG_NAME)]
             .into_iter()
             .enumerate()
@@ -222,6 +248,64 @@ fn every_screen_is_tidy() {
     }
     reset_state();
     assert!(problems.is_empty(), "{} problems\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn a_deleted_phone_leaves_and_comes_back() {
+    let _state = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    reset_state();
+    let peer = |n| SavedPeer { ip: Ipv4Addr::new(10, 9, 8, n), name: format!("Phone {n}") };
+    let mut ui = UiState::fixture(LangPref::En, ThemeMode::Light);
+    ui.cfg.saved_peers = vec![peer(1), peer(2)];
+    ui.cfg.last_phone_ip = "10.9.8.1".into();
+    set_saved_peers(&ui.cfg.saved_peers);
+    let listed = |ui: &UiState| {
+        let ips = ui.device_entries().into_iter().filter(|e| e.ip.octets()[0] == 10 && e.removable);
+        ips.map(|e| e.ip.octets()[3]).collect::<Vec<u8>>()
+    };
+    ui.phones_cache = list_discovered_phones();
+    assert_eq!(listed(&ui), [1, 2]);
+
+    ui.forget_phone(peer(1).ip);
+    assert_eq!((listed(&ui), ui.cfg.last_phone_ip.as_str()), (vec![2], ""));
+    assert_eq!(AppConfig::load().saved_peers, [peer(2)], "the file forgets it too");
+
+    let Some(Undo::Phone { at, peer: gone, was_last }) = ui.undo.take() else { panic!("nothing to undo") };
+    ui.remember_phone(at, gone, was_last);
+    assert_eq!((listed(&ui), ui.cfg.last_phone_ip.as_str()), (vec![1, 2], "10.9.8.1"), "at its old place");
+    assert_eq!(AppConfig::load().saved_peers, [peer(1), peer(2)]);
+
+    // Only the newest ones stay saved, and the list follows.
+    for n in 3..8 {
+        ui.cfg.remember_peer(peer(n).ip, &peer(n).name);
+    }
+    ui.share_saved_phones();
+    assert_eq!(listed(&ui), [7, 6, 5, 4, 3, 1]);
+    assert!(ui.phones_cache.iter().all(|p| p.ip != peer(2).ip));
+    set_saved_peers(&[]);
+}
+
+#[test]
+fn the_chosen_output_of_a_session_is_not_replaced_by_the_saved_one() {
+    let _state = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    reset_state();
+    let mut ui = UiState::fixture(LangPref::En, ThemeMode::Light);
+    ui.chosen_output = ui.devices[0].id.clone();
+    ui.cfg.preferred_device_id = ui.devices[1].id.clone();
+    assert!(!ui.take_outputs(ui.devices.clone()));
+    assert_eq!(STATE.selected_device_idx.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn the_window_opens_where_it_can_be_seen() {
+    let screen = RECT::new(0, 0, 1920, 1040);
+    let size = (620, 668);
+    assert_eq!(place_in(&screen, size, None), (650, 186));
+    assert_eq!(place_in(&screen, size, Some((300, 20))), (300, 20));
+    assert_eq!(place_in(&screen, size, Some((1900, -50))), (1300, 0));
+    // A monitor to the left, and one that is smaller than the window.
+    assert_eq!(place_in(&RECT::new(-1280, 0, 0, 984), size, Some((-3000, 900))), (-1280, 316));
+    assert_eq!(place_in(&RECT::new(0, 40, 1366, 600), size, None).1, 40);
 }
 
 #[test]

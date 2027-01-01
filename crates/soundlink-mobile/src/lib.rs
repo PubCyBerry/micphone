@@ -25,7 +25,7 @@ pub mod ttf;
 use core::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -420,6 +420,8 @@ struct ActiveSession {
     #[cfg(target_os = "android")]
     processor_ptr: usize,
     socket: UdpSocket,
+    /// Ends the threads of this session. `SHARED.running` may be set again before they look at it.
+    live: Arc<AtomicBool>,
 }
 
 static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
@@ -555,8 +557,8 @@ fn wake_ui() {
     app::android::wake_ui();
 }
 
-/// Keeps the links to the PCs alive and handles what they send.
-fn spawn_link_threads(sock: UdpSocket) {
+/// Keeps the links to the PCs alive and handles what they send, while `live` is set.
+fn spawn_link_threads(sock: UdpSocket, live: Arc<AtomicBool>) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
 
     let rx_sock = match sock.try_clone() {
@@ -564,10 +566,11 @@ fn spawn_link_threads(sock: UdpSocket) {
         Err(_) => return,
     };
 
+    let rx_live = live.clone();
     thread::spawn(move || {
         const TICKS_PER_PING: u32 = 8;
         for tick in 0u32.. {
-            if !SHARED.running.load(Ordering::Relaxed) {
+            if !live.load(Ordering::Acquire) {
                 return;
             }
             link::tick(&sock, tick % TICKS_PER_PING == 0);
@@ -582,7 +585,7 @@ fn spawn_link_threads(sock: UdpSocket) {
 
     thread::spawn(move || {
         let mut rx = [0u8; 256];
-        while SHARED.running.load(Ordering::Relaxed) {
+        while rx_live.load(Ordering::Acquire) {
             let Ok((len, SocketAddr::V4(src))) = rx_sock.recv_from(&mut rx) else { continue };
             let ip = *src.ip();
             let packet = &mut rx[..len];
@@ -618,9 +621,6 @@ fn spawn_link_threads(sock: UdpSocket) {
                         SHARED.remote_stop_req.store(true, Ordering::Release);
                     }
                     wake_ui();
-                    if remaining == 0 {
-                        break;
-                    }
                 }
                 _ => {}
             }
@@ -633,6 +633,7 @@ pub fn stop_engine() {
     SHARED.stream_restart_req.store(false, Ordering::Relaxed);
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sess) = guard.take() {
+        sess.live.store(false, Ordering::Release);
         #[cfg(target_os = "android")]
         unsafe {
             let stream = sess.stream_ptr as *mut aaudio::AAudioStream;
@@ -769,9 +770,10 @@ pub fn start_engine_multi(targets: &[Target], cfg: StreamConfig) -> Result<(), i
         (stream as usize, proc_raw as usize)
     };
 
+    let live = Arc::new(AtomicBool::new(true));
     if let Ok(ctrl_sock) = sock.try_clone() {
         let _ = ctrl_sock.set_nonblocking(false);
-        spawn_link_threads(ctrl_sock);
+        spawn_link_threads(ctrl_sock, live.clone());
     }
 
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -781,6 +783,7 @@ pub fn start_engine_multi(targets: &[Target], cfg: StreamConfig) -> Result<(), i
         #[cfg(target_os = "android")]
         processor_ptr,
         socket: sock,
+        live,
     });
 
     Ok(())
@@ -922,6 +925,24 @@ mod tests {
     use crate::link::tests::{connect, Pc};
 
     pub static TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn threads_end_with_their_session_even_if_the_next_one_has_begun() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        SHARED.running.store(true, Ordering::Release);
+        let live = Arc::new(AtomicBool::new(true));
+        spawn_link_threads(UdpSocket::bind("127.0.0.1:0").unwrap(), live.clone());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(Arc::strong_count(&live), 3);
+
+        live.store(false, Ordering::Release);
+        let end = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&live) > 1 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(Arc::strong_count(&live), 1);
+        SHARED.running.store(false, Ordering::Release);
+    }
 
     #[test]
     fn processor_dtx_suppresses_silent_packets() {

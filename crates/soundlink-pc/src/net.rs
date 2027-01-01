@@ -172,12 +172,19 @@ pub fn set_interface_broadcasts(ifaces: &[LocalInterface]) {
     }
 }
 
-pub fn seed_saved_peers(saved: &[SavedPeer]) {
+/// A phone that has not answered for this long is not on the network.
+const PHONE_GONE_MS: u64 = 12_000;
+
+/// Marks the phones of `saved` on the list. One that was saved before leaves it, unless it is on the network.
+pub fn set_saved_peers(saved: &[SavedPeer]) {
+    let now = monotonic_ms();
     let mut reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain_mut(|d| {
+        let was_saved = core::mem::replace(&mut d.saved, saved.iter().any(|p| p.ip == d.ip));
+        d.saved || !was_saved || d.last_seen_ms > 0 && now.saturating_sub(d.last_seen_ms) <= PHONE_GONE_MS
+    });
     for peer in saved {
-        if let Some(existing) = reg.iter_mut().find(|d| d.ip == peer.ip) {
-            existing.saved = true;
-        } else {
+        if !reg.iter().any(|d| d.ip == peer.ip) {
             reg.push(DiscoveredPhone {
                 name: peer.name.clone(),
                 ip: peer.ip,
@@ -195,7 +202,7 @@ pub fn list_discovered_phones() -> Vec<DiscoveredPhone> {
     let now = monotonic_ms();
     let mut reg = phone_registry().lock().unwrap_or_else(|e| e.into_inner());
     for d in reg.iter_mut() {
-        if d.last_seen_ms > 0 && now.saturating_sub(d.last_seen_ms) > 12_000 {
+        if d.last_seen_ms > 0 && now.saturating_sub(d.last_seen_ms) > PHONE_GONE_MS {
             d.app_ready = false;
         }
     }
@@ -558,19 +565,49 @@ fn configure_win10_realtime_udp_socket(sock: &UdpSocket) {
     }
 }
 
-pub fn run_udp_receiver() -> Result<(), String> {
-    let port = STATE.port.load(Ordering::Relaxed);
-    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-    let sock =
-        UdpSocket::bind(bind_addr).map_err(|e| format!("Failed to bind UDP {bind_addr}: {e}"))?;
-    configure_win10_realtime_udp_socket(&sock);
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-    serve(&sock, port);
-    Ok(())
+/// The port that another program has, or 0.
+static TAKEN_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Whether nothing can arrive, because another program has the port.
+pub fn is_port_taken() -> bool {
+    TAKEN_PORT.load(Ordering::Relaxed) == STATE.port.load(Ordering::Relaxed)
 }
 
-/// Handles packets until the app ends.
+/// Receives on another port, unless another program has it. The phones that were connected are asked to come along.
+pub fn move_to_port(port: u16) -> bool {
+    if UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).is_err() {
+        return false;
+    }
+    let connected = list_connected_sources();
+    disconnect_all_sources();
+    STATE.port.store(port, Ordering::Relaxed);
+    links().invite_again(connected.iter().map(|phone| phone.ip).collect());
+    true
+}
+
+/// Receives on `STATE.port` until the app ends. A port that another program has is tried again.
+pub fn run_udp_receiver() {
+    while STATE.running.load(Ordering::Relaxed) {
+        let port = STATE.port.load(Ordering::Relaxed);
+        match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(sock) => {
+                TAKEN_PORT.store(0, Ordering::Relaxed);
+                configure_win10_realtime_udp_socket(&sock);
+                let _ = sock.set_broadcast(true);
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                serve(&sock, port);
+            }
+            Err(e) => {
+                if TAKEN_PORT.swap(port, Ordering::Relaxed) != port {
+                    eprintln!("[ERROR] Failed to bind UDP port {port}: {e}");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+/// Handles packets until the app ends or the port changes.
 fn serve(sock: &UdpSocket, port: u16) {
     let mut rx_buf = [0u8; MAX_UDP_PACKET_SIZE + 64];
     let mut tx_buf = [0u8; 256];
@@ -579,7 +616,7 @@ fn serve(sock: &UdpSocket, port: u16) {
     let mut last_beacon_ms: u64 = 0;
     let mut beacon_seq: u32 = 1;
 
-    while STATE.running.load(Ordering::Relaxed) {
+    while STATE.running.load(Ordering::Relaxed) && STATE.port.load(Ordering::Relaxed) == port {
         // 0 stands for "never" in the slots.
         let now = monotonic_ms().max(1);
         // Keep discovering additional phones/tablets even while 1..3 devices are already connected!
@@ -801,6 +838,7 @@ pub mod tests {
             sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         }
         STATE.running.store(true, Ordering::Relaxed);
+        STATE.port.store(to.port(), Ordering::Relaxed);
         let serving = std::thread::spawn(move || serve(&server, to.port()));
         let recv = || {
             let mut buf = [0; 256];
@@ -855,7 +893,9 @@ pub mod tests {
         send_sound(&mut session, true);
         assert!(!connected(), "it has to connect again");
 
-        STATE.running.store(false, Ordering::Relaxed);
+        // Another port ends it, so that the receiver can open that one.
+        STATE.port.store(DEFAULT_UDP_PORT, Ordering::Relaxed);
         serving.join().unwrap();
+        STATE.running.store(false, Ordering::Relaxed);
     }
 }

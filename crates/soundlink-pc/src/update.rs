@@ -25,6 +25,7 @@ pub const UPDATED_ARG: &str = "--updated";
 static UPDATES: Mutex<Updates> = Mutex::new(Updates::new(60));
 /// Neither a phone nor an open window needs the app.
 static UNUSED: AtomicBool = AtomicBool::new(false);
+static IN_TRAY: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static REPLACED: AtomicBool = AtomicBool::new(false);
 
@@ -40,9 +41,11 @@ pub fn status() -> Status {
     updates().status
 }
 
-/// Starts what is due without the user. `automatic` allows to install while the app is `unused`.
-pub fn follow(automatic: bool, unused: bool) {
+/// Starts what is due without the user. `automatic` allows to install while nobody uses the app.
+pub fn follow(automatic: bool, in_tray: bool, connected: bool) {
+    let unused = in_tray && !connected;
     UNUSED.store(unused, Ordering::Relaxed);
+    IN_TRAY.store(in_tray, Ordering::Relaxed);
     let task = updates().due(now(), automatic && unused);
     run(task, false);
 }
@@ -58,7 +61,7 @@ pub fn take_failure() -> bool {
     FAILED.swap(false, Ordering::Relaxed)
 }
 
-/// Whether the new version is in place and this one has to make room for it.
+/// Whether the new version has started and waits for this one to end.
 pub fn is_replaced() -> bool {
     REPLACED.load(Ordering::Relaxed)
 }
@@ -100,7 +103,9 @@ fn install(release: &Release, asked: bool) -> io::Result<()> {
         return Err(io::ErrorKind::ResourceBusy.into());
     }
     updates().installing();
-    replace(&std::env::current_exe()?, &exe)
+    let path = std::env::current_exe()?;
+    replace(&path, &exe)?;
+    start_or_restore(&path, start_new_version)
 }
 
 fn replaced_path(exe: &Path) -> PathBuf {
@@ -120,11 +125,30 @@ fn replace(exe: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+/// Runs `start` a few times, because a virus scanner can hold on to a new file. Puts the replaced executable
+/// back when nothing helps, so that Windows does not find a broken one at the next sign-in.
+fn start_or_restore(exe: &Path, start: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+    for _ in 0..4 {
+        if start().is_ok() {
+            return Ok(());
+        }
+        thread::sleep(PAUSE);
+    }
+    start().inspect_err(|_| {
+        let _ = std::fs::rename(replaced_path(exe), exe);
+    })
+}
+
 /// Starts the new version with the arguments of this one. It waits in `finish` until this one has ended.
-pub fn start_new_version(in_tray: bool) -> io::Result<()> {
+fn start_new_version() -> io::Result<()> {
+    let in_tray = IN_TRAY.load(Ordering::Relaxed);
     let args = std::env::args().skip(1).filter(|a| a != UPDATED_ARG && a != "--tray");
     let mode = [UPDATED_ARG, "--tray"].into_iter().take(1 + in_tray as usize);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    // Windows would otherwise open a window about a file that it cannot run, and wait for an answer.
+    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, null_mut()) };
     Command::new(std::env::current_exe()?)
         .args(args)
         .args(mode)
@@ -147,6 +171,11 @@ pub fn finish() {
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
 }
 
 #[link(name = "winhttp")]
@@ -249,6 +278,28 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_file(&exe).unwrap();
         assert!(replace(&exe, b"4").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_version_that_does_not_start_is_undone() {
+        let dir = std::env::temp_dir().join(format!("soundlink-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        let tries = std::cell::Cell::new(0);
+        let start = |works_at: u32| {
+            std::fs::write(&exe, "1").unwrap();
+            replace(&exe, b"2").unwrap();
+            tries.set(0);
+            let result = start_or_restore(&exe, || {
+                tries.set(tries.get() + 1);
+                if tries.get() < works_at { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+            });
+            (result.is_ok(), tries.get(), std::fs::read_to_string(&exe).unwrap())
+        };
+        assert_eq!(start(1), (true, 1, "2".into()));
+        assert_eq!(start(5), (true, 5, "2".into()));
+        assert_eq!(start(6), (false, 5, "1".into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

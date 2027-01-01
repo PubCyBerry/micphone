@@ -653,6 +653,43 @@ pub fn probe_virtual_loopback(render_id: &str, capture_id: &str) -> Result<f32, 
     }
 }
 
+/// How many frames to keep in the buffer of the device.
+///
+/// Windows asks for the next period as soon as it has taken one, which leaves a whole period to write it. More
+/// only adds delay. But some devices take two periods at once, and a busy PC can be late.
+struct Fill {
+    frames: u32,
+    lowest: u32,
+    highest: u32,
+    step: u32,
+    /// Fewest frames that were left since `since_ms`.
+    least_left: u32,
+    since_ms: u64,
+}
+
+impl Fill {
+    /// Long, because an empty buffer is heard and a few milliseconds of delay are not.
+    const WATCHED_MS: u64 = 5 * 60_000;
+
+    fn new(lowest: u32, highest: u32, step: u32, now: u64) -> Self {
+        Self { frames: lowest, lowest, highest, step, least_left: u32::MAX, since_ms: now }
+    }
+
+    /// Grows when the device had nothing `left`, and shrinks when there was more than needed for a long time.
+    fn follow(&mut self, left: u32, now: u64) {
+        self.least_left = self.least_left.min(left);
+        if left == 0 {
+            self.frames = self.highest.min(self.frames + self.step);
+        } else if now.saturating_sub(self.since_ms) < Self::WATCHED_MS {
+            return;
+        } else if self.least_left > self.step {
+            self.frames = self.lowest.max(self.frames - self.step);
+        }
+        self.least_left = u32::MAX;
+        self.since_ms = now;
+    }
+}
+
 /// Updates the measured delay of every phone that is heard, right before the next frames are written.
 /// `frames` is how many are played before those.
 ///
@@ -860,10 +897,9 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
             let mut period = 0i64;
             let _ = ((*(*audio_client).lpVtbl).GetDevicePeriod)(audio_client, &mut period, null_mut());
             let period = if low_latency_period > 0 { low_latency_period } else { (period * 48 / 10_000) as u32 };
-            // Windows asks for the next period as soon as it has taken one, which leaves a whole period to write
-            // it. More only adds delay. Some devices take two periods at once, so `fill` grows when it was too low.
             let short = use_event && period > 0 && STATE.use_iaudioclient3.load(Ordering::Relaxed);
-            let mut fill = if short { buf_frames.min(period + period / 4) } else { buf_frames };
+            let lowest = if short { buf_frames.min(period + period / 4) } else { buf_frames };
+            let mut fill = Fill::new(lowest, buf_frames, period / 2, monotonic_ms());
             let mut started = false;
             let mut next_measure_ms = 0;
 
@@ -885,11 +921,12 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
                     // Device invalidated / sleep-resume recovery: break cleanly & reopen
                     break;
                 }
-                if started && padding == 0 {
-                    fill = buf_frames.min(fill + period / 2);
+                let now = monotonic_ms();
+                if started {
+                    fill.follow(padding, now);
                 }
                 started = true;
-                let avail = (fill.saturating_sub(padding) as usize).min(mono_scratch.len());
+                let avail = (fill.frames.saturating_sub(padding) as usize).min(mono_scratch.len());
                 if avail == 0 {
                     continue;
                 }
@@ -903,7 +940,6 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
 
                 let master_muted = STATE.master_muted.load(Ordering::Relaxed);
                 let dn_lvl = DenoiseLevel::from_u8(STATE.denoise_level.load(Ordering::Relaxed));
-                let now = monotonic_ms();
                 if now >= next_measure_ms {
                     next_measure_ms = now + 100;
                     measure_delays((padding + period) as usize + SpeechEnhancer::delay(dn_lvl));
@@ -1003,5 +1039,48 @@ pub fn run_wasapi_render_loop(devices: Vec<WasapiEndpoint>) {
         if hr_init >= 0 {
             CoUninitialize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plays `periods` of 480 frames and returns how often the device ran empty. It takes `at_once` periods
+    /// at a time.
+    fn play(fill: &mut Fill, now: &mut u64, periods: u32, at_once: u32) -> u32 {
+        let (mut left, mut empty) = (fill.frames, 0);
+        for _ in 0..periods / at_once {
+            left = left.saturating_sub(480 * at_once);
+            *now += 10 * at_once as u64;
+            empty += (left == 0) as u32;
+            fill.follow(left, *now);
+            left = left.max(fill.frames);
+        }
+        empty
+    }
+
+    #[test]
+    fn a_single_delay_does_not_raise_the_latency_for_good() {
+        let mut now = 0;
+        let mut fill = Fill::new(600, 1440, 240, now);
+        assert_eq!((play(&mut fill, &mut now, 1000, 1), fill.frames), (0, 600));
+        // The app was late once.
+        fill.follow(0, now);
+        assert_eq!((play(&mut fill, &mut now, 1000, 1), fill.frames), (0, 840));
+        assert_eq!((play(&mut fill, &mut now, 30_000, 1), fill.frames), (0, 600));
+        assert_eq!((play(&mut fill, &mut now, 60_000, 1), fill.frames), (0, 600));
+    }
+
+    #[test]
+    fn a_device_that_needs_more_keeps_it() {
+        let mut now = 0;
+        let mut fill = Fill::new(600, 1440, 240, now);
+        assert_eq!((play(&mut fill, &mut now, 100, 2), fill.frames), (2, 1080));
+        assert_eq!((play(&mut fill, &mut now, 100_000, 2), fill.frames), (0, 1080));
+        // Without a period to go by, the whole buffer is used.
+        let mut fill = Fill::new(720, 720, 0, now);
+        play(&mut fill, &mut now, 60_000, 1);
+        assert_eq!(fill.frames, 720);
     }
 }

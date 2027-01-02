@@ -10,7 +10,6 @@ const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const WS_POPUP: u32 = 0x8000_0000;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const ULW_ALPHA: u32 = 2;
-const TIMER_OSD: usize = 1;
 
 const HEIGHT: i32 = 44;
 const PAD: i32 = 16;
@@ -44,10 +43,11 @@ struct Osd {
     hwnd: HWND,
     buffer: BackBuffer,
     motion: ToastMotion,
-    last_tick: Option<Instant>,
+    clock: FrameClock,
 }
 
-static mut OSD: Osd = Osd { hwnd: null_mut(), buffer: BackBuffer::EMPTY, motion: ToastMotion::hidden(), last_tick: None };
+static mut OSD: Osd =
+    Osd { hwnd: null_mut(), buffer: BackBuffer::EMPTY, motion: ToastMotion::hidden(), clock: FrameClock::new() };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Message {
@@ -144,28 +144,27 @@ pub unsafe fn show(ui: &mut UiState, message: Message) {
         }
     }
     let Some((w, h)) = draw(&mut osd.buffer, ui, message) else { return };
-    osd.last_tick = Some(Instant::now());
+    osd.clock.rest();
     osd.motion.show();
     place(osd, w, h, ui.dpi);
     ShowWindow(osd.hwnd, SW_SHOWNOACTIVATE);
-    SetTimer(osd.hwnd, TIMER_OSD, TIMER_FAST_MS, null());
+    frames::OSD.follow(osd.hwnd, Pace::Lively);
 }
 
 unsafe extern "system" fn osd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg != WM_TIMER {
+    if msg != frames::WM_FRAME {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let osd = &mut *core::ptr::addr_of_mut!(OSD);
-    let now = Instant::now();
-    let dt = osd.last_tick.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
-    let moving = osd.motion.step(dt);
+    let moving = osd.motion.step(osd.clock.advance(frames::refreshed()));
     let dpi = UI.get().and_then(|m| m.lock().ok()).map_or(96, |g| g.dpi);
     place(osd, osd.buffer.w, osd.buffer.h, dpi);
     if !moving {
-        KillTimer(hwnd, TIMER_OSD);
+        frames::OSD.stop();
         ShowWindow(hwnd, SW_HIDE);
         osd.buffer.destroy();
     }
+    frames::OSD.done();
     0
 }
 

@@ -15,15 +15,16 @@ use std::time::Instant;
 pub mod android;
 #[cfg(test)]
 mod layout_test;
+mod scroll;
 mod view;
 
 use soundlink_core::components::{self, LinkState, Look, Tone, Topic};
-use soundlink_core::design::{approach, icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
+use soundlink_core::design::{icon_size, radius, space, Rgb, Spring, ThemeColors, ThemeMode};
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 use soundlink_core::icons::{transport_icon, Icon};
 use soundlink_core::motion::{
-    selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, PULSE_RATE,
-    TOAST_ACTION_HOLD,
+    selection, swap, Exchange, FrameClock, LevelMeter, Levels, ListMotion, Pace, PageMotion, ThemeFade, ToastMotion,
+    PULSE_RATE, TOAST_ACTION_HOLD,
 };
 use soundlink_core::crypto::Key;
 use soundlink_core::protocol::{is_device_name_char, DEFAULT_UDP_PORT, MAX_DEVICE_NAME_BYTES};
@@ -32,9 +33,10 @@ use soundlink_core::update::{Named, Status, Version, ISSUES_URL, NOTES_URL};
 #[cfg(test)]
 use soundlink_uicheck as seen;
 
-use crate::font_renderer::{FrameCanvas, UiRect};
+use crate::font_renderer::{FrameCanvas, Sprites, UiRect};
 use crate::link::{self, Prompt, Target};
 use crate::ttf::TtfFont;
+use scroll::Scroll;
 use view::{Display, MAX_PC_ROWS};
 use crate::{
     clean_device_name, read_telemetry_internal, set_denoise_internal, set_dtx_enabled_internal,
@@ -137,9 +139,6 @@ impl TextEdit {
     }
 }
 
-/// How fast a page that was pushed comes to rest, per second.
-const SCROLL_DECAY: f32 = 7.5;
-
 const SETTINGS_FILE: &str = "soundlink_cfg.txt";
 
 /// Whether the system bars need dark icons.
@@ -234,7 +233,7 @@ enum HelpCard {
 const HELP_CARDS: usize = 6;
 
 struct MobileMotion {
-    last_tick: Instant,
+    clock: FrameClock,
     theme: ThemeFade,
     page: PageMotion,
     /// Everything on the microphone card follows this one value.
@@ -400,12 +399,7 @@ struct AppUiModel {
     held_slider: DragSlider,
     pressed: Option<TouchAction>,
     touch_down_pos: Option<(i32, i32)>,
-    touch_last_y: i32,
-    touch_last_time: Instant,
-    touch_scrolling: bool,
-    scroll_y: f32,
-    scroll_vel: f32,
-    max_scroll: f32,
+    scroll: Scroll,
     display: Display,
     /// Device pixels per logical pixel, and the area that scrolls, both from the last frame.
     unit: f32,
@@ -433,6 +427,7 @@ struct AppUiModel {
     gate_rect: UiRect,
     config_file: PathBuf,
     font: Option<TtfFont>,
+    sprites: Sprites,
     did_auto_start: bool,
     notifications_asked: bool,
     notifications_allowed: bool,
@@ -720,7 +715,7 @@ impl AppUiModel {
             self.prompt = prompt;
             self.finish_edit();
             self.open_tab(MobileTab::Connect);
-            self.scroll_y = 0.0;
+            self.scroll.jump_to_top();
         }
         self.anim.pairing.set_target(open);
         self.asking = asking;
@@ -733,8 +728,7 @@ impl AppUiModel {
             self.tab = tab;
             self.anim.tab_pill.set_target(tab.index());
             self.anim.help = [Spring::nav(0.0); HELP_CARDS];
-            self.scroll_y = 0.0;
-            self.scroll_vel = 0.0;
+            self.scroll.jump_to_top();
         }
     }
 
@@ -859,7 +853,7 @@ impl AppUiModel {
         options.apply();
 
         let mut anim = MobileMotion {
-            last_tick: Instant::now(),
+            clock: FrameClock::default(),
             theme: ThemeFade::new(options.theme.colors(os.dark)),
             page: PageMotion::settled(),
             stage: Exchange::new(LinkState::Idle),
@@ -910,12 +904,7 @@ impl AppUiModel {
             held_slider: DragSlider::None,
             pressed: None,
             touch_down_pos: None,
-            touch_last_y: 0,
-            touch_last_time: Instant::now(),
-            touch_scrolling: false,
-            scroll_y: 0.0,
-            scroll_vel: 0.0,
-            max_scroll: 0.0,
+            scroll: Scroll::new(),
             display: Display::UNKNOWN,
             unit: Display::UNKNOWN.density,
             view: UiRect::new(0, 0, 0, 0),
@@ -934,6 +923,7 @@ impl AppUiModel {
             gate_rect: UiRect::new(0, 0, 0, 0),
             config_file,
             font: os.font,
+            sprites: Sprites::default(),
             did_auto_start: false,
             notifications_asked,
             notifications_allowed: false,
@@ -982,10 +972,9 @@ impl AppUiModel {
         let _ = std::fs::write(&self.config_file, data);
     }
 
-    fn step_animations(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = now.duration_since(self.anim.last_tick).as_secs_f32().clamp(0.002, 0.033);
-        self.anim.last_tick = now;
+    /// Moves everything on to the frame that starts now and that the display shows at `shown`.
+    fn step_animations(&mut self, now: i64, shown: i64) -> Pace {
+        let dt = self.anim.clock.advance(shown);
 
         let state = link_state();
         let streaming = state != LinkState::Idle;
@@ -1042,31 +1031,19 @@ impl AppUiModel {
             a.update_fill.snap(0.0);
         }
 
-        // Smooth inertial scroll momentum decay
-        if !self.touch_scrolling && self.scroll_vel.abs() > 8.0 {
-            self.scroll_y = (self.scroll_y + self.scroll_vel * dt).clamp(0.0, self.max_scroll);
-            self.scroll_vel *= (-SCROLL_DECAY * dt).exp();
-            if self.scroll_y <= 0.0 || self.scroll_y >= self.max_scroll {
-                self.scroll_vel = 0.0;
-            }
-            moving = true;
-        } else if !self.touch_scrolling {
-            self.scroll_vel = 0.0;
-            if self.scroll_y > self.max_scroll {
-                let (ns, sm) = approach(self.scroll_y, self.max_scroll, 18.0, dt);
-                self.scroll_y = ns;
-                moving |= sm;
-            }
-        }
+        moving |= self.scroll.step(now, dt);
 
         let (_, _, _, _, _, peak, _) = read_telemetry_internal();
         let loud = streaming && state != LinkState::Muted;
         let level = if loud { (peak.min(1000) as f32 / 1000.0).powf(0.68) } else { 0.0 };
-        moving |= self.anim.meter.step(level, dt);
+        let metering = self.anim.meter.step(level, dt);
         if streaming {
             self.anim.pulse_phase = (self.anim.pulse_phase + dt * PULSE_RATE) % core::f32::consts::TAU;
-            moving = true;
         }
-        moving
+        let pace = Pace::of(moving, metering || streaming);
+        if pace == Pace::Still {
+            self.anim.clock.rest();
+        }
+        pace
     }
 }

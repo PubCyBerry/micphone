@@ -124,9 +124,8 @@ const SCENES: [Scene; 22] = [
 
 impl UiState {
     fn settle(&mut self, frames: usize) {
-        for _ in 0..frames {
-            self.anim.last_tick = Instant::now() - Duration::from_millis(35);
-            self.step_animations();
+        for i in 0..frames as i64 {
+            self.step_animations(i * 33_000_000);
         }
     }
 

@@ -2,6 +2,8 @@
 //!
 //! `components` turns them into controls and `motion` into transitions.
 
+use crate::math::{exp, sin_cos, sqrt};
+
 /// Platform-agnostic sRGB color token with lossless conversion to Windows BGRA/GDI and Android RGBA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb {
@@ -321,7 +323,7 @@ pub mod icon_size {
     pub const ENTRY: i32 = 22;
 }
 
-/// Shared critically-damped spring & easing primitives.
+/// Spring without visible overshoot. Its path is the same at every frame rate.
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
     pub value: f32,
@@ -377,15 +379,15 @@ impl Spring {
             self.velocity = 0.0;
             return false;
         }
-        let mut rem = dt_sec.clamp(0.001, 0.050);
-        while rem > 0.0 {
-            let h = rem.min(0.008);
-            let force = (self.target - self.value) * self.stiffness;
-            let damp = -self.velocity * self.damping;
-            self.velocity += (force + damp) * h;
-            self.value += self.velocity * h;
-            rem -= h;
-        }
+        let dt = dt_sec.min(0.1);
+        let decay = self.damping * 0.5;
+        let pulse = sqrt((self.stiffness - decay * decay).max(1.0));
+        let (sin, cos) = sin_cos(pulse * dt);
+        let left = exp(-decay * dt);
+        let away = self.value - self.target;
+        let push = (self.velocity + decay * away) / pulse;
+        self.value = self.target + left * (away * cos + push * sin);
+        self.velocity = left * ((push * pulse - away * decay) * cos - (away * pulse + push * decay) * sin);
         if !self.is_moving() {
             self.value = self.target;
             self.velocity = 0.0;
@@ -396,14 +398,14 @@ impl Spring {
     }
 }
 
+/// Covers the same share of the remaining way in the same time at every frame rate.
 #[inline]
 pub fn approach(current: f32, target: f32, rate: f32, dt_sec: f32) -> (f32, bool) {
     let diff = target - current;
     if diff.abs() < 0.0015 {
         return (target, false);
     }
-    let alpha = (rate * dt_sec.clamp(0.001, 0.050)).clamp(0.0, 1.0);
-    let next = current + diff * alpha;
+    let next = target - diff * exp(-rate * dt_sec);
     if (target - next).abs() < 0.0015 {
         (target, false)
     } else {
@@ -432,6 +434,31 @@ mod tests {
         assert!(steps > 5 && steps < 45, "unexpected settle steps: {steps}");
         assert!((s.value - 1.0).abs() < 1e-5);
         assert!(!s.is_moving());
+    }
+
+    #[test]
+    fn motion_looks_the_same_at_every_refresh_rate() {
+        // Half a second, sampled ten times.
+        let path = |hz: usize| {
+            let (mut spring, mut level) = (Spring::nav(0.0), 0.0);
+            spring.set_target(1.0);
+            let mut seen = Vec::new();
+            for frame in 1..=hz / 2 {
+                spring.step(1.0 / hz as f32);
+                level = approach(level, 1.0, 14.0, 1.0 / hz as f32).0;
+                if frame % (hz / 20) == 0 {
+                    seen.push((spring.value, level));
+                }
+            }
+            seen
+        };
+        let usual = path(60);
+        assert!(usual[0].0 > 0.1 && usual.iter().all(|(s, _)| *s < 1.02));
+        for hz in [20, 40, 80, 120, 140, 160, 240, 360, 480] {
+            for (a, b) in usual.iter().zip(path(hz)) {
+                assert!((a.0 - b.0).abs() < 0.004 && (a.1 - b.1).abs() < 0.004, "{hz} Hz: {a:?} {b:?}");
+            }
+        }
     }
 
     fn contrast(a: Rgb, b: Rgb) -> f32 {

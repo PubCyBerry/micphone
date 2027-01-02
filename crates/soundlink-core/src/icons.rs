@@ -4,6 +4,7 @@
 //! has exactly one definition. Icons live in a `24 x 24` box and the brand badge in a `108 x 108` box.
 
 use crate::design::Rgb;
+use crate::math::sqrt;
 
 /// The two brand colors. They never follow the light/dark mode, so the tray, taskbar, launcher and
 /// in-app badges always look the same.
@@ -18,7 +19,7 @@ pub const BRAND_CORNER: f32 = 0.22;
 pub const BRAND_STROKE: f32 = 9.4;
 pub const BRAND_WAVE_STROKE: f32 = 5.4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Mic,
     MicMuted,
@@ -69,20 +70,6 @@ pub enum Icon {
     Undo,
     /// Opens in the browser.
     Link,
-}
-
-#[inline]
-fn sqrt(v: f32) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
-        _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v)))
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use core::arch::aarch64::{vdup_n_f32, vget_lane_f32, vsqrt_f32};
-        vget_lane_f32::<0>(vsqrt_f32(vdup_n_f32(v)))
-    }
 }
 
 #[inline]

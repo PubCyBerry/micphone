@@ -19,6 +19,7 @@ pub mod design;
 pub mod i18n;
 pub mod icons;
 pub mod latency;
+mod math;
 pub mod motion;
 pub mod protocol;
 pub mod ringbuf;

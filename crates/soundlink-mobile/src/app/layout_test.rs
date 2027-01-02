@@ -1,7 +1,6 @@
 //! Draws every screen of the app in every language and on many kinds of devices, and checks the layout.
 
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use soundlink_core::update::{Release, Version};
 use soundlink_uicheck::{record, save, Rules};
@@ -146,9 +145,8 @@ impl AppUiModel {
     }
 
     fn settle(&mut self, frames: usize) {
-        for _ in 0..frames {
-            self.anim.last_tick = Instant::now() - Duration::from_millis(33);
-            self.step_animations();
+        for i in 0..frames as i64 {
+            self.step_animations(i * 33_000_000, i * 33_000_000);
         }
     }
 }
@@ -287,7 +285,7 @@ fn draw_scene((scene, set_up): Scene, lang: LangPref, theme: ThemeMode, device: 
     let seen = record(|| ui.draw(&mut cv));
     assert!(seen.len() > 20, "{scene} draws only {} items", seen.len());
     // Cards may go on below the window, where the user scrolls to them.
-    let below = ui.max_scroll as i32;
+    let below = ui.scroll.max as i32;
     let window = UiRect::new(left, top, w - right, h - bottom + below);
     let rules = Rules { unit: ui.unit, window, card_pad: space::CARD_PAD, may_cut: &[LONG_NAME] };
     let mut problems = seen.problems(&rules);

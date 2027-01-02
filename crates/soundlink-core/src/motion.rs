@@ -27,6 +27,56 @@ fn advance(t: &mut f32, rate: f32, dt: f32) -> bool {
     moving
 }
 
+/// How often the window has to be drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pace {
+    /// Not at all, until something changes.
+    Still,
+    /// Only the level meter and the pulse move, for which about 60 frames per second do.
+    Calm,
+    /// Once per refresh of the display.
+    Lively,
+}
+
+impl Pace {
+    pub fn of(lively: bool, calm: bool) -> Self {
+        if lively { Pace::Lively } else if calm { Pace::Calm } else { Pace::Still }
+    }
+}
+
+/// Time between frames, whatever the refresh rate is and however it changes. Times are in nanoseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameClock {
+    last: Option<i64>,
+}
+
+impl FrameClock {
+    pub const fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Seconds that the frame at `now` moves everything on.
+    pub fn advance(&mut self, now: i64) -> f32 {
+        /// Of the first frame, which has none before it.
+        const FIRST: f32 = 1.0 / 120.0;
+        /// Motion waits for a program that hangs.
+        const LONGEST: f32 = 0.1;
+        self.last.replace(now).map_or(FIRST, |last| (now - last) as f32 / 1e9).clamp(0.0, LONGEST)
+    }
+
+    /// Nothing moves any more. Motion that starts later has not missed the time until then.
+    pub fn rest(&mut self) {
+        self.last = None;
+    }
+
+    /// Whether the refresh at `now` needs a frame. A calm window leaves out every second refresh at 120 Hz, two of
+    /// three at 240 Hz and none up to 90 Hz, so that its frames stay evenly spaced.
+    pub fn is_due(&self, now: i64, pace: Pace) -> bool {
+        const CALM: i64 = 10_800_000;
+        pace != Pace::Calm || self.last.is_none_or(|last| now - last >= CALM)
+    }
+}
+
 /// Entrance of the page below the header. Position and opacity apply to the page as a whole.
 #[derive(Clone, Copy, Debug)]
 pub struct PageMotion {
@@ -357,6 +407,30 @@ mod tests {
 
     fn settle(mut step: impl FnMut() -> bool) -> usize {
         (0..600).take_while(|_| step()).count()
+    }
+
+    #[test]
+    fn calm_frames_are_evenly_spaced() {
+        for (hz, every) in [(24, 1), (60, 1), (75, 1), (90, 1), (120, 2), (144, 2), (165, 2), (240, 3), (360, 4)] {
+            let mut clock = FrameClock::default();
+            let drawn: Vec<i64> = (0..hz)
+                .filter(|i| {
+                    // Wakeups are up to a tenth of a millisecond late.
+                    let now = i * 1_000_000_000 / hz + i % 3 * 50_000;
+                    clock.is_due(now, Pace::Calm) && clock.advance(now) > 0.0
+                })
+                .collect();
+            assert!(drawn.windows(2).all(|d| d[1] - d[0] == every), "{hz} Hz: {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn clock_ignores_pauses() {
+        let mut clock = FrameClock::default();
+        clock.advance(0);
+        assert!((clock.advance(41_666_667) - 1.0 / 24.0).abs() < 1e-4);
+        clock.rest();
+        assert!(clock.advance(9_000_000_000) < 0.01);
     }
 
     #[test]

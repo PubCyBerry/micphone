@@ -1,8 +1,7 @@
 //! 100% Pure Rust + AArch64 NEON `ANativeActivity` for Android 13+ (`arm64-v8a`).
 //!
-//! - Hardware display Vsync pacing via `AChoreographer_postFrameCallback64` (locked 120 Hz on S25 while animating,
-//!   dropping straight to `ALooper_pollOnce(500)` / `-1` for 0.00% idle battery usage)
-//! - Corner-only SDF + clipped momentum scrolling + authentic press-on-down / fire-on-up touch physics
+//! - One frame for every refresh of the display while anything moves (`AChoreographer`), none while nothing does
+//! - Corner-only SDF, scrolling in step with the display, and press-on-down / fire-on-up touches
 //! - Multi-PC simulcast toggle list (`1 Phone -> up to 4 PCs`), Audio Quality (`16/24/48 kHz`),
 //!   Uncompressed PCM16 toggle, Latency (`5/10/20 ms`), Ambient Noise Removal, and Keyboard Sound Suppression
 //! - Native Android Skia glyph cache via `libjnigraphics.so` (full Korean + Latin + real 600 SemiBold)
@@ -10,6 +9,7 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicUsize};
@@ -104,7 +104,8 @@ pub type AInputQueue = c_void;
 pub type AInputEvent = c_void;
 pub type ALooper = c_void;
 pub type AChoreographer = c_void;
-type AChoreographer_frameCallback64 = unsafe extern "C" fn(frame_time_nanos: i64, data: *mut c_void);
+type AChoreographerFrameCallbackData = c_void;
+type AChoreographer_vsyncCallback = unsafe extern "C" fn(*const AChoreographerFrameCallbackData, *mut c_void);
 
 #[repr(C)]
 struct ANativeWindow_Buffer {
@@ -124,12 +125,24 @@ const AMOTION_EVENT_ACTION_DOWN: i32 = 0;
 const AMOTION_EVENT_ACTION_UP: i32 = 1;
 const AMOTION_EVENT_ACTION_MOVE: i32 = 2;
 const AMOTION_EVENT_ACTION_CANCEL: i32 = 3;
+/// One of several fingers leaves. Its index follows in the next byte.
+const AMOTION_EVENT_ACTION_POINTER_UP: i32 = 6;
 /// Mouse wheel or touchpad.
 const AMOTION_EVENT_ACTION_SCROLL: i32 = 8;
 const AMOTION_EVENT_AXIS_VSCROLL: i32 = 9;
 
+/// Distance in dp after which a touch is no tap any more, as everywhere on Android.
+const TOUCH_SLOP: f32 = 8.0;
+/// More frames per second than any display shows. Android takes its fastest mode for this.
+const HIGHEST_RATE: f32 = 240.0;
+
 const IDENT_PIPE: i32 = 1;
 const IDENT_INPUT: i32 = 2;
+
+#[link(name = "nativewindow")]
+extern "C" {
+    fn ANativeWindow_setFrameRate(window: *mut ANativeWindow, frame_rate: f32, compatibility: i8) -> i32;
+}
 
 #[link(name = "android")]
 extern "C" {
@@ -146,11 +159,17 @@ extern "C" {
 
 
     fn AChoreographer_getInstance() -> *mut AChoreographer;
-    fn AChoreographer_postFrameCallback64(
+    fn AChoreographer_postVsyncCallback(
         choreographer: *mut AChoreographer,
-        callback: AChoreographer_frameCallback64,
+        callback: AChoreographer_vsyncCallback,
         data: *mut c_void,
     );
+    fn AChoreographerFrameCallbackData_getFrameTimeNanos(data: *const AChoreographerFrameCallbackData) -> i64;
+    fn AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex(data: *const AChoreographerFrameCallbackData) -> usize;
+    fn AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(
+        data: *const AChoreographerFrameCallbackData,
+        index: usize,
+    ) -> i64;
 
     fn AInputQueue_attachLooper(queue: *mut AInputQueue, looper: *mut ALooper, ident: i32, callback: *const c_void, data: *mut c_void);
     fn AInputQueue_detachLooper(queue: *mut AInputQueue);
@@ -161,6 +180,10 @@ extern "C" {
     fn AMotionEvent_getAction(event: *const AInputEvent) -> i32;
     fn AMotionEvent_getX(event: *const AInputEvent, pointer_index: usize) -> f32;
     fn AMotionEvent_getY(event: *const AInputEvent, pointer_index: usize) -> f32;
+    fn AMotionEvent_getEventTime(event: *const AInputEvent) -> i64;
+    fn AMotionEvent_getHistorySize(event: *const AInputEvent) -> usize;
+    fn AMotionEvent_getHistoricalEventTime(event: *const AInputEvent, history_index: usize) -> i64;
+    fn AMotionEvent_getHistoricalY(event: *const AInputEvent, pointer_index: usize, history_index: usize) -> f32;
     fn AMotionEvent_getAxisValue(event: *const AInputEvent, axis: i32, pointer_index: usize) -> f32;
 }
 
@@ -204,12 +227,21 @@ extern "C" {
     fn __system_property_get(name: *const u8, value: *mut u8) -> i32;
 }
 
-static VSYNC_FIRED: AtomicBool = AtomicBool::new(false);
-static VSYNC_ARMED: AtomicBool = AtomicBool::new(false);
+/// A refresh of the display that the event loop has asked for.
+#[derive(Clone, Copy)]
+struct Refresh {
+    start: i64,
+    /// When the frame drawn for it will be visible. The display can change its rate at any time, so motion follows
+    /// this instead of the time at which the frame is drawn.
+    shown: i64,
+}
 
-unsafe extern "C" fn choreographer_vsync_cb(_frame_time_nanos: i64, _data: *mut c_void) {
-    VSYNC_FIRED.store(true, Ordering::Release);
-    VSYNC_ARMED.store(false, Ordering::Release);
+unsafe extern "C" fn on_refresh(data: *const AChoreographerFrameCallbackData, refresh: *mut c_void) {
+    let index = AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex(data);
+    (*refresh.cast::<Cell<Option<Refresh>>>()).set(Some(Refresh {
+        start: AChoreographerFrameCallbackData_getFrameTimeNanos(data),
+        shown: AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(data, index),
+    }));
 }
 
 fn detect_android_locale() -> Lang {
@@ -1145,6 +1177,19 @@ unsafe fn read_display(activity: *mut ANativeActivity) {
     jni_pop_frame(env);
 }
 
+/// Asks for every touch sample as soon as it is there. Android otherwise hands them over in step with the frames of
+/// its main thread, which is not in step with the one that draws.
+unsafe fn take_touches_at_once(env: *mut JNIEnv, activity: jobject) {
+    const SOURCE_CLASS_POINTER: i32 = 2;
+    if !jni_push_frame(env) {
+        return;
+    }
+    let window = jni_get_obj(env, activity, b"getWindow\0", b"()Landroid/view/Window;\0", &[]);
+    let decor = jni_get_obj(env, window, b"getDecorView\0", b"()Landroid/view/View;\0", &[]);
+    jni_run(env, decor, b"requestUnbufferedDispatch\0", b"(I)V\0", &[jvalue { i: SOURCE_CLASS_POINTER }]);
+    jni_pop_frame(env);
+}
+
 // ============================================================================
 // Lifecycle Pipe & Synchronized Handshake
 // ============================================================================
@@ -1607,8 +1652,12 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
     let mut cur_input: *mut AInputQueue = null_mut();
     let mut visible = false;
     let mut dirty = true;
-    let mut animating = false;
+    let mut pace = Pace::Still;
     let mut update_wait_ms = 0;
+    let refresh: Cell<Option<Refresh>> = Cell::new(None);
+    let ask_for_refresh = || AChoreographer_postVsyncCallback(choreo, on_refresh, (&raw const refresh).cast_mut().cast());
+    let mut refresh_asked = false;
+    let mut fast = false;
 
     loop {
         if ui.options.auto_start_on_launch && !ui.did_auto_start && ui.mic_allowed {
@@ -1621,26 +1670,18 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             }
         }
 
-        let streaming = SHARED.running.load(Ordering::Relaxed);
-        let want_frame = visible && !cur_win.is_null() && (dirty || animating || streaming);
-
-        if want_frame && !choreo.is_null() && !VSYNC_ARMED.load(Ordering::Acquire) && !VSYNC_FIRED.load(Ordering::Acquire) {
-            VSYNC_ARMED.store(true, Ordering::Release);
-            AChoreographer_postFrameCallback64(choreo, choreographer_vsync_cb, null_mut());
-        }
-
         if ui.sync_edit() {
             dirty = true;
         }
+        let wanted = dirty || pace != Pace::Still || SHARED.running.load(Ordering::Relaxed);
+        if visible && !cur_win.is_null() && wanted && !refresh_asked {
+            refresh_asked = true;
+            ask_for_refresh();
+        }
 
-        // Hardware Vsync paced wait: wakes cleanly on Choreographer Vsync edge (8.33 ms @ 120 Hz),
-        // input events, or lifecycle pipe; drops to 500 ms, or to the next search for updates when hidden!
+        // A refresh, a touch or a command ends the wait as well.
         let timeout_ms = if !visible || cur_win.is_null() {
             update_wait_ms
-        } else if VSYNC_FIRED.load(Ordering::Acquire) {
-            0
-        } else if want_frame {
-            if choreo.is_null() { 12 } else { 20 }
         } else if ui.edit.is_some() {
             50
         } else {
@@ -1661,7 +1702,6 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         }
                         ui.phone_ips = detect_phone_ips();
                         ui.battery_ok = os_is_battery_unrestricted();
-                        ui.anim.last_tick = Instant::now();
                         ui.anim.page.enter(0.0);
                         start_discovery_internal();
                         update::withdraw();
@@ -1692,7 +1732,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         if !cur_win.is_null() {
                             ANativeWindow_setBuffersGeometry(cur_win, 0, 0, WINDOW_FORMAT_RGBA_8888);
                             visible = true;
-                            ui.anim.last_tick = Instant::now();
+                            fast = false;
                             dirty = true;
                         }
                     }
@@ -1767,19 +1807,20 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                 }
                 let mut handled = 0;
                 if AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION {
-                    let action = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
-                    let tx = AMotionEvent_getX(ev, 0) as i32;
-                    let ty = AMotionEvent_getY(ev, 0) as i32;
-                    let slop = (12.0 * ui.unit) as i32;
+                    let action = AMotionEvent_getAction(ev);
+                    let (action, finger) = (action & AMOTION_EVENT_ACTION_MASK, action >> 8 & 0xff);
+                    let time = AMotionEvent_getEventTime(ev);
+                    let y = AMotionEvent_getY(ev, 0);
+                    let (tx, ty) = (AMotionEvent_getX(ev, 0) as i32, y as i32);
+                    let slop = (TOUCH_SLOP * ui.display.density) as i32;
 
                     match action {
                         AMOTION_EVENT_ACTION_DOWN => {
+                            // A touch that stops the page does not press what happens to be below it.
+                            let stops = ui.scroll.touch(time, y);
                             let hit = ui.zones.iter().rev().find(|(rc, _)| rc.contains(tx, ty)).map(|(_, a)| *a);
-                            ui.scroll_vel = 0.0;
+                            let hit = hit.filter(|_| !stops || !ui.view.contains(tx, ty));
                             ui.touch_down_pos = Some((tx, ty));
-                            ui.touch_last_y = ty;
-                            ui.touch_last_time = Instant::now();
-                            ui.touch_scrolling = false;
 
                             match hit {
                                 Some(TouchAction::Drag(which)) => {
@@ -1796,6 +1837,10 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                             dirty = true;
                         }
                         AMOTION_EVENT_ACTION_MOVE => {
+                            for i in 0..AMotionEvent_getHistorySize(ev) {
+                                ui.scroll.track(AMotionEvent_getHistoricalEventTime(ev, i), AMotionEvent_getHistoricalY(ev, 0, i));
+                            }
+                            ui.scroll.track(time, y);
                             if ui.dragging != DragSlider::None {
                                 let which = ui.dragging;
                                 apply_mobile_slider(&mut ui, which, tx);
@@ -1804,17 +1849,20 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                                 let dist_y = (ty - dy0).abs();
                                 let dist_x = (tx - dx0).abs();
                                 let in_viewport = ui.view.contains(dx0, dy0);
-                                if !ui.touch_scrolling && in_viewport && ui.max_scroll > 0.0 && dist_y > slop && dist_y > dist_x {
-                                    ui.touch_scrolling = true;
+                                let dragged = ui.scroll.is_dragged();
+                                if !dragged && in_viewport && ui.scroll.max > 0.0 && dist_y > slop && dist_y > dist_x {
+                                    // From where the finger got away from its first position, so that the page does not jump.
+                                    ui.scroll.drag_from((dy0 + slop * (ty - dy0).signum()) as f32);
                                     ui.pressed = None;
                                     ui.held_slider = DragSlider::None;
-                                } else if !ui.touch_scrolling && ui.held_slider != DragSlider::None && dist_x > slop / 2 && dist_x >= dist_y {
+                                    dirty = true;
+                                } else if !dragged && ui.held_slider != DragSlider::None && dist_x > slop / 2 && dist_x >= dist_y {
                                     ui.dragging = ui.held_slider;
                                     ui.held_slider = DragSlider::None;
                                     let which = ui.dragging;
                                     apply_mobile_slider(&mut ui, which, tx);
                                     dirty = true;
-                                } else if !ui.touch_scrolling && (dist_x > slop * 2 || dist_y > slop * 2) {
+                                } else if !dragged && (dist_x > slop * 2 || dist_y > slop * 2) {
                                     if let Some(p) = ui.pressed {
                                         let still_in = ui.zones.iter().any(|(rc, a)| *a == p && rc.contains(tx, ty));
                                         if !still_in {
@@ -1822,17 +1870,6 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                                             dirty = true;
                                         }
                                     }
-                                }
-
-                                if ui.touch_scrolling {
-                                    let dy = ty - ui.touch_last_y;
-                                    let now = Instant::now();
-                                    let dt = now.duration_since(ui.touch_last_time).as_secs_f32().clamp(0.004, 0.05);
-                                    ui.scroll_y = (ui.scroll_y - (dy as f32)).clamp(0.0, ui.max_scroll);
-                                    ui.scroll_vel = (-dy as f32) / dt;
-                                    ui.touch_last_y = ty;
-                                    ui.touch_last_time = now;
-                                    dirty = true;
                                 }
                             }
                         }
@@ -1844,7 +1881,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                             } else if ui.dragging != DragSlider::None {
                                 ui.dragging = DragSlider::None;
                                 ui.save();
-                            } else if !ui.touch_scrolling {
+                            } else if !ui.scroll.is_dragged() {
                                 ui.leave_edit(ui.pressed);
                                 if let Some(act) = ui.pressed.take() {
                                     let still_in = ui.zones.iter().any(|(rc, a)| *a == act && rc.contains(tx, ty));
@@ -1854,13 +1891,15 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                                 }
                             }
                             ui.touch_down_pos = None;
-                            ui.touch_scrolling = false;
+                            ui.scroll.release(time, ui.display.density);
                             dirty = true;
                         }
+                        // The first of the fingers that stay counts from now on.
+                        AMOTION_EVENT_ACTION_POINTER_UP if finger == 0 => ui.scroll.change_finger(),
                         AMOTION_EVENT_ACTION_CANCEL => {
                             ui.pressed = None;
                             ui.touch_down_pos = None;
-                            ui.touch_scrolling = false;
+                            ui.scroll.cancel();
                             ui.held_slider = DragSlider::None;
                             if ui.dragging != DragSlider::None {
                                 ui.dragging = DragSlider::None;
@@ -1870,9 +1909,9 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                         }
                         AMOTION_EVENT_ACTION_SCROLL => {
                             // One step of a wheel moves the page by about two rows.
-                            const STEP: f32 = 96.0 * SCROLL_DECAY;
+                            const STEP: f32 = 96.0;
                             let steps = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_VSCROLL, 0);
-                            ui.scroll_vel -= steps * STEP * ui.unit;
+                            ui.scroll.nudge(-steps * STEP * ui.unit);
                             dirty = true;
                         }
                         _ => {}
@@ -1965,17 +2004,22 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
             stop_discovery_internal();
         }
 
-        if visible && !cur_win.is_null() {
-            let vsync_ready = VSYNC_FIRED.swap(false, Ordering::AcqRel);
-            let timed_out_waiting = ident == -4 && (dirty || animating || SHARED.running.load(Ordering::Relaxed));
-            if timed_out_waiting {
-                VSYNC_ARMED.store(false, Ordering::Release);
+        let Some(Refresh { start, shown }) = refresh.take() else { continue };
+        refresh_asked = false;
+        if visible && !cur_win.is_null() && (dirty || ui.anim.clock.is_due(shown, pace)) {
+            pace = ui.step_animations(start, shown);
+            dirty = false;
+            // Displays with an adaptive rate are fast while something moves, and choose for themselves otherwise.
+            if fast != (pace == Pace::Lively) {
+                fast = !fast;
+                ANativeWindow_setFrameRate(cur_win, if fast { HIGHEST_RATE } else { 0.0 }, 0);
             }
-            if vsync_ready || timed_out_waiting || (choreo.is_null() && (dirty || animating || SHARED.running.load(Ordering::Relaxed))) {
-                animating = ui.step_animations();
-                draw_frame(cur_win, &mut ui);
-                dirty = false;
+            // The next refresh can come while this frame is still being drawn.
+            if pace == Pace::Lively {
+                refresh_asked = true;
+                ask_for_refresh();
             }
+            draw_frame(cur_win, &mut ui);
         }
     }
 }
@@ -2009,6 +2053,7 @@ unsafe extern "C" fn cb_on_input_destroyed(_act: *mut ANativeActivity, _q: *mut 
 unsafe extern "C" fn cb_on_window_created(act: *mut ANativeActivity, win: *mut ANativeWindow) {
     if !win.is_null() {
         read_display(act);
+        take_touches_at_once((*act).env, (*act).clazz);
         ANativeWindow_acquire(win);
         if let Some(h) = HANDLES.get() {
             *h.pending_window.lock().unwrap_or_else(|e| e.into_inner()) = win as usize;

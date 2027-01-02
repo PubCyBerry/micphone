@@ -35,6 +35,8 @@ $ndkClang = Join-Path $ndk.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin
 
 Write-Host "[1/4] Compiling libsoundlink_mobile.so (100% Rust + AArch64 NEON Assembly, Android 13+ API 33, arm64-v8a)..."
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ndkClang
+# A function that none of the linked libraries has would only show when the app does not start.
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,defs"
 cargo build --release -p soundlink-mobile --target aarch64-linux-android
 if ($LASTEXITCODE -ne 0) { throw "cargo build -p soundlink-mobile failed with exit code $LASTEXITCODE" }
 

@@ -247,7 +247,7 @@ impl Painter<'_, '_> {
         seen::icon(rc, size);
         let (x, y) = ((rc.x0 + rc.x1 - size) / 2, (rc.y0 + rc.y1 - size) / 2);
         let half = size as f32 * 0.5;
-        self.cv.draw_icon(x as f32 + half, y as f32 + half, size as f32, icon, color);
+        self.cv.draw_icon(&mut self.ui.sprites, x as f32 + half, y as f32 + half, size as f32, icon, color);
     }
 
     fn text_width(&mut self, text: &str, size: i32, bold: bool) -> i32 {
@@ -664,11 +664,11 @@ impl Painter<'_, '_> {
         if self.ui.edit.is_some() && self.ui.anim.keyboard.is_moving() {
             // The rising keyboard pushes the edited field up with it.
             let hidden = self.ui.edit_bottom + self.dp(PAD) - view_y1;
-            self.ui.scroll_y += hidden.max(0) as f32;
+            self.ui.scroll.y += hidden.max(0) as f32;
         }
         let page = self.ui.anim.page;
         let shift = (page.shift() * screen.unit).round() as i32;
-        let scroll = self.ui.scroll_y.round() as i32;
+        let scroll = self.ui.scroll.y.round() as i32;
         let top = view_y0 + if screen.short { header_h } else { self.dp(4) } - scroll;
         let mut end = top;
         self.clipped(view_y0, bar_y0, |p| {
@@ -708,7 +708,7 @@ impl Painter<'_, '_> {
             });
         });
         let below = self.dp(EDGE) + if screen.rail { h - safe.y1 } else { 0 };
-        self.ui.max_scroll = (end + scroll + below - view_y1).max(0) as f32;
+        self.ui.scroll.max = (end + scroll + below - view_y1).max(0) as f32;
 
         // Everything below covers the cards that scroll under it.
         #[cfg(test)]
@@ -717,7 +717,7 @@ impl Painter<'_, '_> {
             self.oy = safe.y0;
             let rc = UiRect::new(0, 0, w, view_y0);
             self.cv.fill_rect(rc, self.th.canvas);
-            let lifted = (self.ui.scroll_y / (12.0 * screen.unit)).clamp(0.0, 1.0);
+            let lifted = (self.ui.scroll.y / (12.0 * screen.unit)).clamp(0.0, 1.0);
             self.hairline(UiRect { y0: view_y0 - 1, ..rc }, self.th.canvas.lerp(self.th.border, lifted));
             self.header(HEADER_H);
         }
@@ -753,7 +753,7 @@ impl Painter<'_, '_> {
             let badge = self.rc(0, mid - 17, 34, mid + 17);
             #[cfg(test)]
             seen::shape(badge);
-            self.cv.draw_brand_badge(badge);
+            self.cv.draw_brand_badge(&mut self.ui.sprites, badge);
             let rc = self.rc(44, mid - 17, w - 120, mid + 17);
             self.text(rc, "Soundlink", FS_TITLE, true, th.text_primary, Align::Left);
         }
@@ -861,7 +861,7 @@ impl Painter<'_, '_> {
             let badge = self.rc(mid - 18, 12, mid + 18, 48);
             #[cfg(test)]
             seen::shape(badge);
-            self.cv.draw_brand_badge(badge);
+            self.cv.draw_brand_badge(&mut self.ui.sprites, badge);
         }
         let first = if with_badge { 64 } else { 0 };
         let pitch = ((room - first) / 3).min(72);
@@ -1003,7 +1003,7 @@ impl Painter<'_, '_> {
         let half = (r * unit * 0.66) as i32;
         let icon_rc = UiRect::new(x as i32 - half, y as i32 - half, x as i32 + half, y as i32 + half);
         self.group(icon_rc, fill, opacity, |p| {
-            p.cv.draw_icon(x, y, r * unit, icon, stage.blend(|s| s.colors(&th).on));
+            p.cv.draw_icon(&mut p.ui.sprites, x, y, r * unit, icon, stage.blend(|s| s.colors(&th).on));
         });
         let reach = self.dp(reach);
         self.zone(UiRect::new(x as i32 - reach, y as i32 - reach, x as i32 + reach, y as i32 + reach), TouchAction::ToggleStream);
@@ -1165,7 +1165,7 @@ impl Painter<'_, '_> {
             self.cv.fill_circle_alpha(x, y, r * (0.5 + 0.5 * on) * unit, color, on);
             if on > 0.5 {
                 let ink = color.lerp(chosen(th.accent_on, th.live_on), on * 2.0 - 1.0);
-                self.cv.draw_icon(x, y, 15.0 * unit, Icon::Check, ink);
+                self.cv.draw_icon(&mut self.ui.sprites, x, y, 15.0 * unit, Icon::Check, ink);
             }
         }
         if removable {

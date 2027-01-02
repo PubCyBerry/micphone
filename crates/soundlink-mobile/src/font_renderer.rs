@@ -4,6 +4,8 @@
 //! - Fixed-point integer alpha blending across flat interior spans (zero `sqrt()` over >95% of pixels -> <4 ms/frame @ 1080p)
 //! - Vertical clip region (`clip_y0..clip_y1`) for smooth scrolled cards under fixed header & navigation chrome
 
+use std::collections::HashMap;
+
 use soundlink_core::asm_dsp::fill_rgba_u32_asm;
 use soundlink_core::components::Canvas;
 use soundlink_core::design::Rgb;
@@ -71,6 +73,34 @@ pub struct FrameCanvas<'a> {
     pub clip_y1: i32,
     /// Width of borders in pixels.
     pub stroke: f32,
+}
+
+/// Shapes that are the same in every frame, kept as coverage masks. Their outlines take long to compute.
+#[derive(Default)]
+pub struct Sprites {
+    icons: HashMap<(Icon, i32), Vec<u8>>,
+    badges: HashMap<i32, (Vec<u8>, Vec<u8>)>,
+}
+
+impl Sprites {
+    fn icon(&mut self, icon: Icon, size: i32) -> &[u8] {
+        self.icons.entry((icon, size)).or_insert_with(|| Self::mask(size, 24.0, |x, y| icon_sdf(icon, x, y)))
+    }
+
+    fn badge(&mut self, size: i32) -> (&[u8], &[u8]) {
+        let (badge, mark) = self.badges.entry(size).or_insert_with(|| {
+            (Self::mask(size, BRAND_BOX, brand_badge_sdf), Self::mask(size, BRAND_BOX, brand_mark_sdf))
+        });
+        (badge, mark)
+    }
+
+    /// `distance` tells how far a point of a square with sides of `side` is outside the shape.
+    fn mask(size: i32, side: f32, distance: impl Fn(f32, f32) -> f32) -> Vec<u8> {
+        let unit = side / size.max(1) as f32;
+        let at = |i: i32| (i as f32 + 0.5) * unit;
+        let coverage = |x: i32, y: i32| (0.5 - distance(at(x), at(y)) / unit).clamp(0.0, 1.0);
+        (0..size * size).map(|i| (coverage(i % size, i / size) * 255.0 + 0.5) as u8).collect()
+    }
 }
 
 impl<'a> FrameCanvas<'a> {
@@ -260,38 +290,39 @@ impl<'a> FrameCanvas<'a> {
         }
     }
 
-    /// Icon whose `size` px box is centered on `(cx, cy)`.
-    pub fn draw_icon(&mut self, cx: f32, cy: f32, size: f32, icon: Icon, color: Rgb) {
-        let unit = 24.0 / size.max(1.0);
-        let (left, top) = (cx - size * 0.5, cy - size * 0.5);
-        let c = color.rgba();
-        for y in (top.floor() as i32).max(self.clip_y0)..((top + size).ceil() as i32).min(self.clip_y1) {
-            let uy = (y as f32 + 0.5 - top) * unit;
-            let row = (y as usize) * (self.stride as usize);
-            for x in (left.floor() as i32).max(0)..((left + size).ceil() as i32).min(self.width) {
-                let d = icon_sdf(icon, (x as f32 + 0.5 - left) * unit, uy) / unit;
-                if d < 0.5 {
-                    let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, (0.5 - d).min(1.0));
-                }
-            }
-        }
+    /// Icon in a box of `size` pixels whose center is at most half a pixel away from `(cx, cy)`.
+    pub fn draw_icon(&mut self, sprites: &mut Sprites, cx: f32, cy: f32, size: f32, icon: Icon, color: Rgb) {
+        let size = size.round() as i32;
+        let (x, y) = ((cx - size as f32 * 0.5).round() as i32, (cy - size as f32 * 0.5).round() as i32);
+        self.blend_mask(UiRect::new(x, y, x + size, y + size), self.width, sprites.icon(icon, size), color);
     }
 
     /// Brand badge: the same two colors and proportions as the launcher icon.
-    pub fn draw_brand_badge(&mut self, rc: UiRect) {
-        let unit = BRAND_BOX / rc.w().max(1) as f32;
+    pub fn draw_brand_badge(&mut self, sprites: &mut Sprites, rc: UiRect) {
+        let (badge, mark) = sprites.badge(rc.w());
+        let rc = UiRect { y1: rc.y0 + rc.w(), ..rc };
+        self.blend_mask(rc, self.width, badge, BRAND_BG);
+        self.blend_mask(rc, self.width, mark, BRAND_FG);
+    }
+
+    /// Paints `color` through a mask that has one byte for every pixel of `rc`, up to column `right`.
+    fn blend_mask(&mut self, rc: UiRect, right: i32, mask: &[u8], color: Rgb) {
+        let src = color.rgba();
+        let (src_rb, src_g) = (src & 0x00FF_00FF, src & 0x0000_FF00);
+        let (x0, x1) = (rc.x0.max(0), rc.x1.min(right));
+        if x1 <= x0 {
+            return;
+        }
         for y in rc.y0.max(self.clip_y0)..rc.y1.min(self.clip_y1) {
-            let uy = ((y - rc.y0) as f32 + 0.5) * unit;
-            let row = (y as usize) * (self.stride as usize);
-            for x in rc.x0.max(0)..rc.x1.min(self.width) {
-                let ux = ((x - rc.x0) as f32 + 0.5) * unit;
-                let badge = 0.5 - brand_badge_sdf(ux, uy) / unit;
-                if badge > 0.0 {
-                    let color = BRAND_BG.lerp(BRAND_FG, 0.5 - brand_mark_sdf(ux, uy) / unit);
-                    let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], color.rgba(), badge);
-                }
+            let from = ((y - rc.y0) * rc.w() + x0 - rc.x0) as usize;
+            let to = (y * self.stride + x0) as usize;
+            let n = (x1 - x0) as usize;
+            for (px, &a) in self.pixels[to..to + n].iter_mut().zip(&mask[from..from + n]) {
+                // Without branches, so that the compiler handles several pixels at once.
+                let a = a as u32 + (a as u32 >> 7);
+                let rb = ((*px & 0x00FF_00FF) * (256 - a) + src_rb * a) >> 8 & 0x00FF_00FF;
+                let g = ((*px & 0x0000_FF00) * (256 - a) + src_g * a) >> 8 & 0x0000_FF00;
+                *px = 0xFF00_0000 | rb | g;
             }
         }
     }
@@ -315,7 +346,6 @@ impl<'a> FrameCanvas<'a> {
             return;
         }
         let clip_x = max_x.min(self.width);
-        let c = color.rgba();
         let mut pen_x = x;
         for ch in text.chars() {
             let g = f.get_glyph(ch, px_size, bold);
@@ -323,27 +353,8 @@ impl<'a> FrameCanvas<'a> {
                 break;
             }
             if g.width > 0 && g.height > 0 {
-                let gx0 = pen_x + g.x_off;
-                let gy0 = baseline + g.y_off;
-                for row in 0..g.height {
-                    let py = gy0 + row;
-                    if py < self.clip_y0 || py >= self.clip_y1 {
-                        continue;
-                    }
-                    let dst_row = (py as usize) * (self.stride as usize);
-                    let src_row = (row as usize) * (g.width as usize);
-                    for col in 0..g.width {
-                        let px = gx0 + col;
-                        if px < 0 || px >= clip_x {
-                            continue;
-                        }
-                        let a_u8 = g.alpha[src_row + (col as usize)] as u32;
-                        if a_u8 > 3 {
-                            let idx = dst_row + (px as usize);
-                            self.pixels[idx] = blend_rgba_u8(self.pixels[idx], c, a_u8);
-                        }
-                    }
-                }
+                let (x, y) = (pen_x + g.x_off, baseline + g.y_off);
+                self.blend_mask(UiRect::new(x, y, x + g.width, y + g.height), clip_x, &g.alpha, color);
             }
             pen_x += g.advance;
         }

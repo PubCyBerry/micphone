@@ -2,13 +2,14 @@
 //! always-resident system tray (minimize and close to tray), and spring motion.
 //!
 //! - Persistent reusable DIB backbuffer + corner-only SDF rasterizer (<1.5 ms/frame)
-//! - Adaptive 1 ms multimedia timer (`winmm.dll::timeBeginPeriod`) active ONLY during animation/streaming
+//! - One frame per refresh of the monitor while something moves (`frames`), none while nothing does
 //! - Always-resident tray icon with live tooltip updates, `TaskbarCreated` auto-restore, and minimize/close-to-tray
 //! - Every tab is drawn by `Painter` on one logical grid: the card edge, content edge, icon column and
 //!   control column are the same everywhere
 
 #![allow(non_snake_case, non_camel_case_types)]
 
+mod frames;
 #[cfg(test)]
 mod layout_test;
 mod osd;
@@ -29,8 +30,8 @@ use soundlink_core::icons::{
 };
 use soundlink_core::i18n::{strings, Lang, LangPref, Strings};
 use soundlink_core::motion::{
-    selection, swap, Exchange, LevelMeter, Levels, ListMotion, PageMotion, ThemeFade, ToastMotion, FADE_RATE, PULSE_RATE,
-    TOAST_ACTION_HOLD,
+    selection, swap, Exchange, FrameClock, LevelMeter, Levels, ListMotion, Pace, PageMotion, ThemeFade, ToastMotion,
+    FADE_RATE, PULSE_RATE, TOAST_ACTION_HOLD,
 };
 use soundlink_core::protocol::{is_device_name_char, MAX_DEVICE_NAME_BYTES};
 use soundlink_core::update::{Named, Status, Version, ISSUES_URL, NOTES_URL};
@@ -199,7 +200,6 @@ const TIMER_UI_REFRESH: usize = 1;
 const TIMER_OUTPUTS: usize = 2;
 const OUTPUTS_SETTLE_MS: u32 = 400;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
-const TIMER_FAST_MS: u32 = 10;
 const TIMER_IDLE_MS: u32 = 400;
 
 const BASE_W: i32 = 620;
@@ -400,6 +400,7 @@ extern "system" {
     fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
     fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
+    fn UpdateWindow(hWnd: HWND) -> i32;
     fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
     fn DrawTextW(hDC: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
@@ -525,48 +526,10 @@ extern "system" {
 }
 
 // ============================================================================
-// High-Resolution Timer & Persistent Reusable Backbuffer
+// Persistent Reusable Backbuffer
 // ============================================================================
 
-struct WinMmTimer {
-    begin_fn: Option<unsafe extern "system" fn(u32) -> u32>,
-    end_fn: Option<unsafe extern "system" fn(u32) -> u32>,
-}
-
-static WINMM: OnceLock<WinMmTimer> = OnceLock::new();
-static mut HIRES_TIMER_ACTIVE: bool = false;
 static mut WM_TASKBAR_CREATED: u32 = 0;
-
-unsafe fn winmm_fns() -> &'static WinMmTimer {
-    WINMM.get_or_init(|| {
-        let m = LoadLibraryA(b"winmm.dll\0".as_ptr());
-        if m.is_null() {
-            return WinMmTimer { begin_fn: None, end_fn: None };
-        }
-        let pb = GetProcAddress(m, b"timeBeginPeriod\0".as_ptr());
-        let pe = GetProcAddress(m, b"timeEndPeriod\0".as_ptr());
-        WinMmTimer {
-            begin_fn: if pb.is_null() { None } else { Some(core::mem::transmute(pb)) },
-            end_fn: if pe.is_null() { None } else { Some(core::mem::transmute(pe)) },
-        }
-    })
-}
-
-unsafe fn set_hires_timer(enable: bool) {
-    if enable == HIRES_TIMER_ACTIVE {
-        return;
-    }
-    let fns = winmm_fns();
-    if enable {
-        if let Some(f) = fns.begin_fn {
-            let _ = f(1);
-            HIRES_TIMER_ACTIVE = true;
-        }
-    } else if let Some(f) = fns.end_fn {
-        let _ = f(1);
-        HIRES_TIMER_ACTIVE = false;
-    }
-}
 
 struct BackBuffer {
     mem_dc: HDC,
@@ -984,7 +947,8 @@ struct HitZone {
 }
 
 struct MotionState {
-    last_tick: Instant,
+    clock: FrameClock,
+    pace: Pace,
     theme: ThemeFade,
     page: PageMotion,
     /// Status dot, status text and stop button follow this one value.
@@ -1027,7 +991,6 @@ struct MotionState {
     copied_hold_sec: f32,
     pulse_phase: f32,
     caret_phase: f32,
-    fast_timer: bool,
     hidden_to_tray: bool,
     last_tray_sig: u32,
 }
@@ -1037,7 +1000,8 @@ impl MotionState {
         let device = STATE.selected_device_idx.load(Ordering::Relaxed);
         let preset = BUFFER_PRESETS.iter().position(|&ms| ms == cfg.target_buffer_ms);
         let mut motion = Self {
-            last_tick: Instant::now(),
+            clock: FrameClock::default(),
+            pace: Pace::Still,
             theme: ThemeFade::new(cfg.theme.colors(os_dark)),
             page: PageMotion::settled(),
             stage: Exchange::new(LinkState::Idle),
@@ -1078,7 +1042,6 @@ impl MotionState {
             copied_hold_sec: 0.0,
             pulse_phase: 0.0,
             caret_phase: 0.0,
-            fast_timer: false,
             hidden_to_tray: false,
             last_tray_sig: u32::MAX,
         };
@@ -1486,10 +1449,9 @@ impl UiState {
         changed
     }
 
-    fn step_animations(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = now.duration_since(self.anim.last_tick).as_secs_f32().clamp(0.001, 0.035);
-        self.anim.last_tick = now;
+    /// Moves everything on to the refresh at `now`.
+    fn step_animations(&mut self, now: i64) {
+        let dt = self.anim.clock.advance(now);
 
         let muted = STATE.master_muted.load(Ordering::Relaxed);
         let state = match (self.connected_cache.is_empty(), muted) {
@@ -1514,29 +1476,30 @@ impl UiState {
         if a.copied_hold_sec == 0.0 {
             a.copied_ip = None;
         }
-        let mut active = a.theme.step(dt);
-        active |= a.page.step(dt);
-        active |= a.stage.step(state, dt);
-        active |= a.mute.step(muted, dt);
-        active |= a.device.step(device, dt);
-        active |= a.entries.step(entries.iter().map(|e| (e.ip, e.connected)), dt);
-        active |= a.muted_entries.step(entries.iter().map(|e| (e.ip, e.muted)), dt);
-        active |= a.hover.step(self.hover_action, dt);
-        active |= a.press.step(self.pressed_action, dt);
-        active |= a.grip.step(dragging, dt);
-        active |= a.focus.step(focus, dt);
-        active |= a.copied.step(a.copied_ip, dt) | a.copied_ip.is_some();
-        active |= a.toast.step(dt);
+        let mut moving = a.theme.step(dt);
+        moving |= a.page.step(dt);
+        moving |= a.stage.step(state, dt);
+        moving |= a.mute.step(muted, dt);
+        moving |= a.device.step(device, dt);
+        moving |= a.entries.step(entries.iter().map(|e| (e.ip, e.connected)), dt);
+        moving |= a.muted_entries.step(entries.iter().map(|e| (e.ip, e.muted)), dt);
+        moving |= a.hover.step(self.hover_action, dt);
+        moving |= a.press.step(self.pressed_action, dt);
+        moving |= a.grip.step(dragging, dt);
+        moving |= a.focus.step(focus, dt);
+        moving |= a.copied.step(a.copied_ip, dt);
+        let mut calm = a.copied_ip.is_some() | self.update.is_busy();
+        moving |= a.toast.step(dt);
         if a.toast.position() == 0.0 {
             self.undo = None;
         }
-        let (shown, moving) = approach(a.preset_shown, preset.is_some() as u8 as f32, FADE_RATE, dt);
+        let (shown, fading) = approach(a.preset_shown, preset.is_some() as u8 as f32, FADE_RATE, dt);
         a.preset_shown = shown;
-        active |= moving;
+        moving |= fading;
         for help in &mut a.help {
-            active |= help.step(dt);
+            moving |= help.step(dt);
         }
-        active |= a.update.step(self.update.phase(), dt) | self.update.is_busy();
+        moving |= a.update.step(self.update.phase(), dt);
         if self.update.is_filling() {
             a.update_fill.set_target(self.update.progress());
         } else if a.update.amount(Status::is_filling) == 0.0 {
@@ -1562,24 +1525,27 @@ impl UiState {
             &mut a.buf_anim,
             &mut a.gate_anim,
         ] {
-            active |= spring.step(dt);
+            moving |= spring.step(dt);
         }
         if a.refresh_spin > 0.01 {
             a.refresh_spin = (a.refresh_spin - dt * 11.0).max(0.0);
-            active = true;
+            moving = true;
         }
 
         let peak = STATE.last_peak_permille.load(Ordering::Relaxed).min(1000) as f32 / 1000.0;
-        active |= a.meter.step(if state == LinkState::Live { peak.powf(0.68) } else { 0.0 }, dt);
+        calm |= a.meter.step(if state == LinkState::Live { peak.powf(0.68) } else { 0.0 }, dt);
         if state != LinkState::Idle {
             a.pulse_phase = (a.pulse_phase + dt * PULSE_RATE) % core::f32::consts::TAU;
-            active = true;
+            calm = true;
         }
         if focus.is_some() {
             a.caret_phase = (a.caret_phase + dt) % 1.0;
-            active = true;
+            calm = true;
         }
-        active
+        a.pace = Pace::of(moving, calm);
+        if a.pace == Pace::Still {
+            a.clock.rest();
+        }
     }
 }
 
@@ -1839,19 +1805,71 @@ unsafe fn set_window_icons(hwnd: HWND, dpi: i32) {
     }
 }
 
-unsafe fn sync_timer_rate(hwnd: HWND, ui: &mut UiState, active: bool) {
-    if ui.anim.hidden_to_tray {
-        set_hires_timer(false);
-        return;
+/// Something is about to move.
+fn start_frames(hwnd: HWND, ui: &mut UiState) {
+    if !ui.anim.hidden_to_tray {
+        ui.anim.pace = Pace::Lively;
+        frames::MAIN.follow(hwnd, Pace::Lively);
     }
-    if active && !ui.anim.fast_timer {
-        ui.anim.fast_timer = true;
-        set_hires_timer(true);
-        SetTimer(hwnd, TIMER_UI_REFRESH, TIMER_FAST_MS, null());
-    } else if !active && ui.anim.fast_timer {
-        ui.anim.fast_timer = false;
-        set_hires_timer(false);
-        SetTimer(hwnd, TIMER_UI_REFRESH, TIMER_IDLE_MS, null());
+}
+
+/// Follows what happens outside the window. Returns whether it looks different now.
+unsafe fn follow_outside(hwnd: HWND, ui: &mut UiState) -> bool {
+    let connected = list_connected_sources();
+    let mut changed = connected.len() != ui.connected_cache.len()
+        || connected.iter().zip(&ui.connected_cache).any(|(a, b)| (a.ip, a.muted, a.mode, &a.name) != (b.ip, b.muted, b.mode, &b.name));
+    ui.connected_cache = connected;
+    update_tray(hwnd, ui);
+    let phones = list_discovered_phones();
+    let mut renamed = false;
+    for p in phones.iter().filter(|p| p.app_ready) {
+        renamed |= ui.cfg.rename_peer(p.ip, &p.name);
+    }
+    if renamed {
+        ui.cfg.save();
+    }
+    let (pairing, notice) = {
+        let mut links = links();
+        (links.pairing(), links.take_notice())
+    };
+    changed |= ui.follow_pairing(pairing, notice);
+    update::follow(ui.cfg.auto_update, ui.anim.hidden_to_tray, !ui.connected_cache.is_empty());
+    changed |= ui.follow_update(hwnd, update::status());
+    let port_taken = is_port_taken();
+    if port_taken && !ui.port_taken {
+        let text = ui.tr().toast_port_taken.replace("{}", &ui.cfg.port.to_string());
+        ui.show_toast(text);
+    }
+    ui.port_taken = port_taken;
+    let seen = |p: &DiscoveredPhone| (p.ip, p.app_ready, p.saved, p.outdated);
+    if !ui.anim.hidden_to_tray
+        && (phones.len() != ui.phones_cache.len()
+            || phones.iter().zip(&ui.phones_cache).any(|(a, b)| seen(a) != seen(b) || a.name != b.name))
+    {
+        ui.phones_cache = phones;
+        changed = true;
+    }
+    changed && !ui.anim.hidden_to_tray
+}
+
+/// Draws the frame of the refresh at `now`. Without one, this only follows what happens outside the window.
+unsafe fn refresh(hwnd: HWND, now: Option<i64>) {
+    let Ok(mut ui) = UI.get().unwrap().lock() else { return };
+    let mut paint = follow_outside(hwnd, &mut ui);
+    if let Some(now) = now.filter(|_| !ui.anim.hidden_to_tray) {
+        // The step that ends a motion is drawn as well.
+        paint |= ui.anim.pace != Pace::Still;
+        ui.step_animations(now);
+        paint |= ui.anim.pace != Pace::Still;
+        frames::MAIN.follow(hwnd, ui.anim.pace);
+    }
+    drop(ui);
+    if paint {
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd);
+    }
+    if update::is_replaced() {
+        DestroyWindow(hwnd);
     }
 }
 
@@ -3041,7 +3059,7 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
             ui.dragging = which;
             ui.pressed_action = None;
             apply_slider_drag(&mut ui, which, x);
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             SetCapture(hwnd);
             InvalidateRect(hwnd, null(), 0);
@@ -3061,21 +3079,21 @@ unsafe fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 ui.held_mods = 0;
             }
             ui.pressed_action = None;
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             SetCapture(hwnd);
             InvalidateRect(hwnd, null(), 0);
         }
         Some(act) => {
             ui.pressed_action = Some(act);
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             SetCapture(hwnd);
             InvalidateRect(hwnd, null(), 0);
         }
         None => {
             ui.pressed_action = None;
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             InvalidateRect(hwnd, null(), 0);
         }
@@ -3090,7 +3108,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         if wd {
             ui.dragging = DragSlider::None;
             ui.cfg.save();
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
         }
         (wd, ui.pressed_action.take())
     };
@@ -3106,7 +3124,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
     let still_inside = ui.hit_zones.iter().any(|z| z.action == pressed && z.rect.contains(x, y));
 
     if !still_inside {
-        sync_timer_rate(hwnd, &mut ui, true);
+        start_frames(hwnd, &mut ui);
         drop(ui);
         InvalidateRect(hwnd, null(), 0);
         return;
@@ -3141,7 +3159,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::ChooseDevice => {
             let zone = ui.hit_zones.iter().find(|z| z.action == pressed).map(|z| z.rect);
             let (devices, current) = (ui.devices.clone(), STATE.selected_device_idx.load(Ordering::Relaxed));
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
             if let Some(index) = zone.and_then(|rc| pick_from_menu(hwnd, rc, &names, current)) {
@@ -3150,7 +3168,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
                 if let Some(index) = ui.devices.iter().position(|d| d.id == devices[index].id) {
                     ui.choose_output(index);
                 }
-                sync_timer_rate(hwnd, &mut ui, true);
+                start_frames(hwnd, &mut ui);
             }
             InvalidateRect(hwnd, null(), 0);
             return;
@@ -3209,7 +3227,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             ui.show_undo(done, Undo::Options(Box::new(before)));
         }
         HitAction::OpenPage(url) => {
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             open_page(hwnd, url);
             InvalidateRect(hwnd, null(), 0);
@@ -3324,7 +3342,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
             let txt = format!("{ip}:{port}");
             ui.anim.copied_ip = Some(ip);
             ui.anim.copied_hold_sec = 1.6;
-            sync_timer_rate(hwnd, &mut ui, true);
+            start_frames(hwnd, &mut ui);
             drop(ui);
             copy_to_clipboard(hwnd, &txt);
             InvalidateRect(hwnd, null(), 0);
@@ -3348,7 +3366,7 @@ unsafe fn handle_mouse_up(hwnd: HWND, x: i32, y: i32) {
         HitAction::Drag(_) | HitAction::FocusField(_) => {}
     }
 
-    sync_timer_rate(hwnd, &mut ui, true);
+    start_frames(hwnd, &mut ui);
     drop(ui);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -3471,15 +3489,14 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 unsafe fn show_from_tray(hwnd: HWND) {
     if let Ok(mut g) = UI.get().unwrap().lock() {
         g.anim.hidden_to_tray = false;
-        g.anim.fast_timer = true;
         g.anim.page.enter(0.0);
-        g.anim.last_tick = Instant::now();
+        g.anim.clock.rest();
+        start_frames(hwnd, &mut g);
     }
-    set_hires_timer(true);
     ShowWindow(hwnd, SW_SHOW);
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
-    SetTimer(hwnd, TIMER_UI_REFRESH, TIMER_FAST_MS, null());
+    SetTimer(hwnd, TIMER_UI_REFRESH, TIMER_IDLE_MS, null());
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -3493,11 +3510,10 @@ unsafe fn show_settings(hwnd: HWND) {
 
 unsafe fn hide_to_tray(hwnd: HWND) {
     // Keep a slow 1200ms background poll ONLY to refresh tray tooltip state cleanly; 0% paint CPU!
-    set_hires_timer(false);
+    frames::MAIN.stop();
     SetTimer(hwnd, TIMER_UI_REFRESH, 1200, null());
     if let Ok(mut g) = UI.get().unwrap().lock() {
         g.anim.hidden_to_tray = true;
-        g.anim.fast_timer = false;
     }
     ShowWindow(hwnd, SW_HIDE);
 }
@@ -3547,7 +3563,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CREATE => {
             WM_TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             let dpi = query_window_dpi(hwnd);
-            if let Ok(mut g) = UI.get().unwrap().lock() { g.anim.fast_timer = false; }
             set_window_icons(hwnd, dpi);
             scale_window(hwnd, dpi);
             add_tray_icon(hwnd);
@@ -3624,48 +3639,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TIMER => {
             if wparam == TIMER_UI_REFRESH {
-                let mut need_paint = false;
-                if let Ok(mut g) = UI.get().unwrap().lock() {
-                    let fresh_conn = list_connected_sources();
-                    let conn_changed = fresh_conn.len() != g.connected_cache.len()
-                        || fresh_conn.iter().zip(g.connected_cache.iter()).any(|(a, b)| a.ip != b.ip || a.muted != b.muted || a.mode != b.mode || a.name != b.name);
-                    g.connected_cache = fresh_conn;
-                    update_tray(hwnd, &mut g);
-                    let fresh_phones = list_discovered_phones();
-                    let mut renamed = false;
-                    for p in fresh_phones.iter().filter(|p| p.app_ready) {
-                        renamed |= g.cfg.rename_peer(p.ip, &p.name);
-                    }
-                    if renamed { g.cfg.save(); }
-                    let (pairing, notice) = { let mut l = links(); (l.pairing(), l.take_notice()) };
-                    let paired = g.follow_pairing(pairing, notice);
-                    update::follow(g.cfg.auto_update, g.anim.hidden_to_tray, !g.connected_cache.is_empty());
-                    let updated = g.follow_update(hwnd, update::status());
-                    let port_taken = is_port_taken();
-                    if port_taken && !g.port_taken {
-                        let text = g.tr().toast_port_taken.replace("{}", &g.cfg.port.to_string());
-                        g.show_toast(text);
-                    }
-                    g.port_taken = port_taken;
-                    if !g.anim.hidden_to_tray {
-                        let active = g.step_animations();
-                        if fresh_phones.len() != g.phones_cache.len()
-                            || fresh_phones.iter().zip(g.phones_cache.iter()).any(|(a, b)| {
-                                (a.ip, a.app_ready, a.saved, a.outdated, &a.name) != (b.ip, b.app_ready, b.saved, b.outdated, &b.name)
-                            })
-                        {
-                            g.phones_cache = fresh_phones;
-                            need_paint = true;
-                        }
-                        sync_timer_rate(hwnd, &mut g, active);
-                        if active || conn_changed || paired || updated { need_paint = true; }
-                    }
-                }
-                if need_paint { InvalidateRect(hwnd, null(), 0); }
-                if update::is_replaced() {
-                    DestroyWindow(hwnd);
-                }
+                refresh(hwnd, (!frames::MAIN.are_on()).then(frames::now));
             }
+            0
+        }
+        frames::WM_FRAME => {
+            let now = frames::refreshed();
+            if UI.get().unwrap().lock().is_ok_and(|g| g.anim.clock.is_due(now, g.anim.pace)) {
+                refresh(hwnd, Some(now));
+            }
+            frames::MAIN.done();
             0
         }
         WM_PAINT => {
@@ -3707,7 +3690,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 };
                 if g.hover_action != next_act {
                     g.hover_action = next_act;
-                    sync_timer_rate(hwnd, &mut g, true);
+                    start_frames(hwnd, &mut g);
                     redrawn = true;
                 }
                 if !g.tracking_leave {
@@ -3737,7 +3720,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Ok(mut g) = UI.get().unwrap().lock() {
                 g.tracking_leave = false;
                 if g.hover_action.take().is_some() {
-                    sync_timer_rate(hwnd, &mut g, true);
+                    start_frames(hwnd, &mut g);
                     redrawn = true;
                 }
             }
@@ -3752,7 +3735,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     g.dragging = DragSlider::None;
                     g.cfg.save();
                 }
-                sync_timer_rate(hwnd, &mut g, true);
+                start_frames(hwnd, &mut g);
             }
             InvalidateRect(hwnd, null(), 0);
             0
@@ -3770,7 +3753,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let muted = STATE.master_muted.load(Ordering::Relaxed);
                     osd::show(&mut g, osd::Message::Muted(muted));
                 } else {
-                    sync_timer_rate(hwnd, &mut g, true);
+                    start_frames(hwnd, &mut g);
                 }
             }
             0
@@ -3781,7 +3764,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let key = if wparam == VK_PROCESSKEY { MapVirtualKeyW((lparam >> 16) as u32 & 0xFF, MAPVK_VSC_TO_VK) } else { wparam as u32 };
             if let Ok(mut g) = UI.get().unwrap().lock() {
                 if take_shortcut_key(hwnd, &mut g, key, down) {
-                    sync_timer_rate(hwnd, &mut g, true);
+                    start_frames(hwnd, &mut g);
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
@@ -3813,7 +3796,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             } else {
                                 leave_text_field(hwnd, &mut g);
                             }
-                            sync_timer_rate(hwnd, &mut g, true);
+                            start_frames(hwnd, &mut g);
                             dirty = true;
                         }
                         27 => {
@@ -3886,7 +3869,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     g.os_dark = dark;
                     g.refresh_palette();
                     apply_window_theme(hwnd, g.anim.theme.target(), g.cfg.theme.is_dark(dark));
-                    sync_timer_rate(hwnd, &mut g, true);
+                    start_frames(hwnd, &mut g);
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -3945,7 +3928,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_UI_REFRESH);
-            set_hires_timer(false);
+            frames::MAIN.stop();
             remove_tray_icon(hwnd);
             (*core::ptr::addr_of_mut!(BACKBUF)).destroy();
             destroy_dpi_fonts();

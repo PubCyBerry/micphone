@@ -187,6 +187,8 @@ pub struct Strings {
     pub mob_stop_mic: &'static str,
     pub mob_target_pc: &'static str,
     pub mob_listening_pc: &'static str,
+    /// The same for a narrow column.
+    pub mob_looking_pc: &'static str,
     pub mob_ip_placeholder: &'static str,
     pub mob_this_phone_ip: &'static str,
     pub mob_no_network: &'static str,
@@ -209,7 +211,9 @@ pub struct Strings {
     pub mob_buf_safe: &'static str,
     pub mob_env_denoise: &'static str,
     pub mob_kb_suppress: &'static str,
-    pub mob_targets_active: &'static str,
+    /// `{}` is the number of chosen computers.
+    pub mob_many_pcs: &'static str,
+    pub mob_choose_pc: &'static str,
 
     // Mobile Settings tab
     pub mob_preferences: &'static str,
@@ -323,7 +327,7 @@ pub const EN: Strings = Strings {
     update_where: "Install it in the settings",
     update_done: "Updated to version {}",
     update_reopen: "Tap to open the app again",
-    link_notes: "What's new",
+    link_notes: "Changes",
     link_report: "Report",
 
     pc_audio_output: "Output",
@@ -403,12 +407,13 @@ pub const EN: Strings = Strings {
     mob_live: "Live",
     mob_quiet: "Quiet",
     mob_muted: "Muted",
-    mob_tap_start: "Tap to start microphone",
-    mob_mic_muted: "Microphone muted",
+    mob_tap_start: "Tap to start mic",
+    mob_mic_muted: "Mic muted",
     mob_start_mic: "Start Mic",
     mob_stop_mic: "Stop Mic",
     mob_target_pc: "Computer",
     mob_listening_pc: "Looking for computers. You can also enter an IP.",
+    mob_looking_pc: "Looking for computers",
     mob_ip_placeholder: "Computer IP (192.168.0.10)",
     mob_this_phone_ip: "This Device's IP",
     mob_no_network: "No active network found",
@@ -430,7 +435,8 @@ pub const EN: Strings = Strings {
     mob_buf_safe: "20 ms",
     mob_env_denoise: "Denoise",
     mob_kb_suppress: "Keyboard Filter",
-    mob_targets_active: "live",
+    mob_many_pcs: "{} computers",
+    mob_choose_pc: "Choose a computer",
 
     mob_preferences: "General",
     mob_auto_start: "Auto-Start",
@@ -628,6 +634,7 @@ pub const KO: Strings = Strings {
     mob_stop_mic: "마이크 중지",
     mob_target_pc: "연결할 컴퓨터",
     mob_listening_pc: "컴퓨터를 찾는 중입니다. IP를 직접 입력해도 됩니다.",
+    mob_looking_pc: "컴퓨터를 찾는 중입니다",
     mob_ip_placeholder: "컴퓨터 IP 입력 (192.168.0.10)",
     mob_this_phone_ip: "이 기기의 IP",
     mob_no_network: "연결된 네트워크가 없습니다",
@@ -649,7 +656,8 @@ pub const KO: Strings = Strings {
     mob_buf_safe: "20 ms",
     mob_env_denoise: "환경 소음",
     mob_kb_suppress: "키보드 억제",
-    mob_targets_active: "연결",
+    mob_many_pcs: "컴퓨터 {}대",
+    mob_choose_pc: "컴퓨터를 선택하세요",
 
     mob_preferences: "일반",
     mob_auto_start: "자동 연결",
@@ -765,7 +773,7 @@ mod tests {
             s.about_reset_pc,
             s.about_reset_phone,
         ];
-        // The narrowest column is 266 dp wide with 12 dp text. Hangul is twice as wide as Latin.
+        // A phone has 296 dp for 13 dp text and Windows 336 px for 12 px. Hangul is twice as wide as Latin.
         let width = |line: &str| line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         for about in [&EN, &KO].into_iter().flat_map(all) {
             assert!(about.lines().count() <= 2, "{about}");

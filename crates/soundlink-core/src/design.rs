@@ -106,7 +106,12 @@ pub struct ThemeColors {
     pub subtle: Rgb,
     pub subtle_hover: Rgb,
     pub subtle_pressed: Rgb,
+    /// List entries, text fields and the track of a segmented control.
     pub well: Rgb,
+    /// Chosen part of a segmented control.
+    pub raised: Rgb,
+    /// Switch that is off.
+    pub off: Rgb,
 
     pub border: Rgb,
     pub border_hover: Rgb,
@@ -159,6 +164,8 @@ impl ThemeColors {
             subtle_hover: self.subtle_hover.lerp(other.subtle_hover, t),
             subtle_pressed: self.subtle_pressed.lerp(other.subtle_pressed, t),
             well: self.well.lerp(other.well, t),
+            raised: self.raised.lerp(other.raised, t),
+            off: self.off.lerp(other.off, t),
             border: self.border.lerp(other.border, t),
             border_hover: self.border_hover.lerp(other.border_hover, t),
             divider: self.divider.lerp(other.divider, t),
@@ -192,23 +199,25 @@ impl ThemeColors {
 
 /// Dark appearance: near-black slate and cobalt.
 pub const THEME_DARK: ThemeColors = ThemeColors {
-    canvas: Rgb::new(15, 17, 22),
-    chrome: Rgb::new(20, 22, 28),
-    surface: Rgb::new(26, 29, 37),
-    subtle: Rgb::new(37, 41, 52),
-    subtle_hover: Rgb::new(48, 53, 66),
-    subtle_pressed: Rgb::new(31, 34, 43),
-    well: Rgb::new(18, 20, 26),
+    canvas: Rgb::new(13, 15, 20),
+    chrome: Rgb::new(19, 21, 28),
+    surface: Rgb::new(24, 27, 35),
+    subtle: Rgb::new(43, 48, 61),
+    subtle_hover: Rgb::new(54, 60, 76),
+    subtle_pressed: Rgb::new(35, 39, 50),
+    well: Rgb::new(33, 37, 47),
+    raised: Rgb::new(58, 65, 84),
+    off: Rgb::new(72, 79, 98),
 
-    border: Rgb::new(51, 56, 70),
-    border_hover: Rgb::new(75, 82, 101),
-    divider: Rgb::new(40, 44, 55),
+    border: Rgb::new(56, 62, 78),
+    border_hover: Rgb::new(92, 100, 122),
+    divider: Rgb::new(38, 42, 53),
 
     accent: Rgb::new(52, 110, 240),
     accent_hover: Rgb::new(74, 128, 248),
     accent_pressed: Rgb::new(38, 88, 208),
-    accent_soft: Rgb::new(26, 41, 80),
-    accent_glow: Rgb::new(21, 32, 60),
+    accent_soft: Rgb::new(29, 45, 88),
+    accent_glow: Rgb::new(23, 34, 62),
     accent_border: Rgb::new(54, 92, 180),
     accent_text: Rgb::new(143, 180, 255),
     accent_on: Rgb::new(255, 255, 255),
@@ -229,24 +238,26 @@ pub const THEME_DARK: ThemeColors = ThemeColors {
     danger_border: Rgb::new(156, 62, 66),
 
     text_primary: Rgb::new(240, 243, 248),
-    text_secondary: Rgb::new(163, 170, 184),
-    text_tertiary: Rgb::new(122, 129, 144),
+    text_secondary: Rgb::new(172, 179, 194),
+    text_tertiary: Rgb::new(141, 149, 166),
     knob: Rgb::new(250, 251, 253),
 };
 
-/// Light appearance: white surfaces and cobalt.
+/// Light appearance: white surfaces on cool gray, and cobalt.
 pub const THEME_LIGHT: ThemeColors = ThemeColors {
-    canvas: Rgb::new(244, 243, 239),
-    chrome: Rgb::new(250, 249, 246),
+    canvas: Rgb::new(241, 243, 248),
+    chrome: Rgb::new(251, 252, 254),
     surface: Rgb::new(255, 255, 255),
-    subtle: Rgb::new(236, 234, 228),
-    subtle_hover: Rgb::new(226, 223, 215),
-    subtle_pressed: Rgb::new(216, 213, 204),
-    well: Rgb::new(242, 240, 235),
+    subtle: Rgb::new(233, 237, 244),
+    subtle_hover: Rgb::new(222, 228, 238),
+    subtle_pressed: Rgb::new(210, 218, 231),
+    well: Rgb::new(243, 245, 250),
+    raised: Rgb::new(255, 255, 255),
+    off: Rgb::new(186, 195, 210),
 
-    border: Rgb::new(216, 213, 204),
-    border_hover: Rgb::new(182, 178, 168),
-    divider: Rgb::new(232, 229, 222),
+    border: Rgb::new(211, 218, 230),
+    border_hover: Rgb::new(160, 171, 190),
+    divider: Rgb::new(232, 236, 243),
 
     accent: Rgb::new(37, 99, 235),
     accent_hover: Rgb::new(29, 78, 216),
@@ -272,20 +283,20 @@ pub const THEME_LIGHT: ThemeColors = ThemeColors {
     danger_soft: Rgb::new(253, 234, 234),
     danger_border: Rgb::new(236, 154, 154),
 
-    text_primary: Rgb::new(24, 24, 27),
-    text_secondary: Rgb::new(92, 91, 87),
-    text_tertiary: Rgb::new(138, 136, 128),
+    text_primary: Rgb::new(20, 24, 33),
+    text_secondary: Rgb::new(83, 92, 110),
+    text_tertiary: Rgb::new(105, 114, 133),
     knob: Rgb::new(255, 255, 255),
 };
 
 /// Corner radii in logical pixels (Android dp, 96-DPI px).
 pub mod radius {
     /// Selection pill inside a segmented control, and small badges.
-    pub const XS: i32 = 6;
+    pub const XS: i32 = 7;
     /// Buttons, fields, segmented controls and list entries.
-    pub const SM: i32 = 8;
+    pub const SM: i32 = 10;
     /// Cards.
-    pub const LG: i32 = 14;
+    pub const LG: i32 = 16;
     /// Fully round ends. Canvases limit a radius to half the shorter side.
     pub const FULL: i32 = 99;
 }
@@ -473,7 +484,7 @@ mod tests {
             for bg in [th.surface, th.canvas, th.chrome, th.well] {
                 assert!(contrast(th.text_primary, bg) >= 7.0);
                 assert!(contrast(th.text_secondary, bg) >= 4.5);
-                assert!(contrast(th.text_tertiary, bg) >= 3.0);
+                assert!(contrast(th.text_tertiary, bg) >= 4.3);
             }
             assert!(contrast(th.accent_on, th.accent) >= 4.5);
             assert!(contrast(th.accent, th.surface) >= 3.0);

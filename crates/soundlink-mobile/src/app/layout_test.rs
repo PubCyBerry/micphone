@@ -1,4 +1,4 @@
-//! Draws every screen of the app in every language and at several widths, and checks the layout.
+//! Draws every screen of the app in every language and on many kinds of devices, and checks the layout.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -142,7 +142,7 @@ impl AppUiModel {
 
     fn type_into(&mut self, field: Field, text: &str) {
         let caret = text.encode_utf16().count();
-        self.edit = Some(TextEdit { field, text: text.into(), caret, keyboard_px: 1, keyboard_seen: true, since: Instant::now() });
+        self.edit = Some(TextEdit { field, text: text.into(), caret, keyboard_px: 1, keyboard_seen: true, entered: false, since: Instant::now() });
     }
 
     fn settle(&mut self, frames: usize) {
@@ -242,44 +242,116 @@ fn settings_survive_a_restart_and_a_reset_keeps_the_pcs() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A window: its name, width, height, density, text size and the edges under system bars and cutouts.
+type Device = (&'static str, i32, i32, f32, f32, [i32; 4]);
+
+const DEVICES: [Device; 20] = [
+    ("phone", 1080, 2340, 3.0, 1.0, [0, 84, 0, 72]),
+    ("phone-wide", 1440, 3088, 3.5, 1.0, [0, 112, 0, 84]),
+    ("phone-tall", 1080, 2640, 2.625, 1.0, [0, 126, 0, 126]),
+    ("phone-small", 720, 1280, 2.0, 1.0, [0, 48, 0, 96]),
+    ("phone-narrow", 640, 1136, 2.0, 1.0, [0, 48, 0, 0]),
+    ("phone-big-text", 1080, 2340, 3.0, 1.3, [0, 84, 0, 72]),
+    ("phone-big-text-wide", 1440, 3088, 3.5, 1.15, [0, 112, 0, 84]),
+    ("phone-landscape", 2340, 1080, 3.0, 1.0, [96, 72, 0, 63]),
+    ("phone-landscape-buttons", 1280, 720, 2.0, 1.0, [0, 48, 96, 0]),
+    ("fold-closed", 968, 2376, 2.625, 1.0, [0, 90, 0, 63]),
+    ("fold-open", 1968, 2184, 2.625, 1.0, [0, 90, 0, 63]),
+    ("fold-open-landscape", 2176, 1812, 2.625, 1.0, [0, 72, 0, 63]),
+    ("tablet", 1752, 2800, 2.125, 1.0, [0, 51, 0, 102]),
+    ("tablet-landscape", 2800, 1752, 2.125, 1.0, [0, 51, 0, 102]),
+    ("tablet-big-text", 1752, 2800, 2.125, 1.5, [0, 51, 0, 102]),
+    ("tablet-small", 800, 1280, 1.333, 1.0, [0, 32, 0, 64]),
+    ("tablet-old", 1280, 800, 1.0, 1.0, [0, 24, 0, 48]),
+    ("half-phone", 1080, 1150, 3.0, 1.0, [0, 84, 0, 0]),
+    ("half-tablet", 1390, 1752, 2.125, 1.0, [0, 51, 0, 102]),
+    ("sliver", 500, 1752, 2.125, 1.0, [0, 51, 0, 102]),
+];
+
+/// Draws one scene and returns what is wrong with it.
+fn draw_scene((scene, set_up): Scene, lang: LangPref, theme: ThemeMode, device: Device, px: &mut [u32]) -> Vec<String> {
+    let (name, w, h, density, font_scale, [left, top, right, bottom]) = device;
+    reset_state();
+    let mut ui = AppUiModel::fixture(lang, theme);
+    ui.display = Display { density, font_scale, left, top, right, bottom };
+    set_up(&mut ui);
+    ui.anim.tab_pill = Spring::nav(ui.tab.index());
+    let mut cv = FrameCanvas { pixels: px, width: w, height: h, stride: w, clip_y0: 0, clip_y1: h, stroke: 1.0 };
+    // The width of the status chip is known after the first frame.
+    ui.settle(120);
+    ui.draw(&mut cv);
+    if !ui.toast_msg.is_empty() {
+        ui.anim.toast.show();
+    }
+    ui.settle(30);
+    let seen = record(|| ui.draw(&mut cv));
+    assert!(seen.len() > 20, "{scene} draws only {} items", seen.len());
+    // Cards may go on below the window, where the user scrolls to them.
+    let below = ui.max_scroll as i32;
+    let window = UiRect::new(left, top, w - right, h - bottom + below);
+    let rules = Rules { unit: ui.unit, window, card_pad: space::CARD_PAD, may_cut: &[LONG_NAME] };
+    let mut problems = seen.problems(&rules);
+    for (rc, _) in &ui.zones {
+        if rc.y1 > h || rc.x0 < 0 || rc.x1 > w {
+            problems.push(format!("touch target outside the window: {rc:?}"));
+        }
+    }
+    let code = if lang == LangPref::Ko { "ko" } else { "en" };
+    // The app draws red first, BMP files hold blue first.
+    if std::env::var_os("SOUNDLINK_SHOTS").is_some() {
+        let bgr: Vec<u32> = cv.pixels.iter().map(|p| p & 0xff00_ff00 | (p & 0xff) << 16 | p >> 16 & 0xff).collect();
+        save(&format!("{name}-{scene}-{code}"), &bgr, w, h);
+    }
+    problems.into_iter().map(|p| format!("{name} {scene} {code}: {p}")).collect()
+}
+
 #[test]
-fn every_screen_is_tidy() {
+fn every_screen_is_tidy_on_every_device() {
     let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    // For a look at single screens: parts of their names, separated by commas.
+    let only = std::env::var("SOUNDLINK_ONLY").unwrap_or_default();
     let mut problems = Vec::new();
-    for (w, theme) in [(720, ThemeMode::Dark), (1080, ThemeMode::Light), (1440, ThemeMode::Dark)] {
-        // High enough for every screen without scrolling.
-        let h = w * 4;
-        let mut px = vec![0u32; (w * h) as usize];
+    for (i, device) in DEVICES.into_iter().enumerate() {
+        let theme = if i % 2 == 0 { ThemeMode::Light } else { ThemeMode::Dark };
+        let mut px = vec![0u32; (device.1 * device.2) as usize];
         for (lang, code) in [(LangPref::Ko, "ko"), (LangPref::En, "en")] {
-            for (scene, set_up) in SCENES {
-                reset_state();
-                let mut ui = AppUiModel::fixture(lang, theme);
-                set_up(&mut ui);
-                ui.anim.tab_pill = Spring::nav(ui.tab.index());
-                let mut cv = FrameCanvas { pixels: &mut px, width: w, height: h, stride: w, clip_y0: 0, clip_y1: h };
-                // The width of the status chip is known after the first frame.
-                ui.settle(120);
-                ui.draw(&mut cv);
-                if !ui.toast_msg.is_empty() {
-                    ui.anim.toast.show();
-                }
-                ui.settle(30);
-                let seen = record(|| ui.draw(&mut cv));
-                assert!(seen.len() > 20, "{scene} draws only {} items", seen.len());
-                assert_eq!(ui.max_scroll, 0.0, "{scene} does not fit on the test screen");
-                let rules = Rules {
-                    unit: w as f32 / 360.0,
-                    window: UiRect::new(0, 0, w, h),
-                    card_pad: space::CARD_PAD,
-                    may_cut: &[LONG_NAME],
-                };
-                problems.extend(seen.problems(&rules).into_iter().map(|p| format!("{scene} {code} {w} px: {p}")));
-                if w == 1080 {
-                    // The app draws red first, BMP files hold blue first.
-                    let bgr: Vec<u32> = px.iter().map(|p| p & 0xff00_ff00 | (p & 0xff) << 16 | p >> 16 & 0xff).collect();
-                    save(&format!("mobile-{scene}-{code}"), &bgr, w, h);
+            for scene in SCENES {
+                let name = format!("{}-{}-{code}", device.0, scene.0);
+                if only.split(',').any(|part| name.contains(part)) {
+                    problems.extend(draw_scene(scene, lang, theme, device, &mut px));
                 }
             }
+        }
+    }
+    reset_state();
+    assert!(problems.is_empty(), "{} problems\n{}", problems.len(), problems.join("\n"));
+}
+
+/// Split screens, free-form windows and devices to come: any size, ratio, density and text size.
+#[test]
+fn every_screen_is_tidy_in_any_window() {
+    const WINDOWS: u64 = 120;
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = 1u64;
+    let mut between = |low: i32, high: i32| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        low + ((seed >> 33) % (high - low + 1) as u64) as i32
+    };
+    let mut problems = Vec::new();
+    for i in 0..WINDOWS {
+        let density = between(100, 400) as f32 / 100.0;
+        let font_scale = between(85, 200) as f32 / 100.0;
+        let size = |dp: i32| ((dp as f32 * density) as i32).min(2400);
+        // Android does not make windows smaller than 220 dp.
+        let (w, h) = (size(between(220, 1400)), size(between(220, 1400)));
+        let (edge, bar) = (between(0, 48), (h / 8).min(130));
+        let name: &'static str = format!("{w}x{h}@{density}x{font_scale}").leak();
+        let device = (name, w, h, density, font_scale, [edge, between(0, bar), 48 - edge, between(0, bar)]);
+        let (lang, theme) = if i % 2 == 0 { (LangPref::Ko, ThemeMode::Light) } else { (LangPref::En, ThemeMode::Dark) };
+        let mut px = vec![0u32; (w * h) as usize];
+        for step in 0..3 {
+            let scene = SCENES[(i as usize * 3 + step) % SCENES.len()];
+            problems.extend(draw_scene(scene, lang, theme, device, &mut px));
         }
     }
     reset_state();

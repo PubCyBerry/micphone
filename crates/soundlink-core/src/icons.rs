@@ -57,6 +57,8 @@ pub enum Icon {
     Plus,
     Previous,
     Next,
+    /// Opens a list.
+    Unfold,
     Wifi,
     Usb,
     Shield,
@@ -317,6 +319,7 @@ pub fn icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
         Icon::Copy => frame((14.0, 14.0), (4.6, 5.0), 1.4).min(path(&[(6.2, 14.8), (6.2, 6.2), (14.2, 6.2)])),
         Icon::Previous => path(&[(14.8, 5.8), (9.2, 12.0), (14.8, 18.2)]),
         Icon::Next => path(&[(9.2, 5.8), (14.8, 12.0), (9.2, 18.2)]),
+        Icon::Unfold => path(&[(5.8, 9.2), (12.0, 14.8), (18.2, 9.2)]),
         Icon::Check => poly(x, y, &[(5.6, 12.4), (10.2, 16.8), (18.6, 7.6)], 1.2),
         Icon::Plus => seg(x, y, (6.0, 12.0), (18.0, 12.0), 1.2).min(seg(x, y, (12.0, 6.0), (12.0, 18.0), 1.2)),
         Icon::Wifi => disc(x, y, (12.0, 16.3), 1.4)
@@ -393,14 +396,14 @@ mod tests {
     use std::format;
     use std::string::String;
 
-    const ALL: [Icon; 45] = [
+    const ALL: [Icon; 46] = [
         Icon::Mic, Icon::MicMuted, Icon::Speaker, Icon::Phone, Icon::Monitor, Icon::Sliders, Icon::Pulse,
         Icon::WaveFilter, Icon::Gate, Icon::Limiter, Icon::Lossless, Icon::Bolt, Icon::Timer, Icon::Moon,
         Icon::VoiceDsp, Icon::Keyboard, Icon::TrayDock, Icon::WindowClose, Icon::Minimize, Icon::Close,
         Icon::AutoStart,
         Icon::Reconnect, Icon::Refresh, Icon::Download, Icon::ScreenOff, Icon::Theme, Icon::Globe, Icon::PinLock,
         Icon::Battery, Icon::Power, Icon::Play, Icon::Stop, Icon::Copy, Icon::Check, Icon::Plus,
-        Icon::Previous, Icon::Next, Icon::Wifi,
+        Icon::Previous, Icon::Next, Icon::Unfold, Icon::Wifi,
         Icon::Usb, Icon::Shield, Icon::Help, Icon::Hash, Icon::Trash, Icon::Undo, Icon::Link,
     ];
 

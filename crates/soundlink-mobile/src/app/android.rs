@@ -124,6 +124,9 @@ const AMOTION_EVENT_ACTION_DOWN: i32 = 0;
 const AMOTION_EVENT_ACTION_UP: i32 = 1;
 const AMOTION_EVENT_ACTION_MOVE: i32 = 2;
 const AMOTION_EVENT_ACTION_CANCEL: i32 = 3;
+/// Mouse wheel or touchpad.
+const AMOTION_EVENT_ACTION_SCROLL: i32 = 8;
+const AMOTION_EVENT_AXIS_VSCROLL: i32 = 9;
 
 const IDENT_PIPE: i32 = 1;
 const IDENT_INPUT: i32 = 2;
@@ -158,6 +161,7 @@ extern "C" {
     fn AMotionEvent_getAction(event: *const AInputEvent) -> i32;
     fn AMotionEvent_getX(event: *const AInputEvent, pointer_index: usize) -> f32;
     fn AMotionEvent_getY(event: *const AInputEvent, pointer_index: usize) -> f32;
+    fn AMotionEvent_getAxisValue(event: *const AInputEvent, axis: i32, pointer_index: usize) -> f32;
 }
 
 #[link(name = "jnigraphics")]
@@ -392,20 +396,29 @@ unsafe fn jni_get_int(env: *mut JNIEnv, obj: jobject, name: &[u8], sig: &[u8], a
     if jni_clear_exc(env) { 0 } else { v }
 }
 
-/// Opens a frame that frees every local reference created until `jni_pop_frame`.
-unsafe fn jni_get_int_field(env: *mut JNIEnv, obj: jobject, name: &[u8]) -> i32 {
+unsafe fn jni_field(env: *mut JNIEnv, obj: jobject, name: &[u8], sig: &[u8]) -> Option<jfieldID> {
     if obj.is_null() {
-        return 0;
+        return None;
     }
     let fns = *env;
     let get_class: unsafe extern "C" fn(*mut JNIEnv, jobject) -> jclass = core::mem::transmute(*fns.add(31));
     let get_id: unsafe extern "C" fn(*mut JNIEnv, jclass, *const u8, *const u8) -> jfieldID =
         core::mem::transmute(*fns.add(94));
-    let get_int: unsafe extern "C" fn(*mut JNIEnv, jobject, jfieldID) -> i32 = core::mem::transmute(*fns.add(100));
-    let id = get_id(env, get_class(env, obj), name.as_ptr(), b"I\0".as_ptr());
-    if jni_clear_exc(env) || id.is_null() { 0 } else { get_int(env, obj, id) }
+    let id = get_id(env, get_class(env, obj), name.as_ptr(), sig.as_ptr());
+    (!jni_clear_exc(env) && !id.is_null()).then_some(id)
 }
 
+unsafe fn jni_get_int_field(env: *mut JNIEnv, obj: jobject, name: &[u8]) -> i32 {
+    let get: unsafe extern "C" fn(*mut JNIEnv, jobject, jfieldID) -> i32 = core::mem::transmute(*(*env).add(100));
+    jni_field(env, obj, name, b"I\0").map_or(0, |id| get(env, obj, id))
+}
+
+unsafe fn jni_get_float_field(env: *mut JNIEnv, obj: jobject, name: &[u8]) -> f32 {
+    let get: unsafe extern "C" fn(*mut JNIEnv, jobject, jfieldID) -> f32 = core::mem::transmute(*(*env).add(102));
+    jni_field(env, obj, name, b"F\0").map_or(0.0, |id| get(env, obj, id))
+}
+
+/// Opens a frame that frees every local reference created until `jni_pop_frame`.
 unsafe fn jni_push_frame(env: *mut JNIEnv) -> bool {
     let fns = *env;
     let f: unsafe extern "C" fn(*mut JNIEnv, i32) -> i32 = core::mem::transmute(*fns.add(19));
@@ -898,6 +911,7 @@ fn detect_phone_ips() -> Vec<(&'static str, Ipv4Addr)> {
 
 static MAIN_TASK_FD: AtomicI32 = AtomicI32::new(-1);
 static OS_DARK: AtomicBool = AtomicBool::new(false);
+static DISPLAY: Mutex<Display> = Mutex::new(Display::UNKNOWN);
 /// Global reference to the `EditText`. Only the main thread touches it.
 static EDIT_VIEW: AtomicUsize = AtomicUsize::new(0);
 
@@ -995,7 +1009,7 @@ unsafe fn main_begin_edit(env: *mut JNIEnv, activity: jobject) {
         return;
     }
     const IME_ACTION_DONE_NO_FULLSCREEN: i32 = 6 | 0x0200_0000 | 0x1000_0000;
-    jni_run(env, view, b"setSingleLine\0", b"(Z)V\0", &[jvalue { z: 1 }]);
+    // The view has several lines, so that Enter on a real keyboard leaves a mark in its text.
     jni_run(env, view, b"setImeOptions\0", b"(I)V\0", &[jvalue { i: IME_ACTION_DONE_NO_FULLSCREEN }]);
     jni_run(env, view, b"setRawInputType\0", b"(I)V\0", &[jvalue { i: field.input_type() }]);
     main_set_text(env, view, &text, usize::MAX);
@@ -1035,6 +1049,7 @@ unsafe fn main_poll_edit(env: *mut JNIEnv, activity: jobject) {
         edit.text = accepted;
         edit.keyboard_px = keyboard_px;
         edit.keyboard_seen |= keyboard_px > 0;
+        edit.entered |= text.contains('\n');
         seen = edit.keyboard_seen;
     }
     if !seen {
@@ -1088,20 +1103,46 @@ unsafe fn os_device_name() -> String {
     global.filter(|n| !n.is_empty()).unwrap_or_else(|| clean_device_name(&model_name()))
 }
 
-/// Reads the night mode from the activity, whose resources are replaced on every change. The asset manager
-/// in `ANativeActivity` keeps the configuration of the start.
-unsafe fn read_os_dark(activity: *mut ANativeActivity) -> bool {
+/// Reads the night mode, the density and the text size from the activity, whose resources are replaced on every
+/// change, and the edges that system bars and cutouts cover from its window. The asset manager in
+/// `ANativeActivity` keeps the configuration of the start.
+unsafe fn read_display(activity: *mut ANativeActivity) {
     const UI_MODE_NIGHT_MASK: i32 = 0x30;
     const UI_MODE_NIGHT_YES: i32 = 0x20;
-    let env = (*activity).env;
+    const STATUS_NAVIGATION_AND_CAPTION_BAR: i32 = 1 | 2 | 4;
+    const DISPLAY_CUTOUT: i32 = 128;
+    let (env, activity) = ((*activity).env, (*activity).clazz);
     if !jni_push_frame(env) {
-        return false;
+        return;
     }
-    let resources = jni_get_obj(env, (*activity).clazz, b"getResources\0", b"()Landroid/content/res/Resources;\0", &[]);
+    let resources = jni_get_obj(env, activity, b"getResources\0", b"()Landroid/content/res/Resources;\0", &[]);
     let config = jni_get_obj(env, resources, b"getConfiguration\0", b"()Landroid/content/res/Configuration;\0", &[]);
     let mode = jni_get_int_field(env, config, b"uiMode\0");
+    OS_DARK.store(mode & UI_MODE_NIGHT_MASK == UI_MODE_NIGHT_YES, Ordering::Relaxed);
+    let dpi = jni_get_int_field(env, config, b"densityDpi\0");
+    let font_scale = jni_get_float_field(env, config, b"fontScale\0");
+
+    let window = jni_get_obj(env, activity, b"getWindow\0", b"()Landroid/view/Window;\0", &[]);
+    let decor = jni_get_obj(env, window, b"getDecorView\0", b"()Landroid/view/View;\0", &[]);
+    let insets = jni_get_obj(env, decor, b"getRootWindowInsets\0", b"()Landroid/view/WindowInsets;\0", &[]);
+    let covered = [jvalue { i: STATUS_NAVIGATION_AND_CAPTION_BAR | DISPLAY_CUTOUT }];
+    let edges = jni_get_obj(env, insets, b"getInsets\0", b"(I)Landroid/graphics/Insets;\0", &covered);
+    {
+        let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if dpi > 0 {
+            display.density = dpi as f32 / 160.0;
+        }
+        if font_scale > 0.0 {
+            display.font_scale = font_scale;
+        }
+        // The window has none before it is attached.
+        if !edges.is_null() {
+            let edge = |name| jni_get_int_field(env, edges, name).max(0);
+            (display.left, display.top) = (edge(b"left\0"), edge(b"top\0"));
+            (display.right, display.bottom) = (edge(b"right\0"), edge(b"bottom\0"));
+        }
+    }
     jni_pop_frame(env);
-    mode & UI_MODE_NIGHT_MASK == UI_MODE_NIGHT_YES
 }
 
 // ============================================================================
@@ -1268,6 +1309,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
         return;
     }
     let total_px = (buf.stride as usize) * (buf.height as usize);
+    ui.display = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     let mut cv = FrameCanvas {
         pixels: core::slice::from_raw_parts_mut(buf.bits as *mut u32, total_px),
         width: buf.width,
@@ -1275,6 +1317,7 @@ unsafe fn draw_frame(win: *mut ANativeWindow, ui: &mut AppUiModel) {
         stride: buf.stride,
         clip_y0: 0,
         clip_y1: buf.height,
+        stroke: 1.0,
     };
     ui.draw(&mut cv);
     let _ = ANativeWindow_unlockAndPost(win);
@@ -1727,7 +1770,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                     let action = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
                     let tx = AMotionEvent_getX(ev, 0) as i32;
                     let ty = AMotionEvent_getY(ev, 0) as i32;
-                    let slop = ((12 * ui.last_win_w + 180) / 360).max(16);
+                    let slop = (12.0 * ui.unit) as i32;
 
                     match action {
                         AMOTION_EVENT_ACTION_DOWN => {
@@ -1760,7 +1803,7 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                             } else if let Some((dx0, dy0)) = ui.touch_down_pos {
                                 let dist_y = (ty - dy0).abs();
                                 let dist_x = (tx - dx0).abs();
-                                let in_viewport = dy0 >= ui.last_content_y0 && dy0 < ui.last_bbar_y0;
+                                let in_viewport = ui.view.contains(dx0, dy0);
                                 if !ui.touch_scrolling && in_viewport && ui.max_scroll > 0.0 && dist_y > slop && dist_y > dist_x {
                                     ui.touch_scrolling = true;
                                     ui.pressed = None;
@@ -1823,6 +1866,13 @@ unsafe fn native_event_loop(cmd_read_fd: i32) {
                                 ui.dragging = DragSlider::None;
                                 ui.save();
                             }
+                            dirty = true;
+                        }
+                        AMOTION_EVENT_ACTION_SCROLL => {
+                            // One step of a wheel moves the page by about two rows.
+                            const STEP: f32 = 96.0 * SCROLL_DECAY;
+                            let steps = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_VSCROLL, 0);
+                            ui.scroll_vel -= steps * STEP * ui.unit;
                             dirty = true;
                         }
                         _ => {}
@@ -1942,15 +1992,23 @@ unsafe extern "C" fn cb_on_resume(_act: *mut ANativeActivity) {
 unsafe extern "C" fn cb_on_stop(_act: *mut ANativeActivity) { post_cmd(AppCmd::Stop); }
 unsafe extern "C" fn cb_on_destroy(_act: *mut ANativeActivity) { post_cmd_and_wait(AppCmd::Destroy); }
 unsafe extern "C" fn cb_on_config_changed(act: *mut ANativeActivity) {
-    OS_DARK.store(read_os_dark(act), Ordering::Relaxed);
+    read_display(act);
     post_cmd(AppCmd::ConfigChanged);
 }
-unsafe extern "C" fn cb_on_window_redraw(_act: *mut ANativeActivity, _win: *mut ANativeWindow) { post_cmd(AppCmd::Redraw); }
+unsafe extern "C" fn cb_on_window_redraw(act: *mut ANativeActivity, _win: *mut ANativeWindow) {
+    read_display(act);
+    post_cmd(AppCmd::Redraw);
+}
+unsafe extern "C" fn cb_on_content_rect_changed(act: *mut ANativeActivity, _rc: *const ARect) {
+    read_display(act);
+    post_cmd(AppCmd::Redraw);
+}
 unsafe extern "C" fn cb_on_window_destroyed(_act: *mut ANativeActivity, _win: *mut ANativeWindow) { post_cmd_and_wait(AppCmd::WindowLost); }
 unsafe extern "C" fn cb_on_input_destroyed(_act: *mut ANativeActivity, _q: *mut AInputQueue) { post_cmd_and_wait(AppCmd::InputLost); }
 
-unsafe extern "C" fn cb_on_window_created(_act: *mut ANativeActivity, win: *mut ANativeWindow) {
+unsafe extern "C" fn cb_on_window_created(act: *mut ANativeActivity, win: *mut ANativeWindow) {
     if !win.is_null() {
+        read_display(act);
         ANativeWindow_acquire(win);
         if let Some(h) = HANDLES.get() {
             *h.pending_window.lock().unwrap_or_else(|e| e.into_inner()) = win as usize;
@@ -2004,7 +2062,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     }
 
     install_main_task_queue();
-    OS_DARK.store(read_os_dark(activity), Ordering::Relaxed);
+    read_display(activity);
 
     let cb = &mut *(*activity).callbacks;
     cb.onStart = Some(cb_on_start);
@@ -2015,6 +2073,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     cb.onNativeWindowCreated = Some(cb_on_window_created);
     cb.onNativeWindowResized = Some(cb_on_window_redraw);
     cb.onNativeWindowRedrawNeeded = Some(cb_on_window_redraw);
+    cb.onContentRectChanged = Some(cb_on_content_rect_changed);
     cb.onNativeWindowDestroyed = Some(cb_on_window_destroyed);
     cb.onInputQueueCreated = Some(cb_on_input_created);
     cb.onInputQueueDestroyed = Some(cb_on_input_destroyed);

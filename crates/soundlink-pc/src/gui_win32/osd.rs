@@ -82,7 +82,8 @@ unsafe fn draw(buffer: &mut BackBuffer, ui: &mut UiState, message: Message) -> O
     let look = tone.look(&th, 0.0, 0.0);
     let mut p = Painter { hdc: buffer.mem_dc, cv: &mut cv, ui, tr, th, dpi, dx: 0, dy: 0 };
     let all = Rect::new(0, 0, w, h);
-    p.fill(all, look.fill, look.border, HEIGHT / 2);
+    let border = if tone == Tone::Warn { th.warn_border } else { th.border };
+    p.fill(all, look.fill, border, HEIGHT / 2);
     let icon_rc = Rect::new(s(PAD), 0, s(PAD + icon_size::ENTRY), h);
     p.icon(icon_rc, icon_size::ENTRY, icon, look.ink);
     let text_rc = Rect::new(icon_rc.x1 + s(space::CONTROL_GAP), 0, w - s(PAD), h);

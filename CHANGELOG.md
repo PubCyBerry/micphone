@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.12.0](https://github.com/PubCyBerry/soundlink/compare/v0.11.0...v0.12.0) (2027-01-02)
+
+
+### Features
+
+* draw every frame in step with the display ([5ea6a87](https://github.com/PubCyBerry/soundlink/commit/5ea6a874f35536c98fd0df875ffeaa1234ccf952))
+* draw every frame in step with the display ([62910af](https://github.com/PubCyBerry/soundlink/commit/62910af2deb505d84fa19b508190b0724778535b))
+* **mobile:** mark the chosen tab around its icon and label ([55a7b6b](https://github.com/PubCyBerry/soundlink/commit/55a7b6b769ec8d24f53e231d6715defd81fa39a7))
+* **mobile:** mark the chosen tab around its icon and label ([79099de](https://github.com/PubCyBerry/soundlink/commit/79099deafa1df04aee10c74f07f1bc423e04d843))
+
 ## [0.11.0](https://github.com/PubCyBerry/soundlink/compare/v0.10.0...v0.11.0) (2027-01-02)
 
 

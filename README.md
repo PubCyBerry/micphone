@@ -15,6 +15,13 @@ Soundlink streams crisp microphone audio between your Android devices and Window
   </picture>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/soundlink-tablet-dark.png">
+    <img src="docs/soundlink-tablet-light.png" width="760" alt="Soundlink on an Android tablet in landscape">
+  </picture>
+</p>
+
 ---
 
 ## Highlights
@@ -24,12 +31,13 @@ Soundlink streams crisp microphone audio between your Android devices and Window
 - **Flexible Multi-Device Routing**: Connect `1 PC <-> 1 Phone`, mix **`2+ Phones / Tablets -> 1 PC`** simultaneously with per-device mute & live activity indicators, or simulcast **`1 Phone -> 2+ PCs`** at once with a single tap.
 - **Works on Any Network**: Auto-discovers devices on local Wi-Fi or USB tethering, or connects directly by IP across VPNs and subnets.
 - **Private Connections**: A new PC has to be allowed on the phone, after both screens have shown the same six-digit code. From then on it connects by itself. Everything between the devices is encrypted, and an optional PIN also keeps unknown phones away from the PC.
-- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, and built-in loopback test. The window opens where you left it, sound devices appear as you plug them in, and one press puts all settings back to their defaults.
+- **Built for Daily Use**: Launch at Windows startup, minimize to the system tray, auto-reconnect, and built-in loopback test. The window opens where you left it, sound devices appear in the output list as you plug them in, and one press puts all settings back to their defaults.
 - **Mute Shortcut**: `Ctrl+Alt+M` mutes and unmutes the PC output from any window, with a short message on screen and a gray tray icon while muted. Pick other keys or turn it off in Settings.
 - **Runs in the Background**: The microphone keeps streaming while the phone is locked or another app is open. A notification, also on the lock screen, shows the state and connection time and has buttons to mute, stop, and start.
 - **Updates**: Settings shows the installed version and has a button that checks for a new one. Both apps also check once a day, tell you about a new version, and install it with one press. Automatic updates are optional and wait until the app is not in use.
 - **Explained Options**: A `(?)` button on each card says in one or two sentences what its options do.
 - **Named Devices**: Give each phone and PC its own name. The other side shows that name instead of an address. The trash button deletes a saved device, and **Undo** brings it back.
+- **Fits Every Screen**: Phones, tablets, and foldables, upright or sideways, in split screen or a free-form window. Wide screens show two columns with the tabs on the side, and the text follows the font size set in Android.
 - **Fluid, Calm Interface (EN / 한국어)**: One white and cobalt design on both platforms with **light and dark modes** that follow the system, hardware-paced animations (up to 120 Hz on Android, 0% idle CPU/battery), and automatic **English & 한국어** localization.
 
 ---
@@ -71,7 +79,7 @@ Soundlink is written in **100% pure Rust + inline SIMD assembly** (`x86_64` AVX2
 - **Android (`crates/soundlink-mobile`)**: `ANativeActivity`, microphone foreground service with native methods only, `AChoreographer` hardware Vsync pacing (120 Hz active / 0% idle), Android 13+ `AAudio` native pipeline with automatic route-change recovery, lock-free 4-PC UDP simulcast with MTU-safe chunking, NEON-accelerated clipped RGBA8888 renderer, `libjnigraphics` cached system glyph rasterizer, and Android 13+ Adaptive + Material You monochrome icons.
 - **Android classes (`crates/soundlink-dex`)**: Android starts the microphone service and reports the result of an update by class name, so the APK needs two classes. This build tool writes them as a `classes.dex` of about 1 KB. They have no logic, and all their methods are implemented in `soundlink-mobile`.
 - **Updates**: The apps read the latest release from the GitHub API with the HTTPS client of the system (WinHTTP or `HttpURLConnection`) and compare the SHA-256 of the download with the one GitHub lists. Android also checks that the signature of the new version matches. The PC app goes back to the previous version when the new one does not start.
-- **Layout checks (`crates/soundlink-uicheck`)**: The tests draw every screen of both apps in Korean and English at several scales. They fail when text is cut off, items overlap or touch, or edges miss each other by a few pixels. Set `SOUNDLINK_SHOTS` to a folder to keep the pictures.
+- **Layout checks (`crates/soundlink-uicheck`)**: The tests draw every screen of both apps in Korean and English, at several scales on Windows and, on Android, on 20 kinds of phones, tablets, and foldables and in 120 windows of random size, density, and font size. They fail when text is cut off, items overlap or touch, or edges miss each other by a few pixels. Set `SOUNDLINK_SHOTS` to a folder to keep the pictures.
 
 ```powershell
 # Run workspace tests (SIMD bit-exactness, spectral denoiser, keyboard suppressor, ADPCM, multi-PC simulcast, screen layout)

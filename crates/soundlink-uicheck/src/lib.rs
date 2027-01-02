@@ -275,12 +275,17 @@ impl Recording {
             }
         }
 
+        // Cards stand in columns of the same width.
         let cards: Vec<Rect> = (0..self.items.len()).filter(|&i| is_card(i) && self.items[i].layer == 0).map(|i| self.items[i].ink).collect();
-        let gaps: Vec<i32> = cards.windows(2).map(|c| c[1].y0 - c[0].y1).collect();
+        let mut columns: Vec<i32> = cards.iter().map(|c| c.x0).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        let in_column = |x: &i32| cards.iter().filter(|c| c.x0 == *x).collect::<Vec<_>>();
+        let gaps: Vec<i32> = columns.iter().flat_map(|x| in_column(x).windows(2).map(|c| c[1].y0 - c[0].y1).collect::<Vec<_>>()).collect();
         if gaps.iter().any(|g| (g - gaps[0]).abs() > 1) {
             out.push(format!("uneven distances between cards: {gaps:?}"));
         }
-        if cards.iter().any(|c| c.x0 != cards[0].x0 || c.x1 != cards[0].x1) {
+        if cards.iter().any(|c| (c.w() - cards[0].w()).abs() > 1) || columns.windows(2).any(|x| x[1] - x[0] < cards[0].w()) {
             out.push(format!("cards of different width: {cards:?}"));
         }
         out

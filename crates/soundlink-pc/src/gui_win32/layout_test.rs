@@ -239,9 +239,9 @@ fn every_screen_is_tidy() {
                     may_cut: &[LONG_NAME],
                 };
                 problems.extend(seen.problems(&rules).into_iter().map(|p| format!("{scene} {code} {dpi} dpi: {p}")));
-                if dpi == 144 {
+                if let Some(mode) = [(144, "light"), (168, "dark")].iter().find(|(at, _)| *at == dpi).map(|(_, mode)| mode) {
                     unsafe { GdiFlush() };
-                    save(&format!("pc-{scene}-{code}"), px, w, h);
+                    save(&format!("pc-{scene}-{code}-{mode}"), px, w, h);
                 }
             }
         }
@@ -324,4 +324,17 @@ fn muted_tray_icon_is_the_app_icon_in_gray() {
     let count = |px: &[u32], color: Rgb| px.iter().filter(|&&p| p == color.bgra() | 0xFF00_0000).count();
     assert_eq!(count(&usual, BRAND_FG), count(&muted, BRAND_FG));
     assert!(count(&muted, BRAND_MUTED) > SIZE * SIZE / 3 && count(&muted, BRAND_BG) == 0);
+}
+
+#[test]
+fn the_window_fits_on_small_monitors() {
+    let work = |w, h| RECT::new(0, 0, w, h);
+    // Enough room: the scale that Windows asks for.
+    assert_eq!(fitting_dpi(144, &work(2560, 1392)), 144);
+    assert_eq!(fitting_dpi(96, &work(1366, 720)), 96);
+    for (dpi, w, h) in [(168, 1920, 1008), (192, 1920, 984), (120, 1280, 672), (96, 1024, 560)] {
+        let fit = fitting_dpi(dpi, &work(w, h));
+        assert!(fit < dpi && scale_dpi(BASE_W, fit) <= w && scale_dpi(BASE_H, fit) <= h, "{fit} on {w}x{h}");
+    }
+    assert_eq!(fitting_dpi(96, &work(400, 300)), MIN_DPI);
 }

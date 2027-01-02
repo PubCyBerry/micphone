@@ -33,7 +33,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:windowSoftInputMode="stateHidden|adjustNothing"
-            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|navigation|touchscreen|uiMode">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="soundlink_mobile" />

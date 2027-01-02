@@ -69,6 +69,8 @@ pub struct FrameCanvas<'a> {
     pub stride: i32,
     pub clip_y0: i32,
     pub clip_y1: i32,
+    /// Width of borders in pixels.
+    pub stroke: f32,
 }
 
 impl<'a> FrameCanvas<'a> {
@@ -119,7 +121,7 @@ impl<'a> FrameCanvas<'a> {
         let r = radius.min(hx).min(hy).max(2.0);
         let bx = hx - r;
         let by = hy - r;
-        let bw = 2.0f32;
+        let bw = self.stroke;
         let has_border = border != fill;
         let fill_c = fill.rgba();
         let border_c = border.rgba();
@@ -130,8 +132,9 @@ impl<'a> FrameCanvas<'a> {
         let mid_y1 = (rc.y1 - cpad).clamp(mid_y0, y1);
         let mid_x0 = (rc.x0 + cpad).clamp(x0, x1);
         let mid_x1 = (rc.x1 - cpad).clamp(mid_x0, x1);
-        let edge_x0 = (rc.x0 + 3).clamp(x0, x1);
-        let edge_x1 = (rc.x1 - 3).clamp(edge_x0, x1);
+        let edge = bw.ceil() as i32 + 1;
+        let edge_x0 = (rc.x0 + edge).clamp(x0, x1);
+        let edge_x1 = (rc.x1 - edge).clamp(edge_x0, x1);
 
         let eval_sdf = |px_arr: &mut [u32], row: usize, x: i32, py: f32, py_pos: f32| {
             let px = (x as f32 + 0.5 - cx).abs() - bx;
@@ -257,34 +260,6 @@ impl<'a> FrameCanvas<'a> {
         }
     }
 
-    pub fn circle_ring(&mut self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgb, opacity: f32) {
-        if opacity <= 0.01 || r <= 0.4 {
-            return;
-        }
-        let x0 = ((cx - r - stroke - 2.0).floor() as i32).clamp(0, self.width);
-        let x1 = ((cx + r + stroke + 2.0).ceil() as i32).clamp(0, self.width);
-        let y0 = ((cy - r - stroke - 2.0).floor() as i32).clamp(self.clip_y0, self.clip_y1);
-        let y1 = ((cy + r + stroke + 2.0).ceil() as i32).clamp(self.clip_y0, self.clip_y1);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let c = color.rgba();
-        let half_s = stroke * 0.5;
-        for y in y0..y1 {
-            let dy = (y as f32 + 0.5) - cy;
-            let dy2 = dy * dy;
-            let row = (y as usize) * (self.stride as usize);
-            for x in x0..x1 {
-                let dx = (x as f32 + 0.5) - cx;
-                let d = ((dx * dx + dy2).sqrt() - r).abs() - half_s;
-                if d < 0.8 {
-                    let idx = row + (x as usize);
-                    self.pixels[idx] = blend_rgba(self.pixels[idx], c, (0.5 - d).clamp(0.0, 1.0) * opacity);
-                }
-            }
-        }
-    }
-
     /// Icon whose `size` px box is centered on `(cx, cy)`.
     pub fn draw_icon(&mut self, cx: f32, cy: f32, size: f32, icon: Icon, color: Rgb) {
         let unit = 24.0 / size.max(1.0);
@@ -403,9 +378,5 @@ impl Canvas for FrameCanvas<'_> {
 
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, opacity: f32) {
         self.fill_circle_alpha(cx, cy, r, color, opacity);
-    }
-
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgb, opacity: f32) {
-        self.circle_ring(cx, cy, r, stroke, color, opacity);
     }
 }

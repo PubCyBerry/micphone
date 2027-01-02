@@ -36,6 +36,8 @@ const RAIL_FROM: i32 = 600;
 const SHORT: i32 = 480;
 const RAIL_W: i32 = 80;
 const NAV_H: i32 = 64;
+/// Edge of a phone to its cards and to the pill of the first and the last tab.
+const EDGE: i32 = 16;
 const MIN_COLUMN: i32 = 304;
 /// Widest column next to another one, and alone.
 const MAX_COLUMN: [i32; 2] = [520, 600];
@@ -68,7 +70,7 @@ impl Screen {
         let short = dp(safe.h()) < SHORT;
         let rail = dp(safe.w()) >= RAIL_FROM || short && dp(safe.w()) >= SHORT;
         let page = dp(safe.w()) - if rail { RAIL_W } else { 0 };
-        let (margin, gap) = if page >= 720 { (24, 16) } else { (16, space::CARD_GAP) };
+        let (margin, gap) = if page >= 720 { (24, 16) } else { (EDGE, space::CARD_GAP) };
         let room = page - 2 * margin;
         let tall = dp(safe.h()) >= TALL && room < MAX_COLUMN[0] + gap + MAX_COLUMN[0];
         let columns = if room >= 2 * MIN_COLUMN + gap && !tall { 2 } else { 1 };
@@ -651,7 +653,6 @@ impl Painter<'_, '_> {
 impl Painter<'_, '_> {
     fn frame(&mut self) {
         const HEADER_H: i32 = 60;
-        const MARGIN: i32 = 16;
         let (screen, w, h) = (self.screen, self.cv.width, self.cv.height);
         let safe = screen.safe;
         let header_h = self.dp(HEADER_H);
@@ -706,7 +707,7 @@ impl Painter<'_, '_> {
                 }
             });
         });
-        let below = self.dp(MARGIN) + if screen.rail { h - safe.y1 } else { 0 };
+        let below = self.dp(EDGE) + if screen.rail { h - safe.y1 } else { 0 };
         self.ui.max_scroll = (end + scroll + below - view_y1).max(0) as f32;
 
         // Everything below covers the cards that scroll under it.
@@ -843,7 +844,7 @@ impl Painter<'_, '_> {
         // Tabs that are far apart are hard to reach and to read as one group.
         let slot_w = (safe.w() / 3).min(self.dp(150));
         let x0 = (safe.x0 + safe.x1 - slot_w * 3) / 2;
-        self.tabs(|i, _| ((x0 as f32 + i * slot_w as f32).round() as i32, y0), slot_w, NAV_H);
+        self.tabs(|i, _| ((x0 as f32 + i * slot_w as f32).round() as i32, y0), slot_w, NAV_H, EDGE);
     }
 
     fn rail(&mut self) {
@@ -865,29 +866,35 @@ impl Painter<'_, '_> {
         let first = if with_badge { 64 } else { 0 };
         let pitch = ((room - first) / 3).min(72);
         let y0 = safe.y0 + self.dp(first);
-        self.tabs(|i, p| (safe.x0, y0 + (i * p.dp(pitch) as f32).round() as i32), x1 - safe.x0, pitch);
+        self.tabs(|i, p| (safe.x0, y0 + (i * p.dp(pitch) as f32).round() as i32), x1 - safe.x0, pitch, space::CONTROL_GAP);
     }
 
     /// The three tabs. `at` gives the corner of a slot for its index, which is fractional while the pill moves.
-    fn tabs(&mut self, at: impl Fn(f32, &Self) -> (i32, i32), slot_w: i32, slot_h: i32) {
-        const PILL: (i32, i32) = (56, 30);
+    /// The pill around icon and label is `margin` away from the sides of its slot.
+    fn tabs(&mut self, at: impl Fn(f32, &Self) -> (i32, i32), slot_w: i32, slot_h: i32, margin: i32) {
+        const PILL_H: i32 = 52;
+        const LABEL_H: i32 = 18;
         let th = self.th;
-        // Icon and label are centered together.
-        let top = (slot_h - PILL.1 - 18) / 2;
         let pill_rc = |i: f32, p: &Self| {
             let (x, y) = at(i, p);
-            let w = p.dp(PILL.0);
-            let x = x + (slot_w - w) / 2;
-            UiRect::new(x, y + p.dp(top), x + w, y + p.dp(top + PILL.1))
+            let y = y + p.dp((slot_h - PILL_H) / 2);
+            UiRect::new(x + p.dp(margin), y, x + slot_w - p.dp(margin), y + p.dp(PILL_H))
         };
-        let pill = self.ui.anim.tab_pill.value;
-        let rc = pill_rc(pill, self);
-        self.fill(rc, th.accent_soft, th.accent_soft, radius::FULL);
         let tabs = [
             (MobileTab::Connect, self.tr.tab_connect, Icon::Mic),
             (MobileTab::Audio, self.tr.tab_audio, Icon::WaveFilter),
             (MobileTab::Settings, self.tr.tab_settings, Icon::Sliders),
         ];
+        for (i, (tab, ..)) in tabs.into_iter().enumerate() {
+            let press = self.ui.anim.press.get(TouchAction::Tab(tab));
+            if press > 0.0 {
+                let fill = th.chrome.lerp(th.subtle, press);
+                self.fill(pill_rc(i as f32, self), fill, fill, radius::LG);
+            }
+        }
+        let pill = self.ui.anim.tab_pill.value;
+        let rc = pill_rc(pill, self);
+        self.fill(rc, th.accent_soft, th.accent_soft, radius::LG);
         let relabel = self.ui.anim.page.chrome_opacity();
         for (i, (tab, label, icon)) in tabs.into_iter().enumerate() {
             let rc = pill_rc(i as f32, self);
@@ -895,16 +902,21 @@ impl Painter<'_, '_> {
             let act = TouchAction::Tab(tab);
             let idle = th.text_secondary.lerp(th.text_primary, self.ui.anim.press.get(act));
             let color = idle.lerp(th.accent_text, near);
-            self.icon(rc, icon_size::ENTRY, icon, color);
+            // Icon and label are centered together.
+            let top = rc.y0 + self.dp((PILL_H - icon_size::ENTRY - LABEL_H) / 2);
+            let icon_rc = UiRect::new(rc.x0, top, rc.x1, top + self.dp(icon_size::ENTRY));
+            self.icon(icon_rc, icon_size::ENTRY, icon, color);
             // A new version waits in the settings.
             let waiting = self.ui.anim.update.amount(|s| s.ready().is_some());
             if tab == MobileTab::Settings && waiting > 0.0 {
-                let (x, y) = ((rc.x0 + rc.x1) / 2 + self.dp(14), rc.y0 + self.dp(7));
+                let (x, y) = ((rc.x0 + rc.x1) / 2 + self.dp(14), icon_rc.y0 + self.dp(3));
                 self.cv.fill_circle_alpha(x as f32, y as f32, 3.5 * self.screen.unit, th.accent, waiting);
             }
+            let label_rc = UiRect::new(rc.x0, icon_rc.y1, rc.x1, icon_rc.y1 + self.dp(LABEL_H));
+            self.group(label_rc, th.chrome.lerp(th.accent_soft, near), relabel, |p| {
+                p.text(label_rc, label, FS_TAB, true, color, Align::Center);
+            });
             let (x, y) = at(i as f32, self);
-            let label_rc = UiRect::new(x + self.dp(4), rc.y1, x + slot_w - self.dp(4), rc.y1 + self.dp(18));
-            self.group(label_rc, th.chrome, relabel, |p| p.text(label_rc, label, FS_TAB, true, color, Align::Center));
             self.zone(UiRect::new(x, y, x + slot_w, y + self.dp(slot_h)), act);
         }
     }

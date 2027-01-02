@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.0](https://github.com/PubCyBerry/soundlink/compare/v0.10.0...v0.11.0) (2027-01-02)
+
+
+### Features
+
+* choose the output device of the PC app from a list ([5f34fdb](https://github.com/PubCyBerry/soundlink/commit/5f34fdb3cdf3cebbc6390b45008cdf5ece2acc7e))
+* fit phones and tablets of every size and refresh the design ([25004e9](https://github.com/PubCyBerry/soundlink/commit/25004e91d7631ad7465b9e21a9364a7b38225d62))
+* fit phones and tablets of every size and refresh the design ([5f34fdb](https://github.com/PubCyBerry/soundlink/commit/5f34fdb3cdf3cebbc6390b45008cdf5ece2acc7e))
+
+
+### Bug Fixes
+
+* keep the PC window inside monitors that are smaller than it ([5f34fdb](https://github.com/PubCyBerry/soundlink/commit/5f34fdb3cdf3cebbc6390b45008cdf5ece2acc7e))
+* scroll with a mouse wheel and finish typing with Enter on Android ([5f34fdb](https://github.com/PubCyBerry/soundlink/commit/5f34fdb3cdf3cebbc6390b45008cdf5ece2acc7e))
+
 ## [0.10.0](https://github.com/PubCyBerry/soundlink/compare/v0.9.1...v0.10.0) (2027-01-01)
 
 
